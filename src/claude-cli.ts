@@ -19,7 +19,7 @@ import type {
   NativeResult,
   NativeUsage,
 } from "./native-types.ts";
-import type { NativeSystemInjection, ToolManifestEntry } from "./transcript.ts";
+import type { EffortMessagePlan, NativeSystemInjection, ToolManifestEntry } from "./transcript.ts";
 
 export const INSTALL_HINT =
   "Claude Code is not installed. Install it with `npm install -g @anthropic-ai/claude-code` " +
@@ -62,6 +62,8 @@ export interface RunClaudeInput {
   nativeSystemInjections?: NativeSystemInjection[];
   /** Beta features appended to Claude Code's own request header by the turn relay. */
   betas?: string[];
+  /** Per-message effort levels to insert so effort changes keep the prompt cache. */
+  effortPlan?: EffortMessagePlan;
   onEvent?: (event: AnthropicStreamEvent) => void;
   /** Pi session whose linear continuation may reuse a warm Claude process. */
   sessionId?: string;
@@ -847,11 +849,35 @@ function normalizeLeadingSystemCache(system: unknown): void {
   }
 }
 
+/**
+ * Insert effort-only system messages: each replayed assistant turn is preceded by the
+ * level it was produced at, and the request ends with the active level. A request's
+ * tail marker becomes the next request's historical marker, so the prefix never moves.
+ * They carry no cache_control and are added after breakpoints are placed.
+ */
+export function insertEffortMessages(messages: NativeRequestMessage[], plan: EffortMessagePlan): NativeRequestMessage[] {
+  const assistants = messages.filter((message) => message.role === "assistant").length;
+  const history = assistants === plan.history.length ? plan.history : [];
+  const marker = (effort: string) => ({ role: "system", content: [], output_config: { effort } });
+  const output: NativeRequestMessage[] = [];
+  let ordinal = 0;
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      const effort = history[ordinal++];
+      if (effort) output.push(marker(effort));
+    }
+    output.push(message);
+  }
+  output.push(marker(plan.active));
+  return output;
+}
+
 export function rewriteInitialRequest(
   body: Buffer,
   frames: NativeFrame[],
   initialSystemMessages: unknown[] | undefined,
   nativeSystemInjections?: NativeSystemInjection[],
+  effortPlan?: EffortMessagePlan,
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
@@ -877,6 +903,19 @@ export function rewriteInitialRequest(
       if (!trailingText || !initialText.includes(trailingText)) break;
       messages.pop();
     }
+
+    // A warm Claude Code process keeps its own copy of a reminder (such as the date)
+    // that it once appended at the tail, so later requests carry it mid-history at a
+    // position a fresh process would not. Drop copies already in the initial snapshot
+    // so warm and fresh processes send the same prefix.
+    const initialEnd = 1 + initialSystemMessages.length;
+    messages = messages.filter((message, index) => {
+      if (index < initialEnd || message.role !== "system") return true;
+      if ((message as Record<string, unknown>).output_config) return true;
+      const text = contentText(message.content);
+      return !text || !initialText.includes(text);
+    });
+    payload.messages = messages;
   }
 
   if (nativeSystemInjections) {
@@ -885,6 +924,7 @@ export function rewriteInitialRequest(
     normalizeLeadingSystemCache(payload.system);
   }
   if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
+  if (effortPlan) payload.messages = insertEffortMessages(payload.messages!, effortPlan);
 
   return Buffer.from(JSON.stringify(payload));
 }
@@ -1126,7 +1166,14 @@ class ClaudeProcess {
     };
     this.relay.beginTurn(
       deliver,
-      (body) => rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
+      (body) =>
+        rewriteInitialRequest(
+          body,
+          input.frames,
+          input.initialSystemMessages,
+          input.nativeSystemInjections,
+          input.effortPlan,
+        ),
       input.betas,
     );
 

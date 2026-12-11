@@ -23,8 +23,11 @@ import {
   buildExtraBody,
   getInitialSystemMessages,
   makeReplayDiagnostic,
+  EFFORT_MESSAGES_BETA,
   NATIVE_TOOL_CHANGES_BETA,
+  planEffortMessages,
   prepareFrames,
+  THINKING_BINDING_BETA,
   prepareMessages,
   prepareNativeTranscript,
   prepareTools,
@@ -362,11 +365,17 @@ export function streamClaudeCode(
       const frames = prepareFrames(transcript.messages);
       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
       const preparedTools = prepareTools(tools);
+      const effortPlan = planEffortMessages(model, transcript.messages, options);
       const extraBody = buildExtraBody(
         model.id,
         nativeTranscript?.requestTools ?? preparedTools.nativeTools,
         options,
+        effortPlan,
       );
+      const betas = [
+        ...(nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : []),
+        ...(effortPlan ? [EFFORT_MESSAGES_BETA, THINKING_BINDING_BETA] : []),
+      ];
       const translator = new EventTranslator(model, output, stream);
 
       stream.push({ type: "start", partial: output });
@@ -382,7 +391,8 @@ export function streamClaudeCode(
         env: options?.env,
         initialSystemMessages,
         nativeSystemInjections: nativeTranscript?.systemInjections,
-        betas: nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : undefined,
+        betas: betas.length ? betas : undefined,
+        effortPlan,
         sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
         onEvent: (event) => translator.event(event),
       });

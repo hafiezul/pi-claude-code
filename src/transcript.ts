@@ -13,12 +13,29 @@ import {
   type Tool,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import { supportsAdaptiveThinking, supportsDisabledThinking } from "./model-catalog.ts";
+import { supportsAdaptiveThinking, supportsDisabledThinking, supportsEffortMessages } from "./model-catalog.ts";
 import type { NativeContentBlock, NativeFrame, NativeMessage } from "./native-types.ts";
 
 export const TOOL_PREFIX = "mcp__pi__";
 export const NATIVE_REPLAY_DIAGNOSTIC = "claude-code.native-assistant.v1";
 export const NATIVE_TOOL_CHANGES_BETA = "mid-conversation-tool-changes-2026-07-01";
+export const EFFORT_MESSAGES_BETA = "mid-conversation-output-config-2026-07-01";
+export const THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01";
+/**
+ * Fixed top-level effort when per-message effort is used. Claude Code inserts its
+ * own per-message effort, which overrides the top-level value, and a constant keeps
+ * the Claude Code process (whose launch settings include it) reusable across changes.
+ */
+const EFFORT_MESSAGES_TOP_LEVEL = "medium";
+
+/**
+ * Effort levels carried as `role: "system"` messages: `history[i]` is the level the
+ * i-th replayed assistant turn was produced at, `active` the level for this request.
+ */
+export interface EffortMessagePlan {
+  active: string;
+  history: Array<string | undefined>;
+}
 
 const DEFERRED_TOOL_PLACEHOLDER = {
   name: "__pi_deferred_placeholder__",
@@ -387,15 +404,56 @@ export function prepareNativeTranscript(
   };
 }
 
+function nativeEffort(level: string | undefined): string | undefined {
+  if (!level) return undefined;
+  const effort = level === "minimal" ? "low" : level;
+  return ["low", "medium", "high", "xhigh", "max"].includes(effort) ? effort : undefined;
+}
+
+/**
+ * Plan per-message effort for models that support it. Claude Code always sends its own
+ * per-message effort (its default level) after the first user message, which overrides
+ * the top-level `output_config.effort`, so Pi's level must be sent the same way to apply.
+ * Historical levels are re-sent before each assistant turn so the prefix never changes.
+ */
+export function planEffortMessages(
+  model: Model<any>,
+  messages: Message[],
+  options?: SimpleStreamOptions,
+): EffortMessagePlan | undefined {
+  if (!supportsEffortMessages(model.id)) return undefined;
+  // Thinking would be disabled; Anthropic rejects per-message effort changes then.
+  if (!options?.reasoning && supportsDisabledThinking(model.id)) return undefined;
+  const active = nativeEffort(options?.reasoning) ?? "low";
+  const history = messages
+    .filter((message): message is AssistantMessage => message.role === "assistant")
+    .filter((message) => assistantContent(message).length > 0)
+    .map((message) =>
+      message.provider === model.provider && message.model === model.id
+        ? nativeEffort(message.providerThinkingLevel)
+        : undefined,
+    );
+  return { active, history };
+}
+
 export function buildExtraBody(
   modelId: string,
   nativeTools: Array<Record<string, unknown>>,
   options?: SimpleStreamOptions,
+  effortPlan?: EffortMessagePlan,
 ): Record<string, unknown> {
   const body: Record<string, unknown> = { tools: nativeTools };
   if (options?.maxTokens !== undefined) body.max_tokens = options.maxTokens;
 
-  if (options?.reasoning) {
+  if (effortPlan) {
+    // Keep everything that shapes the cached prompt constant; the level travels in messages.
+    body.thinking = {
+      type: "adaptive",
+      display: "summarized",
+      block_binding: { prefix_mismatch_behavior: "drop_block" },
+    };
+    body.output_config = { effort: EFFORT_MESSAGES_TOP_LEVEL };
+  } else if (options?.reasoning) {
     if (supportsAdaptiveThinking(modelId)) body.thinking = { type: "adaptive", display: "summarized" };
     body.output_config = {
       effort: options.reasoning === "minimal" ? "low" : options.reasoning,

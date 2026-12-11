@@ -24,6 +24,7 @@ const BUILTIN_ANTHROPIC_MODELS: Record<string, Model<"anthropic-messages">> = Ob
 );
 const NATIVE_ROUTE_BY_ID = new Map<string, string>();
 const NATIVE_TOOL_CHANGES_BY_ID = new Map<string, boolean>();
+const EFFORT_MESSAGES_BY_ID = new Map<string, boolean>();
 const ADAPTIVE_THINKING_BY_ID = new Map<string, boolean>();
 const DISABLED_THINKING_BY_ID = new Map<string, boolean>();
 
@@ -140,6 +141,7 @@ export function modelFromDiscovery(info: DiscoveredClaudeModel): ClaudeCodeModel
   const builtin = BUILTIN_ANTHROPIC_MODELS[builtinId];
   NATIVE_ROUTE_BY_ID.set(id, info.value);
   NATIVE_TOOL_CHANGES_BY_ID.set(id, builtin?.compat?.supportsMidConvoToolChanges === true);
+  EFFORT_MESSAGES_BY_ID.set(id, builtin?.compat?.supportsMidConvoEffort === true);
   ADAPTIVE_THINKING_BY_ID.set(id, info.supportsAdaptiveThinking === true);
   DISABLED_THINKING_BY_ID.set(
     id,
@@ -187,6 +189,16 @@ export function supportsNativeToolChanges(model: string): boolean {
     NATIVE_TOOL_CHANGES_BY_ID.get(model) ??
     NATIVE_TOOL_CHANGES_BY_ID.get(canonical) ??
     BUILTIN_ANTHROPIC_MODELS[canonical]?.compat?.supportsMidConvoToolChanges === true
+  );
+}
+
+/** Whether Anthropic accepts per-message effort (`role: "system"` + `output_config`) for this route. */
+export function supportsEffortMessages(model: string): boolean {
+  const canonical = canonicalRoute(model);
+  return (
+    EFFORT_MESSAGES_BY_ID.get(model) ??
+    EFFORT_MESSAGES_BY_ID.get(canonical) ??
+    BUILTIN_ANTHROPIC_MODELS[canonical]?.compat?.supportsMidConvoEffort === true
   );
 }
 

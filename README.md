@@ -3,6 +3,65 @@
 This Pi extension lets you use your Claude Pro or Max subscription in Pi by
 routing all Claude model requests through the official Claude Code CLI.
 
+> [!NOTE]
+> **This is a fork of
+> [earendil-works/pi-claude-code](https://github.com/earendil-works/pi-claude-code).**
+> It changes how Pi's thinking level reaches the model. Everything else matches
+> upstream at commit `d5b5e04`.
+
+## Why this fork exists
+
+Pi's thinking level (`/thinking`, `--thinking`, or the `model:level` suffix) was
+not reliably reaching the model, and changing it was not designed to keep the
+prompt cache.
+
+**The problem.** Upstream sends Pi's level as the request's top-level
+`output_config.effort`. Claude Code, however, also inserts its own
+[per-message effort](https://platform.claude.com/docs/en/build-with-claude/effort-per-message)
+(a `role: "system"` message with `output_config.effort`, always `medium` in
+these workers) after the first user message. A per-message level overrides the
+top-level one, so on models that support per-message effort the model ran at
+Claude Code's level rather than Pi's. Anthropic also documents that changing
+the top-level effort between requests can invalidate the prompt cache, while a
+per-message change keeps it. See also
+[anthropics/claude-code#109366](https://github.com/anthropics/claude-code/issues/109366),
+which describes Claude Code's per-message effort messages.
+
+**The change.** On models whose built-in Pi definition sets
+`supportsMidConvoEffort` (Claude Opus 5 and 5.5, Sonnet 5.5, Haiku 5.5,
+Fable 5.1 and 5.2), the extension now:
+
+- keeps the top-level `output_config.effort` fixed at `medium` and uses
+  adaptive thinking with `block_binding.prefix_mismatch_behavior: drop_block`,
+  so nothing that shapes the cached prompt changes with the level;
+- appends a `{ role: "system", content: [], output_config: { effort } }`
+  message carrying Pi's level at the end of each request, and re-sends each
+  earlier level before the assistant turn it produced, so the prefix of later
+  requests never moves;
+- adds the `mid-conversation-output-config-2026-07-01` and
+  `thinking-binding-controls-2026-08-01` beta headers;
+- drops duplicate copies of Claude Code reminders (such as the date) that a
+  warm Claude Code process would otherwise keep mid-history, so warm and fresh
+  processes send the same prefix.
+
+Other models keep upstream behavior.
+
+**Observed results** (Claude Code 2.1.345, a Claude subscription login,
+December 2026; small samples, not a benchmark):
+
+| Opus 5.5, same prompt | `low` | `max` |
+| --- | --- | --- |
+| Upstream, output tokens | ~120 | ~118 |
+| This fork, output tokens | ~110 | ~360–960 |
+
+In sessions that switched low → high → low → max with tool calls in between,
+every request's message prefix matched the previous request's, and cache reads
+matched upstream's. Opus 5.5, Sonnet 5.5, and Haiku 5.5 accepted the requests.
+
+**Not yet verified:** long sessions with compaction, `/tree` branching, sessions
+started before this change, and Fable models. If a request fails with a 400
+mentioning `output_config` or a beta, please open an issue.
+
 Pi still handles conversation history, approvals, compaction, and tool
 execution. Claude Code only talks to the model. It never runs tools itself.
 
@@ -38,7 +97,7 @@ execution. Claude Code only talks to the model. It never runs tools itself.
 ## Installation
 
 ```sh
-pi install https://github.com/earendil-works/pi-claude-code
+pi install https://github.com/hafiezul/pi-claude-code
 ```
 
 Then pick a model from the **Claude Code Subscription (Experimental)** provider
