@@ -1,9 +1,11 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getClaudeStatus } from "./claude-cli.ts";
+import { registerClaudeCodeMode } from "./claude-mode.ts";
 import { claudeCodeEnv, createClaudeCodeProvider } from "./provider.ts";
 
 export default function claudeCodeExtension(pi: ExtensionAPI): void {
   pi.registerProvider(createClaudeCodeProvider());
+  registerClaudeCodeMode(pi);
 
   pi.registerCommand("claude-code-status", {
     description: "Check the Claude Code executable and subscription login",

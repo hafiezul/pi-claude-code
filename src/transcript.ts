@@ -176,7 +176,15 @@ function toolResultContent(message: ToolResultMessage): string | unknown[] {
   );
 }
 
-function canonicalAssistantContent(message: AssistantMessage): NativeContentBlock[] {
+/** Native name of a Pi tool: Claude Code's own tools keep their name, the rest go through the inert MCP server. */
+export function nativeToolName(name: string, claudeTools: ReadonlySet<string>): string {
+  return claudeTools.has(name) ? name : `${TOOL_PREFIX}${name}`;
+}
+
+function canonicalAssistantContent(
+  message: AssistantMessage,
+  claudeTools: ReadonlySet<string> = new Set(),
+): NativeContentBlock[] {
   const blocks: NativeContentBlock[] = [];
   for (const block of message.content) {
     if (block.type === "text" && block.text.trim()) {
@@ -195,7 +203,7 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
       blocks.push({
         type: "tool_use",
         id: block.id,
-        name: `${TOOL_PREFIX}${block.name}`,
+        name: nativeToolName(block.name, claudeTools),
         input: clone(block.arguments) as Record<string, unknown>,
       });
     }
@@ -203,7 +211,10 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
   return blocks;
 }
 
-function assistantContent(message: AssistantMessage): NativeContentBlock[] {
+function assistantContent(
+  message: AssistantMessage,
+  claudeTools: ReadonlySet<string> = new Set(),
+): NativeContentBlock[] {
   const carrier = replayCarrier(message);
   if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
     return clone(carrier.message.content);
@@ -213,15 +224,22 @@ function assistantContent(message: AssistantMessage): NativeContentBlock[] {
   // produced by this provider without a carrier (for example an old session),
   // canonical signed blocks are still the best available replay.
   if (carrier) {
-    return canonicalAssistantContent({
-      ...message,
-      content: message.content.filter((block) => block.type !== "thinking"),
-    });
+    return canonicalAssistantContent(
+      {
+        ...message,
+        content: message.content.filter((block) => block.type !== "thinking"),
+      },
+      claudeTools,
+    );
   }
-  return canonicalAssistantContent(message);
+  return canonicalAssistantContent(message, claudeTools);
 }
 
-export function prepareFrames(messages: Message[]): NativeFrame[] {
+/**
+ * Build Claude Code input frames from Pi's history. `claudeTools` names Claude
+ * Code's own tools that are declared under their real names in this request.
+ */
+export function prepareFrames(messages: Message[], claudeTools: ReadonlySet<string> = new Set()): NativeFrame[] {
   const frames: NativeFrame[] = [];
 
   for (const message of messages) {
@@ -235,7 +253,7 @@ export function prepareFrames(messages: Message[]): NativeFrame[] {
       blocks = userContent(message.content);
     } else if (message.role === "assistant") {
       role = "assistant";
-      blocks = assistantContent(message);
+      blocks = assistantContent(message, claudeTools);
     } else {
       role = "user";
       blocks = [
@@ -436,13 +454,18 @@ export function planEffortMessages(
   return { active, history };
 }
 
+/**
+ * Request fields Claude Code merges into its own request. Without `nativeTools`
+ * the request keeps Claude Code's tool list: its own declared tools plus Pi's
+ * tools from the inert MCP server.
+ */
 export function buildExtraBody(
   modelId: string,
-  nativeTools: Array<Record<string, unknown>>,
+  nativeTools: Array<Record<string, unknown>> | undefined,
   options?: SimpleStreamOptions,
   effortPlan?: EffortMessagePlan,
 ): Record<string, unknown> {
-  const body: Record<string, unknown> = { tools: nativeTools };
+  const body: Record<string, unknown> = nativeTools ? { tools: nativeTools } : {};
   if (options?.maxTokens !== undefined) body.max_tokens = options.maxTokens;
 
   if (effortPlan) {
