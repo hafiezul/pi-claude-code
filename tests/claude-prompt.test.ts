@@ -55,7 +55,7 @@ test("Claude Code mode covers Claude models on Anthropic Messages, whatever the 
   assert.equal(isClaudeModel({ provider: "claude-code", api: "claude-code-stream-json", id: "claude-opus-5-5" }), true);
   assert.equal(isClaudeModel({ provider: "github-copilot", api: "anthropic-messages", id: "claude-haiku-5.5" }), true);
   assert.equal(isClaudeModel({ provider: "my-gateway", api: "anthropic-messages", id: "claude-opus-5-5" }), true);
-  assert.equal(isClaudeModel({ provider: "my-gateway", api: "anthropic-messages", id: "DARE-NoCloud-Nova" }), false);
+  assert.equal(isClaudeModel({ provider: "my-gateway", api: "anthropic-messages", id: "nova-large" }), false);
   assert.equal(isClaudeModel({ provider: "github-copilot", api: "openai-completions", id: "claude-haiku-5.5" }), false);
   assert.equal(isClaudeModel({ provider: "openai", api: "openai-responses", id: "gpt-6.1" }), false);
   assert.equal(isClaudeModel(undefined), false);
