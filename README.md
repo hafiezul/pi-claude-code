@@ -167,6 +167,41 @@ Code treats any non-empty `DISABLE_TELEMETRY` or
 Conversation workers still disable telemetry and nonessential traffic regardless
 of the discovery settings.
 
+## Claude Code mode
+
+While a model from this provider is selected, Pi's core tools are swapped for
+Claude Code's own, so Claude works with the tools it knows from Claude Code.
+Switching to another provider's model brings Pi's tools back.
+
+- **Tools.** `Read`, `Edit`, `Write` and `Bash` replace Pi's `read`, `edit`,
+  `write` and `bash`. Claude Code sends its own definitions of them (names,
+  parameters and descriptions); Pi runs every call with its own tools, so
+  approvals and history work as before. Pi's `ls`, `grep` and `find` are
+  hidden, as Claude Code's default tools on macOS and Linux have no separate
+  search tools; on Windows `grep` and `find` stay. `Read` returns numbered
+  lines (`cat -n` style). `Bash` timeouts are in milliseconds. Background
+  commands (`run_in_background`) and PDF pages are not supported yet.
+- **Claude Code never runs these tools.** Each worker's settings deny every
+  call with permission rules and with a `PreToolUse` hook. `dontAsk` mode alone
+  is not enough: it still lets Claude Code run read-only tools itself.
+- **Instruction files.** Besides the `CLAUDE.md` files Pi already loads, Claude
+  Code's managed policy, `~/.claude/CLAUDE.md`, `~/.claude/rules/`,
+  `.claude/CLAUDE.md`, `.claude/rules/` (rules without a `paths` field) and
+  `CLAUDE.local.md` are loaded, with `@path` imports. A subfolder's
+  `CLAUDE.md` and `CLAUDE.local.md` load once a file in it is read, edited or
+  written. Project files only import files inside their own folder.
+- **`ultrathink`.** A prompt containing `ultrathink` runs at `xhigh` effort for
+  that turn.
+
+Settings (environment variables):
+
+| Variable | Effect |
+| - | - |
+| `PI_CLAUDE_CODE_TOOLS=0` | Turn Claude Code mode off; Pi's tools stay. |
+| `PI_CLAUDE_CODE_CLAUDE_MD=0` | Don't load the extra instruction files. |
+| `PI_CLAUDE_CODE_APPEND_SYSTEM_PROMPT=1` | Keep Claude Code's own system prompt and add Pi's after it, instead of replacing it. |
+| `PI_CLAUDE_CODE_EFFORT_TOOL=1` | Add a `change_reasoning` tool that lets Claude change its effort level. Claude Code has no such tool, so it is off by default. |
+
 ## Usage and billing
 
 Requests made through this extension count against your Claude subscription's

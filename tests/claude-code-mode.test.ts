@@ -1,0 +1,342 @@
+import assert from "node:assert/strict";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { closeClaudeProcesses, workerSettings } from "../src/claude-cli.ts";
+import {
+  findImports,
+  hasPathsFrontmatter,
+  launchInstructionFiles,
+  stripBlockComments,
+  subfolderInstructionFiles,
+  subfoldersToFile,
+} from "../src/claude-md.ts";
+import { orderContextFiles, planActiveTools, type ModeState } from "../src/claude-mode.ts";
+import { CLAUDE_CODE_TOOL_DESCRIPTIONS, isClaudeCodeTool } from "../src/claude-tools/names.ts";
+import {
+  bashTimeoutSeconds,
+  claudeBashTool,
+  claudeEditTool,
+  claudeReadTool,
+  numberLines,
+  replaceAll,
+  resolveToolPath,
+} from "../src/claude-tools/tools.ts";
+import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
+import { streamClaudeCode } from "../src/stream.ts";
+import { buildExtraBody, prepareFrames } from "../src/transcript.ts";
+
+async function tempDir(t: { after: (fn: () => Promise<void>) => void }): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "pi-claude-code-mode-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+// ---------------------------------------------------------------- worker settings
+
+test("worker settings stay unchanged without Claude Code tools", () => {
+  assert.deepEqual(workerSettings({ tools: [] }, []), { env: { CLAUDE_CODE_EXTRA_BODY: '{"tools":[]}' } });
+});
+
+test("worker settings deny every Claude Code tool call twice over", () => {
+  const settings = workerSettings({}, ["Read", "Edit", "Write", "Bash"]) as {
+    permissions: { deny: string[] };
+    hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ type: string; command: string }> }> };
+  };
+  // Scoped rules keep the tools declared to the model but deny every call.
+  assert.deepEqual(settings.permissions.deny, ["Read(//**)", "Edit(//**)", "Write(//**)", "Bash(**)"]);
+  const hook = settings.hooks.PreToolUse[0]!;
+  assert.equal(hook.matcher, "*");
+  const printed = /^printf '%s' '(.*)'$/u.exec(hook.hooks[0]!.command)?.[1];
+  assert.ok(printed && !printed.includes("'"), "the denial must survive single-quoted shell");
+  assert.equal(JSON.parse(printed!).hookSpecificOutput.permissionDecision, "deny");
+  assert.throws(() => workerSettings({}, ["WebFetch"]), /No deny rule/u);
+});
+
+// ---------------------------------------------------------------- provider side
+
+test("recognizes only this extension's Claude Code tools", () => {
+  assert.equal(isClaudeCodeTool({ name: "Read", description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Read }), true);
+  assert.equal(isClaudeCodeTool({ name: "Read", description: "Another extension's Read" }), false);
+  assert.equal(isClaudeCodeTool({ name: "read", description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Read }), false);
+});
+
+test("replays Claude Code tool calls under their own names", () => {
+  const frames = prepareFrames(
+    [
+      { role: "user", content: "go", timestamp: 0 },
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "t1", name: "Read", arguments: { file_path: "/a" } },
+          { type: "toolCall", id: "t2", name: "todo", arguments: {} },
+        ],
+        api: "other",
+        provider: "other",
+        model: "other",
+        usage: {} as never,
+        stopReason: "toolUse",
+        timestamp: 0,
+      },
+      { role: "toolResult", toolCallId: "t1", toolName: "Read", content: [{ type: "text", text: "1\tx" }], isError: false, timestamp: 0 },
+      { role: "toolResult", toolCallId: "t2", toolName: "todo", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 0 },
+    ] as never,
+    new Set(["Read"]),
+  );
+  const names = (frames[1]!.message.content as Array<{ name: string }>).map((block) => block.name);
+  assert.deepEqual(names, ["Read", "mcp__pi__todo"]);
+});
+
+test("leaves the tool list to Claude Code when its own tools are declared", () => {
+  assert.equal("tools" in buildExtraBody("claude-opus-5-5", undefined), false);
+  assert.deepEqual(buildExtraBody("claude-opus-5-5", []).tools, []);
+});
+
+test("launches Claude Code with its own tools declared and blocked", async (t) => {
+  const root = await tempDir(t);
+  const record = join(root, "launch.json");
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+import {readFileSync, writeFileSync} from "node:fs";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
+  process.exit(0);
+}
+const arg = name => process.argv[process.argv.indexOf(name) + 1];
+const mcp = JSON.parse(arg("--mcp-config")).mcpServers.pi;
+writeFileSync(${JSON.stringify(record)}, JSON.stringify({
+  tools: arg("--tools"),
+  promptFlag: process.argv.find(a => a.endsWith("system-prompt-file")),
+  settings: JSON.parse(readFileSync(arg("--settings"), "utf8")),
+  manifest: JSON.parse(readFileSync(mcp.args[1], "utf8")).map(t => t.name),
+}));
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type === "control_request") {
+    console.log(JSON.stringify({type: "control_response", response: {subtype: "success", request_id: frame.request_id, response: {models: []}}}));
+    continue;
+  }
+  if (frame.type !== "user") continue;
+  const usage = {input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
+  const content = [{type: "tool_use", id: "toolu_1", name: "Read", input: {file_path: "/tmp/x"}}];
+  console.log(JSON.stringify({type: "stream_event", event: {type: "message_stop"}}));
+  console.log(JSON.stringify({type: "assistant", message: {id: "m1", role: "assistant", content, stop_reason: "tool_use", usage}}));
+  console.log(JSON.stringify({type: "result", subtype: "error_max_turns", is_error: true, usage}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+  t.after(() => closeClaudeProcesses());
+
+  const model = CLAUDE_CODE_MODELS.find((candidate) => candidate.id === "claude-opus-5-5")!;
+  const tools = [
+    { name: "Read", description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Read, parameters: { type: "object", properties: {} } },
+    { name: "Bash", description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Bash, parameters: { type: "object", properties: {} } },
+    { name: "todo", description: "Track tasks", parameters: { type: "object", properties: {} } },
+  ];
+  const stream = streamClaudeCode(
+    model,
+    {
+      messages: [
+        { role: "system", content: "system", toolsAdded: tools, timestamp: 0 },
+        { role: "user", content: [{ type: "text", text: "read it" }], timestamp: 0 },
+      ],
+    } as never,
+    { env: { PI_CLAUDE_CODE_COMMAND: executable }, timeoutMs: 5_000, cacheRetention: "none" } as never,
+  );
+  const message = await stream.result();
+  assert.equal(message.stopReason, "toolUse", message.errorMessage);
+  assert.deepEqual(
+    message.content.map((block) => (block.type === "toolCall" ? block.name : block.type)),
+    ["Read"],
+  );
+
+  const launch = JSON.parse(await readFile(record, "utf8"));
+  assert.equal(launch.tools, "Read,Bash");
+  assert.equal(launch.promptFlag, "--system-prompt-file");
+  assert.deepEqual(launch.manifest, ["todo"]);
+  assert.deepEqual(launch.settings.permissions.deny, ["Read(//**)", "Bash(**)"]);
+  assert.equal("tools" in JSON.parse(launch.settings.env.CLAUDE_CODE_EXTRA_BODY), false);
+  assert.ok(launch.settings.hooks.PreToolUse.length);
+
+  // Opt-in: keep Claude Code's own system prompt and append Pi's.
+  const appended = streamClaudeCode(
+    model,
+    { messages: [{ role: "system", content: "system", timestamp: 0 }, { role: "user", content: "hi", timestamp: 0 }] } as never,
+    {
+      env: { PI_CLAUDE_CODE_COMMAND: executable, PI_CLAUDE_CODE_APPEND_SYSTEM_PROMPT: "1" },
+      timeoutMs: 5_000,
+      cacheRetention: "none",
+    } as never,
+  );
+  await appended.result();
+  const second = JSON.parse(await readFile(record, "utf8"));
+  assert.equal(second.promptFlag, "--append-system-prompt-file");
+  assert.equal(second.tools, "");
+  assert.equal(second.settings.permissions, undefined);
+});
+
+// ---------------------------------------------------------------- Pi-side tools
+
+test("numbers lines like cat -n and points to the next offset", () => {
+  assert.equal(numberLines("a\r\nb\n").text, "1\ta\n2\tb\n3\t");
+  const part = numberLines("a\nb\nc\nd", { offset: 2, limit: 2 });
+  assert.equal(part.text, "2\tb\n3\tc\n\n[Showed lines 2-3 of 4. Use offset=4 to read more.]");
+  assert.throws(() => numberLines("a", { offset: 5 }), /past the end/u);
+  const long = numberLines("x".repeat(3_000));
+  assert.match(long.text, /line cut at 2000 characters/u);
+  assert.equal(numberLines("x".repeat(3_000), { allowLarge: true }).text.length, 3_002);
+});
+
+test("maps Claude Code's parameters to Pi's", () => {
+  assert.equal(bashTimeoutSeconds(undefined), 120);
+  assert.equal(bashTimeoutSeconds(1_500), 2);
+  assert.equal(bashTimeoutSeconds(9_999_999), 600);
+  assert.equal(resolveToolPath("/work", "src/a.ts"), "/work/src/a.ts");
+  assert.equal(resolveToolPath("/work", "/abs"), "/abs");
+  assert.deepEqual(replaceAll("a-a-a", "a", "b"), { content: "b-b-b", count: 3 });
+  assert.throws(() => replaceAll("abc", "z", "y"), /not found/u);
+});
+
+test("runs Read, Edit and Bash with Claude Code's parameters", async (t) => {
+  const root = await tempDir(t);
+  const file = join(root, "notes.txt");
+  await writeFile(file, "one\ntwo\none\n", "utf8");
+  const ctx = { cwd: root, sessionManager: { getSessionId: () => "test-session", getSessionFile: () => undefined, getSessionDir: () => undefined } } as never;
+  const text = (result: { content: Array<{ type: string; text?: string }> }) =>
+    result.content.map((block) => block.text ?? "").join("");
+
+  assert.equal(text(await claudeReadTool.execute("1", { file_path: "notes.txt", limit: 1 }, undefined, undefined, ctx)), "1\tone\n\n[Showed lines 1-1 of 4. Use offset=2 to read more.]");
+  await assert.rejects(claudeReadTool.execute("2", { file_path: "missing.txt" }, undefined, undefined, ctx), /does not exist/u);
+
+  await claudeEditTool.execute("3", { file_path: file, old_string: "one", new_string: "1", replace_all: true }, undefined, undefined, ctx);
+  assert.equal(await readFile(file, "utf8"), "1\ntwo\n1\n");
+  await claudeEditTool.execute("4", { file_path: file, old_string: "two", new_string: "2" }, undefined, undefined, ctx);
+  assert.equal(await readFile(file, "utf8"), "1\n2\n1\n");
+  await claudeEditTool.execute("5", { file_path: join(root, "new.txt"), old_string: "", new_string: "fresh" }, undefined, undefined, ctx);
+  assert.equal(await readFile(join(root, "new.txt"), "utf8"), "fresh");
+
+  if (process.platform !== "win32") {
+    const result = await claudeBashTool.execute("6", { command: "printf hi", timeout: 5_000 }, undefined, undefined, ctx);
+    assert.match(text(result), /hi/u);
+  }
+  await assert.rejects(
+    claudeBashTool.execute("7", { command: "sleep 1", run_in_background: true }, undefined, undefined, ctx),
+    /Background commands/u,
+  );
+});
+
+// ---------------------------------------------------------------- mode switching
+
+test("swaps Pi's core tools for Claude Code's and back", () => {
+  const state: ModeState = { on: false, removed: [] };
+  const on = planActiveTools(["read", "bash", "edit", "write", "grep", "find", "ls", "todo"], state, true, { platform: "linux" });
+  assert.deepEqual(on.sort(), ["Bash", "Edit", "Read", "Write", "todo"]);
+  const off = planActiveTools(on, state, false, { platform: "linux" });
+  assert.deepEqual(off.sort(), ["bash", "edit", "find", "grep", "ls", "read", "todo", "write"].sort());
+
+  const windows = planActiveTools(["read", "grep", "find", "ls"], { on: false, removed: [] }, true, { platform: "win32" });
+  assert.deepEqual(windows.sort(), ["Read", "find", "grep"]);
+
+  // A selection that still holds Claude Code's tools from an earlier session.
+  const persisted = planActiveTools(["Read", "Bash", "todo"], { on: false, removed: [] }, false);
+  assert.deepEqual(persisted.sort(), ["bash", "read", "todo"]);
+
+  // A user who turned bash off doesn't get Bash.
+  assert.deepEqual(planActiveTools(["read"], { on: false, removed: [] }, true).sort(), ["Read"]);
+  assert.deepEqual(
+    planActiveTools(["read"], { on: false, removed: [] }, true, { effortTool: true }).sort(),
+    ["Read", "change_reasoning"],
+  );
+});
+
+// ---------------------------------------------------------------- CLAUDE.md
+
+test("parses imports, comments and path-scoped rules", () => {
+  assert.deepEqual(findImports("See @README.md and `@skip.md`\n```\n@fenced.md\n```\n- @docs/a\\ b.md, @~/x.md"), [
+    "README.md",
+    "docs/a b.md",
+    "~/x.md",
+  ]);
+  assert.deepEqual(findImports("email me@example.com or @someone"), []);
+  assert.equal(stripBlockComments("a\n<!-- note -->\nb\n```\n<!-- kept -->\n```"), "a\nb\n```\n<!-- kept -->\n```");
+  assert.equal(hasPathsFrontmatter("---\npaths:\n  - src/**\n---\nbody"), true);
+  assert.equal(hasPathsFrontmatter("---\ntitle: x\n---\nbody"), false);
+});
+
+test("loads Claude Code's launch files that Pi skips, in Claude Code's order", async (t) => {
+  const root = await tempDir(t);
+  const config = join(root, "config");
+  const repo = join(root, "repo");
+  const cwd = join(repo, "app");
+  await mkdir(join(config, "rules"), { recursive: true });
+  await mkdir(join(cwd, ".claude", "rules"), { recursive: true });
+  await mkdir(join(repo, "docs"), { recursive: true });
+  await writeFile(join(config, "CLAUDE.md"), "user prefs", "utf8");
+  await writeFile(join(config, "rules", "style.md"), "user rule", "utf8");
+  await writeFile(join(repo, "CLAUDE.md"), "repo rules @docs/guide.md @../outside.md", "utf8");
+  await writeFile(join(repo, "docs", "guide.md"), "guide", "utf8");
+  await writeFile(join(root, "outside.md"), "should not load", "utf8");
+  await writeFile(join(cwd, "CLAUDE.md"), "app rules (Pi loads this one)", "utf8");
+  await writeFile(join(cwd, "CLAUDE.local.md"), "<!-- private -->\nlocal notes", "utf8");
+  await writeFile(join(cwd, ".claude", "CLAUDE.md"), "dot claude", "utf8");
+  await writeFile(join(cwd, ".claude", "rules", "always.md"), "always rule", "utf8");
+  await writeFile(join(cwd, ".claude", "rules", "scoped.md"), "---\npaths:\n  - src/**\n---\nscoped", "utf8");
+
+  const files = await launchInstructionFiles({
+    cwd,
+    alreadyLoaded: [join(cwd, "CLAUDE.md")],
+    configDir: config,
+    managedPolicy: join(root, "no-policy.md"),
+  });
+  assert.deepEqual(
+    files.map((file) => [file.path.slice(root.length + 1), file.content]),
+    [
+      ["config/CLAUDE.md", "user prefs"],
+      ["config/rules/style.md", "user rule"],
+      ["repo/CLAUDE.md", "repo rules @docs/guide.md @../outside.md"],
+      ["repo/docs/guide.md", "guide"],
+      ["repo/app/.claude/CLAUDE.md", "dot claude"],
+      ["repo/app/.claude/rules/always.md", "always rule"],
+      ["repo/app/CLAUDE.local.md", "local notes"],
+    ],
+  );
+
+  const piFiles = [
+    { path: join(root, "pi-agent", "AGENTS.md"), content: "pi global" },
+    { path: join(cwd, "CLAUDE.md"), content: "app" },
+  ];
+  const ordered = orderContextFiles(cwd, piFiles, files, config).map((file) => file.path.slice(root.length + 1));
+  assert.deepEqual(ordered, [
+    "pi-agent/AGENTS.md",
+    "config/CLAUDE.md",
+    "config/rules/style.md",
+    "repo/CLAUDE.md",
+    "repo/docs/guide.md",
+    "repo/app/CLAUDE.md",
+    "repo/app/.claude/CLAUDE.md",
+    "repo/app/.claude/rules/always.md",
+    "repo/app/CLAUDE.local.md",
+  ]);
+});
+
+test("loads a subfolder's CLAUDE.md once a file there is used", async (t) => {
+  const root = await tempDir(t);
+  await mkdir(join(root, "api", "tests"), { recursive: true });
+  await writeFile(join(root, "api", "CLAUDE.md"), "api rules", "utf8");
+  await writeFile(join(root, "api", "tests", "CLAUDE.local.md"), "test notes", "utf8");
+  assert.deepEqual(subfoldersToFile(root, "api/tests/a.ts"), [join(root, "api"), join(root, "api", "tests")]);
+  assert.deepEqual(subfoldersToFile(root, "a.ts"), []);
+  assert.deepEqual(subfoldersToFile(root, "/elsewhere/a.ts"), []);
+
+  const loaded = new Set<string>();
+  const first = await subfolderInstructionFiles(root, join(root, "api", "tests", "a.ts"), loaded);
+  assert.deepEqual(first.map((file) => file.content), ["api rules", "test notes"]);
+  assert.deepEqual(await subfolderInstructionFiles(root, join(root, "api", "b.ts"), loaded), []);
+});

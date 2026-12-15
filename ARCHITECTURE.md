@@ -95,3 +95,27 @@ composition such as `oneOf`, `allOf`, and `anyOf` may be simplified or removed.
 Exact mid-conversation tool additions and removals, including prompt-cache
 preservation, work only on supported models. Other cases fall back to the
 current tool state and may lose prompt-cache reuse.
+
+## Claude Code mode
+
+`src/claude-mode.ts` swaps Pi's core tools for Pi-side `Read`, `Edit`, `Write`
+and `Bash` (`src/claude-tools/`) while a Claude Code model is selected. They
+take Claude Code's parameter names and run on Pi's own tool implementations.
+
+When the current tools include them, the provider:
+
+- launches Claude Code with `--tools "Read,Edit,Write,Bash"` (the active ones),
+  so Claude Code declares its own definitions of them;
+- leaves `tools` out of `CLAUDE_CODE_EXTRA_BODY`, so the request keeps Claude
+  Code's tool list: its own tools plus Pi's other tools from the inert MCP
+  server. Mid-conversation tool changes need Pi's full list and are off then;
+- replays earlier calls to these tools under their own names, without the
+  `mcp__pi__` prefix;
+- writes permission deny rules (`Read(//**)`, `Edit(//**)`, `Write(//**)`,
+  `Bash(**)`) and a `PreToolUse` hook that denies every call into the worker's
+  settings. The scoped rules keep the tools declared but deny every call, and
+  they hold even if the hook cannot run, which Claude Code treats as
+  non-blocking.
+
+The model's call comes back to Pi exactly like a call to one of Pi's MCP tools,
+and nothing is renamed in the relay.

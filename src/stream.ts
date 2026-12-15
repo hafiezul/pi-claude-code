@@ -16,6 +16,7 @@ import {
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { describeUsageCreditsRejection } from "./billing.ts";
+import { isClaudeCodeTool } from "./claude-tools/names.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
 import { nativeModel, supportsNativeToolChanges } from "./model-catalog.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
@@ -350,10 +351,15 @@ export function streamClaudeCode(
   void (async () => {
     try {
       const context = { ...sourceContext, messages: prepareMessages(sourceContext.messages, model) };
-      const nativeTranscript = prepareNativeTranscript(
-        context.messages,
-        supportsNativeToolChanges(model.id),
-      );
+      // Claude Code mode: Claude Code declares its own core tools (Read, Bash, ...),
+      // so the request keeps Claude Code's tool list instead of Pi's full replacement.
+      // Mid-conversation tool changes need that replacement, so they are off then.
+      const claudeTools = getCurrentTools(context.messages)
+        .filter(isClaudeCodeTool)
+        .map((tool) => tool.name);
+      const nativeTranscript = claudeTools.length
+        ? undefined
+        : prepareNativeTranscript(context.messages, supportsNativeToolChanges(model.id));
       const transcript = nativeTranscript ? context : collapseSystemMessages(context);
       const initialSystem = getInitialSystemMessage(transcript.messages);
       const systemPrompt = nativeTranscript
@@ -362,13 +368,13 @@ export function streamClaudeCode(
           : ""
         : getCurrentSystemPrompt(transcript.messages);
       const tools = getCurrentTools(transcript.messages);
-      const frames = prepareFrames(transcript.messages);
+      const frames = prepareFrames(transcript.messages, new Set(claudeTools));
       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
-      const preparedTools = prepareTools(tools);
+      const preparedTools = prepareTools(tools.filter((tool) => !isClaudeCodeTool(tool)));
       const effortPlan = planEffortMessages(model, transcript.messages, options);
       const extraBody = buildExtraBody(
         model.id,
-        nativeTranscript?.requestTools ?? preparedTools.nativeTools,
+        claudeTools.length ? undefined : (nativeTranscript?.requestTools ?? preparedTools.nativeTools),
         options,
         effortPlan,
       );
@@ -386,6 +392,7 @@ export function streamClaudeCode(
         systemPrompt,
         manifest: preparedTools.manifest,
         extraBody,
+        claudeTools,
         signal: options?.signal,
         timeoutMs: options?.timeoutMs,
         env: options?.env,

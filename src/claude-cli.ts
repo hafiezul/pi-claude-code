@@ -52,6 +52,12 @@ export interface RunClaudeInput {
   systemPrompt: string;
   manifest: ToolManifestEntry[];
   extraBody: Record<string, unknown>;
+  /**
+   * Claude Code's own tools (such as Read and Bash) whose definitions Claude Code
+   * sends itself. The launch settings stop Claude Code from running them, so the
+   * model's calls come back to Pi like any other tool call.
+   */
+  claudeTools?: string[];
   signal?: AbortSignal;
   timeoutMs?: number;
   env?: Record<string, string | undefined>;
@@ -962,6 +968,55 @@ function frameHistoryHash(frames: NativeFrame[]): string {
   );
 }
 
+/** Opt-in: keep Claude Code's own system prompt and append Pi's to it. */
+export const APPEND_SYSTEM_PROMPT_ENV = "PI_CLAUDE_CODE_APPEND_SYSTEM_PROMPT";
+
+function appendSystemPrompt(env: Record<string, string | undefined>): boolean {
+  return envFlagEnabled(envValue(env, APPEND_SYSTEM_PROMPT_ENV));
+}
+
+/** Deny rules that block every call of Claude Code's own core tools while keeping them declared. */
+const CLAUDE_TOOL_DENY_RULES: Record<string, string> = {
+  Read: "Read(//**)",
+  Edit: "Edit(//**)",
+  Write: "Write(//**)",
+  Bash: "Bash(**)",
+};
+
+const PI_RUNS_TOOLS = "Pi runs this tool; Claude Code must not.";
+
+/**
+ * Settings for a conversation worker. When Claude Code's own tools are declared,
+ * two independent layers stop Claude Code from running them, because Pi must
+ * run every tool call (approvals, its own sandboxing and history):
+ *
+ * - permission deny rules, which Claude Code evaluates without starting a
+ *   process and which fail closed;
+ * - a PreToolUse hook that denies every call. A hook that cannot run is not
+ *   blocking in Claude Code, so the deny rules are the layer that must hold.
+ *
+ * `dontAsk` alone is not enough: it still runs read-only tools such as Read and
+ * read-only Bash commands.
+ */
+export function workerSettings(extraBody: Record<string, unknown>, claudeTools: string[]): Record<string, unknown> {
+  const settings: Record<string, unknown> = { env: { CLAUDE_CODE_EXTRA_BODY: JSON.stringify(extraBody) } };
+  if (!claudeTools.length) return settings;
+  const unknown = claudeTools.filter((name) => !CLAUDE_TOOL_DENY_RULES[name]);
+  if (unknown.length) throw new Error(`No deny rule for Claude Code tool: ${unknown.join(", ")}`);
+  settings.permissions = { deny: claudeTools.map((name) => CLAUDE_TOOL_DENY_RULES[name]) };
+  const denial = JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: PI_RUNS_TOOLS,
+    },
+  });
+  settings.hooks = {
+    PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: `printf '%s' '${denial}'` }] }],
+  };
+  return settings;
+}
+
 function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
   const timeoutMs = input.timeoutMs ?? 180_000;
   const env = processEnvironment(input.env, input.extraBody);
@@ -974,6 +1029,7 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
       env,
       extraBody: input.extraBody,
       manifest: input.manifest,
+      claudeTools: input.claudeTools ?? [],
       model: input.model,
       systemPrompt: input.systemPrompt,
       timeoutMs,
@@ -1022,7 +1078,7 @@ class ClaudeProcess {
     try {
       await Promise.all([
         writeFile(toolsPath, JSON.stringify(input.manifest), "utf8"),
-        writeFile(settingsPath, JSON.stringify({ env: { CLAUDE_CODE_EXTRA_BODY: JSON.stringify(input.extraBody) } }), "utf8"),
+        writeFile(settingsPath, JSON.stringify(workerSettings(input.extraBody, input.claudeTools ?? [])), "utf8"),
         writeFile(systemPath, input.systemPrompt, "utf8"),
       ]);
 
@@ -1047,8 +1103,8 @@ class ClaudeProcess {
         "--verbose",
         "--include-partial-messages",
         "--tools",
-        "",
-        "--system-prompt-file",
+        (input.claudeTools ?? []).join(","),
+        appendSystemPrompt(env) ? "--append-system-prompt-file" : "--system-prompt-file",
         systemPath,
         "--settings",
         settingsPath,
