@@ -1,5 +1,5 @@
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { formatSkillsForPrompt, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { ancestorFolders, claudeConfigDir, launchInstructionFiles, subfolderInstructionFiles, subfolderInstructionText } from "./claude-md.ts";
 import { CLAUDE_CODE_TOOL_NAMES, type ClaudeCodeToolName } from "./claude-tools/names.ts";
@@ -136,13 +136,23 @@ export function orderContextFiles(
     .map((entry) => entry.file);
 }
 
+/** Custom message type of a subfolder's instruction files. */
+export const SUBFOLDER_INSTRUCTIONS_MESSAGE = "claude-code-instructions";
+
+/** Pi's skills list, telling Claude to load a skill's file with Read. */
+export function skillsSection(skills: Parameters<typeof formatSkillsForPrompt>[0]): string {
+  return formatSkillsForPrompt(skills, "read").replace("Use the read tool", "Use the Read tool").trim();
+}
+
 function isInsideFolder(folder: string, path: string): boolean {
   const rel = relative(folder, path);
   return !!rel && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
 export function registerClaudeCodeMode(pi: ExtensionAPI): void {
-  if (!settingOn(MODE_ENV, true)) return;
+  const modeEnabled = settingOn(MODE_ENV, true);
+  // Registered even with the mode off: a session that used them must still be able
+  // to switch back to Pi's tools, which needs the names to be known tools.
   registerClaudeCodeTools(pi);
 
   const effortTool = settingOn(EFFORT_TOOL_ENV, false);
@@ -168,7 +178,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   let loadedFolders = new Set<string>();
   let ultrathinkRestore: string | undefined;
 
-  const wanted = (ctx: ExtensionContext) => ctx.model?.provider === PROVIDER_ID;
+  const wanted = (ctx: ExtensionContext) => modeEnabled && ctx.model?.provider === PROVIDER_ID;
   const sync = (ctx: ExtensionContext) => {
     const active = pi.getActiveTools();
     const allowEffortTool = effortTool && !!ctx.model && supportsEffortMessages(ctx.model.id);
@@ -184,8 +194,14 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
 
   pi.on("before_agent_start", async (event, ctx) => {
     sync(ctx);
-    if (!state.on || !settingOn(CLAUDE_MD_ENV, true)) return;
     const options = event.systemPromptOptions;
+    // Pi lists skills only when its own read or bash tool is declared. Keep them,
+    // pointing at Read, which can load a skill's file.
+    if (state.on && options.skills.length && !options.sections.skills) {
+      const skills = skillsSection(options.skills);
+      if (skills) options.sections.skills = skills;
+    }
+    if (!state.on || !settingOn(CLAUDE_MD_ENV, true)) return;
     const extra = await launchInstructionFiles({
       cwd: ctx.cwd,
       alreadyLoaded: options.contextFiles.map((file) => file.path),
@@ -209,7 +225,13 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     if (typeof filePath !== "string") return undefined;
     const files = await subfolderInstructionFiles(ctx.cwd, filePath, loadedFolders);
     if (!files.length) return undefined;
-    return { content: [...event.content, { type: "text" as const, text: subfolderInstructionText(files) }] };
+    // A user-role reminder, as Claude Code sends it, not text inside the tool result:
+    // Claude treats instructions that arrive in tool output as untrusted data.
+    pi.sendMessage(
+      { customType: SUBFOLDER_INSTRUCTIONS_MESSAGE, content: subfolderInstructionText(files), display: false },
+      { deliverAs: "steer" },
+    );
+    return undefined;
   });
 
   // `ultrathink` in a prompt raises effort to xhigh for that run, as in Claude Code's terminal.
