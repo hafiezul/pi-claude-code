@@ -64,30 +64,20 @@ export function planActiveTools(
   active: string[],
   state: ModeState,
   want: boolean,
-  options: {
-    platform?: NodeJS.Platform;
-    effortTool?: boolean;
-    /**
-     * Keep Pi's tools active next to Claude Code's. For codemode's `only` mode, which
-     * hides Pi's tools from Claude but still lets scripts call them.
-     */
-    keepPiTools?: boolean;
-  } = {},
+  options: { platform?: NodeJS.Platform; effortTool?: boolean } = {},
 ): string[] {
   const hidden = hiddenTools(options.platform ?? process.platform);
   const ours: string[] = [...CLAUDE_CODE_TOOL_NAMES, EFFORT_TOOL_NAME];
   if (want) {
-    // Pi's tools that are, or were, replaced: also the ones an earlier keepPiTools run kept.
-    const restored = state.on ? state.removed : [];
-    const piTools = unique([...restored, ...active.filter((name) => name in REPLACEMENTS || hidden.includes(name))]);
-    const replaced = options.keepPiTools ? [] : piTools;
+    const replaced = unique([
+      ...(state.on ? state.removed : []),
+      ...active.filter((name) => name in REPLACEMENTS || hidden.includes(name)),
+    ]);
     state.removed = replaced;
     state.on = true;
-    const added = piTools.filter((name) => name in REPLACEMENTS).map((name) => REPLACEMENTS[name]!);
+    const added = replaced.filter((name) => name in REPLACEMENTS).map((name) => REPLACEMENTS[name]!);
     const effort = options.effortTool ? [EFFORT_TOOL_NAME] : [];
-    const kept = [...active, ...(options.keepPiTools ? restored : [])].filter(
-      (name) => !replaced.includes(name) && (name !== EFFORT_TOOL_NAME || options.effortTool),
-    );
+    const kept = active.filter((name) => !replaced.includes(name) && (name !== EFFORT_TOOL_NAME || options.effortTool));
     return unique([...kept, ...added, ...effort]);
   }
   // Off. Also undo a persisted selection that still holds Claude Code's tools.
@@ -153,8 +143,12 @@ export function orderContextFiles(
 /** Custom message type of a subfolder's instruction files. */
 export const SUBFOLDER_INSTRUCTIONS_MESSAGE = "claude-code-instructions";
 
-/** Pi's skills list, telling Claude to load a skill's file with Read. */
-export function skillsSection(skills: Parameters<typeof formatSkillsForPrompt>[0]): string {
+/**
+ * Pi's skills list, telling Claude to load a skill's file with Read, or, when Read is
+ * reachable only through codemode scripts, naming no tool.
+ */
+export function skillsSection(skills: Parameters<typeof formatSkillsForPrompt>[0], readHidden = false): string {
+  if (readHidden) return formatSkillsForPrompt(skills, "indirect").trim();
   return formatSkillsForPrompt(skills, "read").replace("Use the read tool", "Use the Read tool").trim();
 }
 
@@ -177,8 +171,9 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   const modeEnabled = settingOn(MODE_ENV, true);
   // Registered even with the mode off: a session that used them must still be able
   // to switch back to Pi's tools, which needs the names to be known tools.
-  let exposure: "direct" | "model-only" = "direct";
-  registerClaudeCodeTools(pi, exposure);
+  // They are ordinary `direct` tools, so codemode treats them like Pi's own: declared
+  // next to `codemode` in its `on` mode, reachable only from scripts in `only` mode.
+  registerClaudeCodeTools(pi);
 
   const effortTool = settingOn(EFFORT_TOOL_ENV, false);
   if (effortTool) {
@@ -205,17 +200,9 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
 
   const wanted = (ctx: ExtensionContext) => modeEnabled && ctx.model?.provider === PROVIDER_ID;
   const sync = (ctx: ExtensionContext) => {
-    // Codemode's `only` mode hides active `direct` tools. Claude Code's tools then become
-    // `model-only`, so Claude still sees them, and Pi's tools stay active for scripts.
-    const codemodeOnly = wanted(ctx) && codemodeHidesTools(pi, pi.getActiveTools());
-    const nextExposure = codemodeOnly ? "model-only" : "direct";
-    if (nextExposure !== exposure) {
-      exposure = nextExposure;
-      registerClaudeCodeTools(pi, exposure);
-    }
     const active = pi.getActiveTools();
     const allowEffortTool = effortTool && !!ctx.model && supportsEffortMessages(ctx.model.id);
-    const next = planActiveTools(active, state, wanted(ctx), { effortTool: allowEffortTool, keepPiTools: codemodeOnly });
+    const next = planActiveTools(active, state, wanted(ctx), { effortTool: allowEffortTool });
     if (!sameTools(next, active)) pi.setActiveTools(next);
   };
 
@@ -228,10 +215,11 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   pi.on("before_agent_start", async (event, ctx) => {
     sync(ctx);
     const options = event.systemPromptOptions;
-    // Pi lists skills only when its own read or bash tool is declared. Keep them,
+    // Pi lists skills only when its own read or bash tool is selected. Keep them,
     // pointing at Read, which can load a skill's file.
     if (state.on && options.skills.length && !options.sections.skills) {
-      const skills = skillsSection(options.skills);
+      const readHidden = options.hiddenTools?.includes("Read") || codemodeHidesTools(pi, pi.getActiveTools());
+      const skills = skillsSection(options.skills, readHidden);
       if (skills) options.sections.skills = skills;
     }
     if (!state.on || !settingOn(CLAUDE_MD_ENV, true)) return;
