@@ -1,6 +1,6 @@
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /**
  * Claude Code's instruction files that Pi does not load by itself, following
@@ -215,9 +215,9 @@ export async function subfolderInstructionFiles(
   return collector.files;
 }
 
-/** Text added to a tool result when a subfolder's instructions load. */
+/** The reminder sent after a tool result when a subfolder's instructions load, in Claude Code's wording. */
 export function subfolderInstructionText(files: InstructionFile[]): string {
   return files
-    .map((file) => `Instructions from ${file.path} (loaded because you worked in ${basename(dirname(file.path))}/):\n\n${file.content}`)
+    .map((file) => `<system-reminder>\nContents of ${file.path}:\n\n${file.content}\n</system-reminder>`)
     .join("\n\n");
 }

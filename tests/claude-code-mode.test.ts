@@ -10,9 +10,11 @@ import {
   launchInstructionFiles,
   stripBlockComments,
   subfolderInstructionFiles,
+  subfolderInstructionText,
   subfoldersToFile,
 } from "../src/claude-md.ts";
-import { orderContextFiles, planActiveTools, type ModeState } from "../src/claude-mode.ts";
+import claudeCodeExtension from "../src/index.ts";
+import { orderContextFiles, planActiveTools, skillsSection, SUBFOLDER_INSTRUCTIONS_MESSAGE, type ModeState } from "../src/claude-mode.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS, isClaudeCodeTool } from "../src/claude-tools/names.ts";
 import {
   bashTimeoutSeconds,
@@ -339,4 +341,88 @@ test("loads a subfolder's CLAUDE.md once a file there is used", async (t) => {
   const first = await subfolderInstructionFiles(root, join(root, "api", "tests", "a.ts"), loaded);
   assert.deepEqual(first.map((file) => file.content), ["api rules", "test notes"]);
   assert.deepEqual(await subfolderInstructionFiles(root, join(root, "api", "b.ts"), loaded), []);
+  assert.equal(
+    subfolderInstructionText([{ path: "/p/api/CLAUDE.md", content: "api rules" }]),
+    "<system-reminder>\nContents of /p/api/CLAUDE.md:\n\napi rules\n</system-reminder>",
+  );
+});
+
+// ---------------------------------------------------------------- extension wiring
+
+interface FakePi {
+  handlers: Map<string, Array<(event: any, ctx: any) => unknown>>;
+  tools: string[];
+  active: string[];
+  sent: Array<{ message: any; options: any }>;
+  pi: any;
+}
+
+function fakePi(): FakePi {
+  const fake: FakePi = { handlers: new Map(), tools: [], active: [], sent: [], pi: undefined };
+  fake.pi = {
+    registerProvider() {},
+    registerCommand() {},
+    registerTool: (tool: { name: string }) => fake.tools.push(tool.name),
+    on: (name: string, handler: (event: any, ctx: any) => unknown) =>
+      fake.handlers.set(name, [...(fake.handlers.get(name) ?? []), handler]),
+    getActiveTools: () => [...fake.active],
+    setActiveTools: (names: string[]) => (fake.active = [...names]),
+    sendMessage: (message: any, options: any) => fake.sent.push({ message, options }),
+    getThinkingLevel: () => "medium",
+    setThinkingLevel() {},
+  };
+  return fake;
+}
+
+async function emit(fake: FakePi, name: string, event: any, ctx: any): Promise<unknown[]> {
+  const results = [];
+  for (const handler of fake.handlers.get(name) ?? []) results.push(await handler(event, ctx));
+  return results;
+}
+
+test("PI_CLAUDE_CODE_TOOLS=0 still switches a session back from Claude Code's tools", async (t) => {
+  const previous = process.env.PI_CLAUDE_CODE_TOOLS;
+  process.env.PI_CLAUDE_CODE_TOOLS = "0";
+  t.after(() => (previous === undefined ? delete process.env.PI_CLAUDE_CODE_TOOLS : (process.env.PI_CLAUDE_CODE_TOOLS = previous)));
+  const fake = fakePi();
+  claudeCodeExtension(fake.pi);
+  assert.deepEqual(fake.tools.sort(), ["Bash", "Edit", "Read", "Write"]);
+  // A resumed session that used Claude Code mode.
+  fake.active = ["Read", "Bash", "Edit", "Write", "todo"];
+  await emit(fake, "session_start", {}, { model: { provider: "claude-code", id: "claude-opus-5-5" } });
+  assert.deepEqual(fake.active.sort(), ["bash", "edit", "read", "todo", "write"]);
+});
+
+test("keeps skills listed and sends subfolder instructions as a reminder", async (t) => {
+  const root = await tempDir(t);
+  await mkdir(join(root, "api"), { recursive: true });
+  await writeFile(join(root, "api", "CLAUDE.md"), "api rules", "utf8");
+  const previous = process.env.PI_CLAUDE_CODE_TOOLS;
+  delete process.env.PI_CLAUDE_CODE_TOOLS;
+  t.after(() => (previous === undefined ? undefined : (process.env.PI_CLAUDE_CODE_TOOLS = previous)));
+  const fake = fakePi();
+  claudeCodeExtension(fake.pi);
+  const ctx = { model: { provider: "claude-code", id: "claude-opus-5-5" }, cwd: root, hasUI: false };
+  fake.active = ["read", "bash", "edit", "write"];
+  await emit(fake, "session_start", {}, ctx);
+
+  const skill = { name: "demo", description: "A demo skill", filePath: join(root, "SKILL.md"), baseDir: root, source: "test" };
+  const options = { skills: [skill], sections: {} as Record<string, string>, contextFiles: [] };
+  await emit(fake, "before_agent_start", { systemPromptOptions: options }, ctx);
+  assert.equal(options.sections.skills, skillsSection([skill] as never));
+  assert.match(options.sections.skills!, /Use the Read tool/u);
+  assert.match(options.sections.skills!, /<name>demo<\/name>/u);
+
+  const content = [{ type: "text", text: "1\tx" }];
+  const results = await emit(
+    fake,
+    "tool_result",
+    { toolName: "Read", input: { file_path: join(root, "api", "a.ts") }, content, isError: false },
+    ctx,
+  );
+  assert.deepEqual(results, [undefined], "the tool result itself stays unchanged");
+  assert.equal(fake.sent.length, 1);
+  assert.equal(fake.sent[0]!.message.customType, SUBFOLDER_INSTRUCTIONS_MESSAGE);
+  assert.match(fake.sent[0]!.message.content, /^<system-reminder>\nContents of .*api\/CLAUDE\.md:\n\napi rules/u);
+  assert.equal(fake.sent[0]!.options.deliverAs, "steer");
 });
