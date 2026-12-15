@@ -968,11 +968,15 @@ function frameHistoryHash(frames: NativeFrame[]): string {
   );
 }
 
-/** Opt-in: keep Claude Code's own system prompt and append Pi's to it. */
-export const APPEND_SYSTEM_PROMPT_ENV = "PI_CLAUDE_CODE_APPEND_SYSTEM_PROMPT";
+/**
+ * Which system prompt Claude gets: `claude` (default) keeps Claude Code's own and adds
+ * Pi's after it; `pi` replaces Claude Code's with Pi's.
+ */
+export const SYSTEM_PROMPT_ENV = "PI_CLAUDE_CODE_SYSTEM_PROMPT";
 
-function appendSystemPrompt(env: Record<string, string | undefined>): boolean {
-  return envFlagEnabled(envValue(env, APPEND_SYSTEM_PROMPT_ENV));
+/** Whether Pi's prompt replaces Claude Code's instead of following it. */
+export function replacesSystemPrompt(env: Record<string, string | undefined>): boolean {
+  return envValue(env, SYSTEM_PROMPT_ENV)?.trim().toLowerCase() === "pi";
 }
 
 /** Deny rules that block every call of Claude Code's own core tools while keeping them declared. */
@@ -1104,7 +1108,7 @@ class ClaudeProcess {
         "--include-partial-messages",
         "--tools",
         (input.claudeTools ?? []).join(","),
-        appendSystemPrompt(env) ? "--append-system-prompt-file" : "--system-prompt-file",
+        replacesSystemPrompt(env) ? "--system-prompt-file" : "--append-system-prompt-file",
         systemPath,
         "--settings",
         settingsPath,

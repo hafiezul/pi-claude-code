@@ -161,25 +161,26 @@ for await (const line of input) {
 
   const launch = JSON.parse(await readFile(record, "utf8"));
   assert.equal(launch.tools, "Read,Bash");
-  assert.equal(launch.promptFlag, "--system-prompt-file");
+  // Default: Claude Code's own system prompt stays, with Pi's after it.
+  assert.equal(launch.promptFlag, "--append-system-prompt-file");
   assert.deepEqual(launch.manifest, ["todo"]);
   assert.deepEqual(launch.settings.permissions.deny, ["Read(//**)", "Bash(**)"]);
   assert.equal("tools" in JSON.parse(launch.settings.env.CLAUDE_CODE_EXTRA_BODY), false);
   assert.ok(launch.settings.hooks.PreToolUse.length);
 
-  // Opt-in: keep Claude Code's own system prompt and append Pi's.
-  const appended = streamClaudeCode(
+  // Opt-in: Pi's prompt replaces Claude Code's.
+  const replaced = streamClaudeCode(
     model,
     { messages: [{ role: "system", content: "system", timestamp: 0 }, { role: "user", content: "hi", timestamp: 0 }] } as never,
     {
-      env: { PI_CLAUDE_CODE_COMMAND: executable, PI_CLAUDE_CODE_APPEND_SYSTEM_PROMPT: "1" },
+      env: { PI_CLAUDE_CODE_COMMAND: executable, PI_CLAUDE_CODE_SYSTEM_PROMPT: "pi" },
       timeoutMs: 5_000,
       cacheRetention: "none",
     } as never,
   );
-  await appended.result();
+  await replaced.result();
   const second = JSON.parse(await readFile(record, "utf8"));
-  assert.equal(second.promptFlag, "--append-system-prompt-file");
+  assert.equal(second.promptFlag, "--system-prompt-file");
   assert.equal(second.tools, "");
   assert.equal(second.settings.permissions, undefined);
 });
@@ -256,6 +257,19 @@ test("swaps Pi's core tools for Claude Code's and back", () => {
     planActiveTools(["read"], { on: false, removed: [] }, true, { effortTool: true }).sort(),
     ["Read", "change_reasoning"],
   );
+
+  // Codemode's `only` mode: Pi's tools stay active for scripts, next to Claude Code's.
+  const both: ModeState = { on: false, removed: [] };
+  const kept = planActiveTools(["codemode", "read", "bash", "grep"], both, true, { platform: "linux", keepPiTools: true });
+  assert.deepEqual(kept.sort(), ["Bash", "Read", "bash", "codemode", "grep", "read"]);
+  // Leaving `only` mode swaps them out again; leaving the mode restores Pi's set.
+  const swapped = planActiveTools(kept, both, true, { platform: "linux" });
+  assert.deepEqual(swapped.sort(), ["Bash", "Read", "codemode"]);
+  assert.deepEqual(planActiveTools(swapped, both, false, { platform: "linux" }).sort(), ["bash", "codemode", "grep", "read"]);
+  // Entering `only` mode after a swap brings Pi's tools back.
+  const back: ModeState = { on: false, removed: [] };
+  const plain = planActiveTools(["codemode", "read"], back, true);
+  assert.deepEqual(planActiveTools(plain, back, true, { keepPiTools: true }).sort(), ["Read", "codemode", "read"]);
 });
 
 // ---------------------------------------------------------------- CLAUDE.md
@@ -354,15 +368,21 @@ interface FakePi {
   tools: string[];
   active: string[];
   sent: Array<{ message: any; options: any }>;
+  /** Registered tools by name, the latest registration winning. */
+  definitions?: Map<string, any>;
+  settings?: any;
   pi: any;
 }
 
 function fakePi(): FakePi {
-  const fake: FakePi = { handlers: new Map(), tools: [], active: [], sent: [], pi: undefined };
+  const fake: FakePi = { handlers: new Map(), tools: [], active: [], sent: [], definitions: new Map(), settings: {}, pi: undefined };
   fake.pi = {
     registerProvider() {},
     registerCommand() {},
-    registerTool: (tool: { name: string }) => fake.tools.push(tool.name),
+    registerTool: (tool: { name: string }) => {
+      if (!fake.definitions!.has(tool.name)) fake.tools.push(tool.name);
+      fake.definitions!.set(tool.name, tool);
+    },
     on: (name: string, handler: (event: any, ctx: any) => unknown) =>
       fake.handlers.set(name, [...(fake.handlers.get(name) ?? []), handler]),
     getActiveTools: () => [...fake.active],
@@ -370,6 +390,7 @@ function fakePi(): FakePi {
     sendMessage: (message: any, options: any) => fake.sent.push({ message, options }),
     getThinkingLevel: () => "medium",
     setThinkingLevel() {},
+    getSettings: () => fake.settings,
   };
   return fake;
 }
@@ -425,4 +446,34 @@ test("keeps skills listed and sends subfolder instructions as a reminder", async
   assert.equal(fake.sent[0]!.message.customType, SUBFOLDER_INSTRUCTIONS_MESSAGE);
   assert.match(fake.sent[0]!.message.content, /^<system-reminder>\nContents of .*api\/CLAUDE\.md:\n\napi rules/u);
   assert.equal(fake.sent[0]!.options.deliverAs, "steer");
+});
+
+test("keeps Claude Code's tools declared when codemode hides direct tools", async (t) => {
+  const previous = process.env.PI_CLAUDE_CODE_TOOLS;
+  delete process.env.PI_CLAUDE_CODE_TOOLS;
+  t.after(() => (previous === undefined ? undefined : (process.env.PI_CLAUDE_CODE_TOOLS = previous)));
+  const fake = fakePi();
+  claudeCodeExtension(fake.pi);
+  assert.equal(fake.definitions!.get("Read").exposure, "direct");
+  const ctx = { model: { provider: "claude-code", id: "claude-opus-5-5" }, cwd: "/", hasUI: false };
+
+  // codemode.mode "only" hides active `direct` tools from the model, so Claude Code's
+  // become `model-only`; Pi's stay active for scripts but hidden from Claude.
+  fake.settings = { codemode: { mode: "only" } };
+  fake.active = ["codemode", "read", "bash"];
+  await emit(fake, "session_start", {}, ctx);
+  assert.equal(fake.definitions!.get("Read").exposure, "model-only");
+  assert.deepEqual(fake.active.sort(), ["Bash", "Read", "bash", "codemode", "read"]);
+
+  // Codemode's default `on` mode declares everything: back to `direct` and a plain swap.
+  fake.settings = { codemode: { mode: "on" } };
+  await emit(fake, "model_select", {}, ctx);
+  assert.equal(fake.definitions!.get("Read").exposure, "direct");
+  assert.deepEqual(fake.active.sort(), ["Bash", "Read", "codemode"]);
+
+  // Another provider restores Pi's tools.
+  fake.settings = { codemode: { mode: "only" } };
+  await emit(fake, "model_select", {}, { ...ctx, model: { provider: "anthropic", id: "x" } });
+  assert.equal(fake.definitions!.get("Read").exposure, "direct");
+  assert.deepEqual(fake.active.sort(), ["bash", "codemode", "read"]);
 });

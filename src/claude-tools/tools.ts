@@ -246,6 +246,11 @@ export const claudeBashTool = defineTool({
 
 export const CLAUDE_CODE_TOOLS = [claudeReadTool, claudeEditTool, claudeWriteTool, claudeBashTool];
 
-export function registerClaudeCodeTools(pi: ExtensionAPI): void {
-  for (const tool of CLAUDE_CODE_TOOLS) pi.registerTool(tool);
+/**
+ * Register Claude Code's tools. `model-only` keeps them declared to Claude under
+ * codemode's `only` mode, which hides every active `direct` tool; `direct` (the
+ * default) also lets codemode scripts call them.
+ */
+export function registerClaudeCodeTools(pi: ExtensionAPI, exposure: "direct" | "model-only" = "direct"): void {
+  for (const tool of CLAUDE_CODE_TOOLS) pi.registerTool({ ...tool, exposure });
 }
