@@ -258,18 +258,11 @@ test("swaps Pi's core tools for Claude Code's and back", () => {
     ["Read", "change_reasoning"],
   );
 
-  // Codemode's `only` mode: Pi's tools stay active for scripts, next to Claude Code's.
-  const both: ModeState = { on: false, removed: [] };
-  const kept = planActiveTools(["codemode", "read", "bash", "grep"], both, true, { platform: "linux", keepPiTools: true });
-  assert.deepEqual(kept.sort(), ["Bash", "Read", "bash", "codemode", "grep", "read"]);
-  // Leaving `only` mode swaps them out again; leaving the mode restores Pi's set.
-  const swapped = planActiveTools(kept, both, true, { platform: "linux" });
+  // Codemode stays; Claude Code's tools take the place of Pi's next to it.
+  const withCodemode: ModeState = { on: false, removed: [] };
+  const swapped = planActiveTools(["codemode", "read", "bash", "grep"], withCodemode, true, { platform: "linux" });
   assert.deepEqual(swapped.sort(), ["Bash", "Read", "codemode"]);
-  assert.deepEqual(planActiveTools(swapped, both, false, { platform: "linux" }).sort(), ["bash", "codemode", "grep", "read"]);
-  // Entering `only` mode after a swap brings Pi's tools back.
-  const back: ModeState = { on: false, removed: [] };
-  const plain = planActiveTools(["codemode", "read"], back, true);
-  assert.deepEqual(planActiveTools(plain, back, true, { keepPiTools: true }).sort(), ["Read", "codemode", "read"]);
+  assert.deepEqual(planActiveTools(swapped, withCodemode, false, { platform: "linux" }).sort(), ["bash", "codemode", "grep", "read"]);
 });
 
 // ---------------------------------------------------------------- CLAUDE.md
@@ -448,32 +441,41 @@ test("keeps skills listed and sends subfolder instructions as a reminder", async
   assert.equal(fake.sent[0]!.options.deliverAs, "steer");
 });
 
-test("keeps Claude Code's tools declared when codemode hides direct tools", async (t) => {
+test("under codemode, scripts call Claude Code's tools and Pi's stay off", async (t) => {
   const previous = process.env.PI_CLAUDE_CODE_TOOLS;
   delete process.env.PI_CLAUDE_CODE_TOOLS;
   t.after(() => (previous === undefined ? undefined : (process.env.PI_CLAUDE_CODE_TOOLS = previous)));
   const fake = fakePi();
   claudeCodeExtension(fake.pi);
-  assert.equal(fake.definitions!.get("Read").exposure, "direct");
   const ctx = { model: { provider: "claude-code", id: "claude-opus-5-5" }, cwd: "/", hasUI: false };
 
-  // codemode.mode "only" hides active `direct` tools from the model, so Claude Code's
-  // become `model-only`; Pi's stay active for scripts but hidden from Claude.
-  fake.settings = { codemode: { mode: "only" } };
-  fake.active = ["codemode", "read", "bash"];
-  await emit(fake, "session_start", {}, ctx);
-  assert.equal(fake.definitions!.get("Read").exposure, "model-only");
-  assert.deepEqual(fake.active.sort(), ["Bash", "Read", "bash", "codemode", "read"]);
+  // Ordinary `direct` tools: codemode's `only` mode hides them from Claude like any other
+  // tool, and scripts call them. Pi's read/bash are not active, in either codemode mode.
+  for (const mode of ["only", "on"]) {
+    fake.settings = { codemode: { mode } };
+    fake.active = ["codemode", "read", "bash"];
+    await emit(fake, "session_start", {}, ctx);
+    assert.equal(fake.definitions!.get("Read").exposure, undefined);
+    assert.deepEqual(fake.active.sort(), ["Bash", "Read", "codemode"]);
+  }
+  // Scripts get Pi's structured bash result from Bash.
+  assert.ok(fake.definitions!.get("Bash").outputSchema);
 
-  // Codemode's default `on` mode declares everything: back to `direct` and a plain swap.
-  fake.settings = { codemode: { mode: "on" } };
-  await emit(fake, "model_select", {}, ctx);
-  assert.equal(fake.definitions!.get("Read").exposure, "direct");
-  assert.deepEqual(fake.active.sort(), ["Bash", "Read", "codemode"]);
+  // Skills name no tool when Read is reachable only from scripts.
+  fake.settings = { codemode: { mode: "only" } };
+  const skill = { name: "demo", description: "A demo skill", filePath: "/s/SKILL.md", baseDir: "/s", source: "test" };
+  const options = { skills: [skill], sections: {} as Record<string, string>, contextFiles: [], hiddenTools: ["Read", "Bash"] };
+  await emit(fake, "before_agent_start", { systemPromptOptions: options }, { ...ctx, cwd: "/nonexistent-claude-md-test" });
+  assert.match(options.sections.skills!, /Load a skill's file/u);
+  assert.doesNotMatch(options.sections.skills!, /Read tool/u);
 
   // Another provider restores Pi's tools.
-  fake.settings = { codemode: { mode: "only" } };
   await emit(fake, "model_select", {}, { ...ctx, model: { provider: "anthropic", id: "x" } });
-  assert.equal(fake.definitions!.get("Read").exposure, "direct");
   assert.deepEqual(fake.active.sort(), ["bash", "codemode", "read"]);
+});
+
+test("recognises Claude Code's tools after codemode extends their description", () => {
+  const description = `${CLAUDE_CODE_TOOL_DESCRIPTIONS.Bash}\n\nCodemode: \`tools.Bash(args)\` resolves to ...`;
+  assert.equal(isClaudeCodeTool({ name: "Bash", description }), true);
+  assert.equal(isClaudeCodeTool({ name: "Bash", description: "someone else's Bash" }), false);
 });

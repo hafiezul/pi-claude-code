@@ -226,6 +226,9 @@ export const claudeBashTool = defineTool({
   label: "Bash",
   description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Bash,
   parameters: bashParameters,
+  // Pi's bash result for codemode scripts: `{ output, exit_code, ... }`, also for a
+  // non-zero exit code, instead of the text and a rejected call.
+  outputSchema: createBashToolDefinition(process.cwd()).outputSchema,
   defaultActive: false,
   async execute(toolCallId, params, signal, onUpdate, ctx) {
     if (params.run_in_background) {
@@ -246,11 +249,7 @@ export const claudeBashTool = defineTool({
 
 export const CLAUDE_CODE_TOOLS = [claudeReadTool, claudeEditTool, claudeWriteTool, claudeBashTool];
 
-/**
- * Register Claude Code's tools. `model-only` keeps them declared to Claude under
- * codemode's `only` mode, which hides every active `direct` tool; `direct` (the
- * default) also lets codemode scripts call them.
- */
-export function registerClaudeCodeTools(pi: ExtensionAPI, exposure: "direct" | "model-only" = "direct"): void {
-  for (const tool of CLAUDE_CODE_TOOLS) pi.registerTool({ ...tool, exposure });
+/** Register Claude Code's tools as ordinary `direct` tools, which codemode scripts can call too. */
+export function registerClaudeCodeTools(pi: ExtensionAPI): void {
+  for (const tool of CLAUDE_CODE_TOOLS) pi.registerTool(tool);
 }

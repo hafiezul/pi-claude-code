@@ -24,13 +24,17 @@ export const CLAUDE_CODE_TOOL_DESCRIPTIONS: Record<ClaudeCodeToolName, string> =
     "(default 120000, max 600000).",
 };
 
-/** Whether a declared tool is one of this extension's Claude Code tools. */
+/**
+ * Whether a declared tool is one of this extension's Claude Code tools. Codemode's `on`
+ * mode appends how scripts call a tool to its description, so only the start must match.
+ */
 export function isClaudeCodeTool(tool: { name: string; description?: string }): tool is {
   name: ClaudeCodeToolName;
   description: string;
 } {
   return (
     (CLAUDE_CODE_TOOL_NAMES as readonly string[]).includes(tool.name) &&
-    tool.description === CLAUDE_CODE_TOOL_DESCRIPTIONS[tool.name as ClaudeCodeToolName]
+    typeof tool.description === "string" &&
+    tool.description.startsWith(CLAUDE_CODE_TOOL_DESCRIPTIONS[tool.name as ClaudeCodeToolName])
   );
 }
