@@ -1,17 +1,27 @@
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import { formatSkillsForPrompt, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { replacesSystemPrompt } from "./claude-cli.ts";
 import { ancestorFolders, claudeConfigDir, launchInstructionFiles, subfolderInstructionFiles, subfolderInstructionText } from "./claude-md.ts";
+import { applyClaudeCodePrompt, captureClaudeCodePrompt, claudeCodeModelId, type ClaudeCodePrompt } from "./claude-prompt.ts";
 import { CLAUDE_CODE_TOOL_NAMES, type ClaudeCodeToolName } from "./claude-tools/names.ts";
 import { registerClaudeCodeTools } from "./claude-tools/tools.ts";
 import { envFlagEnabled } from "./env.ts";
 import { PROVIDER_ID, supportsEffortMessages } from "./model-catalog.ts";
 
 /**
- * Claude Code mode: while a Claude Code model is selected, Pi's core tools are
- * swapped for Claude Code's own (Read, Edit, Write, Bash), Claude Code's extra
- * instruction files are loaded, and `ultrathink` raises effort for one turn.
- * Switching to another model restores Pi's tools.
+ * Claude Code mode: while a Claude model is selected, Pi's core tools are swapped
+ * for Claude Code's own (Read, Edit, Write, Bash), Claude Code's extra instruction
+ * files are loaded, and `ultrathink` raises effort for one turn. Switching to
+ * another model restores Pi's tools.
+ *
+ * Claude models are this extension's own provider and every model Pi reaches
+ * through its Anthropic Messages client with `claude` in its id (GitHub Copilot,
+ * a company gateway, ...). For the latter, Claude Code isn't in the request path,
+ * so the extension reads Claude Code's system prompt and tool definitions from the
+ * user's `claude` once per model and folder (claude-prompt.ts) and puts them into
+ * each request.
  *
  * Settings (environment variables):
  * - PI_CLAUDE_CODE_TOOLS=0 turns the whole mode off;
@@ -157,6 +167,17 @@ function isInsideFolder(folder: string, path: string): boolean {
   return !!rel && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
+/** Whether Claude Code mode applies to a model: this extension's provider, or a Claude model on Anthropic Messages. */
+export function isClaudeModel(model: Pick<Model<Api>, "provider" | "api" | "id"> | undefined): boolean {
+  if (!model) return false;
+  return model.provider === PROVIDER_ID || (model.api === "anthropic-messages" && /claude/iu.test(model.id));
+}
+
+/** A Claude model that Pi's own Anthropic client reaches, so the extension supplies Claude Code's prompt. */
+function isDirectClaudeModel(model: Model<Api> | undefined): model is Model<Api> {
+  return !!model && model.provider !== PROVIDER_ID && isClaudeModel(model);
+}
+
 /** Whether the active codemode tool hides every other active `direct` tool from the model. */
 function codemodeHidesTools(pi: ExtensionAPI, active: string[]): boolean {
   if (!active.includes("codemode")) return false;
@@ -198,19 +219,81 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   let loadedFolders = new Set<string>();
   let ultrathinkRestore: string | undefined;
 
-  const wanted = (ctx: ExtensionContext) => modeEnabled && ctx.model?.provider === PROVIDER_ID;
+  // Claude Code's prompt for direct Claude models, by Claude Code model id and folder.
+  // Kept for the session, so the prompt (and the prompt cache) stays the same.
+  let prompts = new Map<string, Promise<ClaudeCodePrompt>>();
+  const promptKey = (model: Model<Api>, cwd: string) => JSON.stringify([claudeCodeModelId(model.id), cwd]);
+  const claudeCodePrompt = (model: Model<Api>, cwd: string): Promise<ClaudeCodePrompt> => {
+    const key = promptKey(model, cwd);
+    let prompt = prompts.get(key);
+    if (!prompt) {
+      prompt = captureClaudeCodePrompt({ model: claudeCodeModelId(model.id), cwd });
+      prompts.set(key, prompt);
+      // A failed attempt is retried on the next turn, for example after `claude auth login`.
+      prompt.catch(() => {
+        if (prompts.get(key) === prompt) prompts.delete(key);
+      });
+    }
+    return prompt;
+  };
+
+  const wanted = (ctx: ExtensionContext) => modeEnabled && isClaudeModel(ctx.model);
   const sync = (ctx: ExtensionContext) => {
     const active = pi.getActiveTools();
-    const allowEffortTool = effortTool && !!ctx.model && supportsEffortMessages(ctx.model.id);
-    const next = planActiveTools(active, state, wanted(ctx), { effortTool: allowEffortTool });
-    if (!sameTools(next, active)) pi.setActiveTools(next);
+    const model = ctx.model;
+    const effortMessages =
+      !!model &&
+      (model.provider === PROVIDER_ID
+        ? supportsEffortMessages(model.id)
+        : (model.compat as { supportsMidConvoEffort?: boolean } | undefined)?.supportsMidConvoEffort === true);
+    const next = planActiveTools(active, state, wanted(ctx), { effortTool: effortTool && effortMessages });
+    if (!sameTools(next, active)) {
+      pi.setActiveTools(next);
+      // A tool allowlist (`--tools read,bash`) keeps Claude Code's tools out. Then keep
+      // Pi's rather than leave Claude with none.
+      const refused = next.filter((name) => (CLAUDE_CODE_TOOL_NAMES as readonly string[]).includes(name) && !pi.getActiveTools().includes(name));
+      if (refused.length) {
+        state.on = false;
+        state.removed = [];
+        pi.setActiveTools(active);
+      }
+    }
+    // Start reading Claude Code's prompt now, so the first turn doesn't wait for it.
+    if (wanted(ctx) && isDirectClaudeModel(model)) claudeCodePrompt(model, ctx.cwd).catch(() => undefined);
   };
 
   pi.on("session_start", (_event, ctx) => {
     loadedFolders = new Set();
+    prompts = new Map();
     sync(ctx);
   });
   pi.on("model_select", (_event, ctx) => sync(ctx));
+
+  // Claude Code is a prerequisite for direct Claude models: without its prompt, refuse the turn.
+  pi.on("input", async (_event, ctx) => {
+    if (!wanted(ctx) || !isDirectClaudeModel(ctx.model)) return { action: "continue" as const };
+    try {
+      await claudeCodePrompt(ctx.model, ctx.cwd);
+      return { action: "continue" as const };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      ctx.ui.notify(`Claude Code mode needs Claude Code installed and logged in (${MODE_ENV}=0 turns the mode off). ${reason}`, "error");
+      return { action: "handled" as const };
+    }
+  });
+
+  // Claude Code's tool definitions, and its system prompt before Pi's, for direct Claude models.
+  pi.on("before_provider_request", async (event, ctx) => {
+    const model = ctx.model;
+    if (!state.on || !isDirectClaudeModel(model) || model.api !== "anthropic-messages") return undefined;
+    const payload = event.payload;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+    const request = payload as Record<string, unknown>;
+    // Agent turns only: compaction and summaries use other prompts and no tools.
+    if (request.model !== model.id || !Array.isArray(request.tools) || request.tools.length === 0) return undefined;
+    const prompt = await claudeCodePrompt(model, ctx.cwd);
+    return applyClaudeCodePrompt(request, prompt, { system: !replacesSystemPrompt(process.env) });
+  });
 
   pi.on("before_agent_start", async (event, ctx) => {
     sync(ctx);
@@ -233,7 +316,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   // Claude Code's tools are only for Claude Code models; stop a stray call elsewhere.
   pi.on("tool_call", (event) => {
     if (!state.on && (CLAUDE_CODE_TOOL_NAMES as readonly string[]).includes(event.toolName)) {
-      return { block: true, reason: "This tool is only available with Claude Code models." };
+      return { block: true, reason: "This tool is only available with Claude models." };
     }
     return undefined;
   });

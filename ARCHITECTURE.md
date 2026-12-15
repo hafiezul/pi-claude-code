@@ -99,8 +99,40 @@ current tool state and may lose prompt-cache reuse.
 ## Claude Code mode
 
 `src/claude-mode.ts` swaps Pi's core tools for Pi-side `Read`, `Edit`, `Write`
-and `Bash` (`src/claude-tools/`) while a Claude Code model is selected. They
-take Claude Code's parameter names and run on Pi's own tool implementations.
+and `Bash` (`src/claude-tools/`) while a Claude model is selected: this
+extension's provider, or any `anthropic-messages` model with `claude` in its
+id. They take Claude Code's parameter names and run on Pi's own tool
+implementations.
+
+### Other providers' Claude models
+
+There Pi's own Anthropic client sends the request, so Claude Code's prompt and
+tool definitions have to be put in. `src/claude-prompt.ts` reads them from the
+local `claude`:
+
+- `captureClaudeCodePrompt` starts a server on `127.0.0.1` under a random path,
+  points `claude -p` at it with `ANTHROPIC_BASE_URL` (cloud backends and extra
+  body unset, settings sources off, deny rules on), records the first request
+  and answers 400, so nothing reaches Anthropic. The model id is the provider's
+  normalised (`claude-haiku-5.5` → `claude-haiku-5-5`), the folder is Pi's.
+- `parseCapturedRequest` keeps the system blocks except the billing header,
+  cuts the main prompt at a random marker passed with
+  `--append-system-prompt-file`, drops `<total_tokens>`, keeps the
+  `# Environment` system message and the four tool definitions. The user
+  message, whose reminders carry the account's e-mail, is never read.
+- `claude-mode.ts` keeps one capture per model and folder for the session,
+  so the prompt cache holds, and starts it on model selection. An `input`
+  handler refuses the turn if the capture fails (not installed, not logged in);
+  a failure is retried on the next turn.
+- A `before_provider_request` handler, for agent requests (the session's
+  model, with tools), runs `applyClaudeCodePrompt`: it puts Claude Code's
+  system blocks and environment note before Pi's (keeping Pi's cache marker on
+  Pi's last block and not repeating the identity line Pi adds on OAuth), and
+  replaces description and schema of the tools whose description starts with
+  this extension's short one, keeping text that codemode appended. Tool
+  additions inside system messages get the same treatment.
+
+### This extension's provider
 
 When the current tools include them, the provider:
 

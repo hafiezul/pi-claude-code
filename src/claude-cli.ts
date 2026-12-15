@@ -286,7 +286,7 @@ const readyStatusCache = new Map<string, { command: string; expires: number }>()
  * briefly because a fresh worker is spawned after every tool call, and an
  * extra `claude auth status` process on each of those turns adds latency.
  */
-async function readyClaudeCommand(
+export async function readyClaudeCommand(
   envInput: Record<string, string | undefined>,
   signal?: AbortSignal,
 ): Promise<string> {
@@ -589,6 +589,33 @@ function processEnvironment(
     throw new Error(`Claude Code subscription provider refuses conflicting auth/backend overrides: ${conflicts.join(", ")}`);
   }
   delete env.CLAUDE_CODE_EXTRA_BODY;
+  applyWorkerFlags(env, purpose);
+  if (typeof extraBody.max_tokens === "number") env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(extraBody.max_tokens);
+  return env;
+}
+
+/**
+ * Environment for a Claude Code run that only records its request to a local server
+ * (see claude-prompt.ts). Nothing is sent upstream, so the auth/backend checks of
+ * conversation workers don't apply, but a cloud backend must be off: Claude Code
+ * would send it the request instead of the local server.
+ */
+export function captureEnvironment(input: Record<string, string | undefined> | undefined): Record<string, string> {
+  const env = claudeEnvironment({ ...process.env, ...input });
+  for (const key of [
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_EXTRA_BODY",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+  ]) {
+    delete env[key];
+  }
+  applyWorkerFlags(env, "request");
+  return env;
+}
+
+function applyWorkerFlags(env: Record<string, string>, purpose: "request" | "discovery"): void {
   Object.assign(env, {
     CLAUDE_CODE_ENTRYPOINT: "pi-agent",
     ENABLE_TOOL_SEARCH: "false",
@@ -613,8 +640,6 @@ function processEnvironment(
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
     env.DISABLE_TELEMETRY = "1";
   }
-  if (typeof extraBody.max_tokens === "number") env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(extraBody.max_tokens);
-  return env;
 }
 
 /** Writes a frame stamped with a fresh uuid, which Claude Code echoes back on that frame's result. */

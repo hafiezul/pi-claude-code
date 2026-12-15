@@ -1,0 +1,296 @@
+import http from "node:http";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ChildProcess } from "node:child_process";
+import type { AddressInfo } from "node:net";
+import { captureEnvironment, killProcessTree, readyClaudeCommand, spawnCommand, workerSettings } from "./claude-cli.ts";
+import { CLAUDE_CODE_TOOL_DESCRIPTIONS, CLAUDE_CODE_TOOL_NAMES, type ClaudeCodeToolName } from "./claude-tools/names.ts";
+
+/**
+ * Claude Code's own system prompt and tool definitions, for Claude models that Pi
+ * reaches through its own Anthropic client (GitHub Copilot, a company gateway, ...).
+ *
+ * Claude Code only builds them while it makes a request, so the extension runs the
+ * user's `claude` once against a local server that records the request and answers
+ * with an error. Nothing reaches Anthropic.
+ */
+
+export interface ClaudeCodeToolDefinition {
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
+export interface ClaudeCodePrompt {
+  /** Claude Code's system prompt blocks, without its billing header and without Pi's prompt. */
+  system: string[];
+  /** Claude Code's environment note (working directory, platform, model, date), when it sent one. */
+  environment?: string;
+  tools: Record<ClaudeCodeToolName, ClaudeCodeToolDefinition>;
+}
+
+const BILLING_HEADER = /^x-anthropic-billing-header:/u;
+const IDENTITY = /^You are Claude Code\b/u;
+// Claude Code's token budget for its own session; meaningless for another provider.
+const TOTAL_TOKENS = /\s*<total_tokens>[^<]*<\/total_tokens>\s*/gu;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((block) => (isRecord(block) && typeof block.text === "string" ? block.text : "")).join("\n");
+}
+
+function withoutTotalTokens(text: string): string {
+  return text.replace(TOTAL_TOKENS, "\n\n").trim();
+}
+
+/**
+ * The Claude Code model id for a provider's model id: `claude-haiku-5.5` (GitHub
+ * Copilot) and `claude-opus-5-5@20261001` (Vertex) become `claude-haiku-5-5` and
+ * `claude-opus-5-5`. Claude Code's prompt depends on the model.
+ */
+export function claudeCodeModelId(id: string): string {
+  let model = id.toLowerCase();
+  const start = model.indexOf("claude");
+  if (start > 0) model = model.slice(start);
+  return model
+    .replace(/[@:].*$/u, "")
+    .replace(/(\d)\.(?=\d)/gu, "$1-")
+    .replace(/-(?:v\d+|\d{8})$/u, "");
+}
+
+/**
+ * Read Claude Code's prompt and tools from a request it made. `marker` is the text
+ * of the appended system prompt file, which marks where Claude Code's prompt ends.
+ */
+export function parseCapturedRequest(payload: unknown, marker: string): ClaudeCodePrompt {
+  if (!isRecord(payload)) throw new Error("Claude Code's request was not a JSON object");
+  const blocks =
+    typeof payload.system === "string"
+      ? [payload.system]
+      : Array.isArray(payload.system)
+        ? payload.system.map((block) => (isRecord(block) && typeof block.text === "string" ? block.text : ""))
+        : [];
+  const system: string[] = [];
+  let ended = false;
+  for (const text of blocks) {
+    if (BILLING_HEADER.test(text)) continue;
+    const at = text.indexOf(marker);
+    const own = withoutTotalTokens(at >= 0 ? text.slice(0, at) : text);
+    if (own) system.push(own);
+    if (at >= 0) {
+      ended = true;
+      break;
+    }
+  }
+  if (!ended || system.length === 0) throw new Error("Claude Code's request had no recognisable system prompt");
+
+  const tools: Partial<Record<ClaudeCodeToolName, ClaudeCodeToolDefinition>> = {};
+  for (const tool of Array.isArray(payload.tools) ? payload.tools : []) {
+    if (!isRecord(tool) || typeof tool.name !== "string" || typeof tool.description !== "string") continue;
+    if (!(CLAUDE_CODE_TOOL_NAMES as readonly string[]).includes(tool.name) || !isRecord(tool.input_schema)) continue;
+    tools[tool.name as ClaudeCodeToolName] = { description: tool.description, input_schema: tool.input_schema };
+  }
+  const missing = CLAUDE_CODE_TOOL_NAMES.filter((name) => !tools[name]);
+  if (missing.length) throw new Error(`Claude Code's request lacked these tools: ${missing.join(", ")}`);
+
+  // Claude Code sends its environment note as a system message after the first user
+  // message. Its reminders in the user message (account e-mail, attribution) stay out.
+  const messages = Array.isArray(payload.messages) ? payload.messages : [];
+  const note = messages.find((message) => isRecord(message) && message.role === "system" && contentText(message.content).trim());
+  const environment = isRecord(note) ? withoutTotalTokens(contentText(note.content)) : undefined;
+
+  return { system, ...(environment ? { environment } : {}), tools: tools as ClaudeCodePrompt["tools"] };
+}
+
+const CAPTURE_REJECTION = Buffer.from(
+  JSON.stringify({
+    type: "error",
+    error: { type: "invalid_request_error", message: "Pi recorded this request to read Claude Code's prompt; it was not sent." },
+  }),
+);
+
+/**
+ * Run Claude Code once against a local server that records its first request, and
+ * read its prompt and tools from it. Needs Claude Code installed and logged in.
+ */
+export async function captureClaudeCodePrompt(input: {
+  model: string;
+  cwd: string;
+  env?: Record<string, string | undefined>;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): Promise<ClaudeCodePrompt> {
+  const command = await readyClaudeCommand({ ...process.env, ...input.env }, input.signal);
+  const marker = `PI_CLAUDE_CODE_PROMPT_END_${randomBytes(12).toString("hex")}`;
+  const prefix = `/capture/${randomBytes(24).toString("base64url")}`;
+  const root = await mkdtemp(join(tmpdir(), "pi-claude-code-prompt-"));
+  let server: http.Server | undefined;
+  let child: ChildProcess | undefined;
+  let stderr = "";
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+
+  try {
+    const appendPath = join(root, "append.md");
+    const settingsPath = join(root, "settings.json");
+    await Promise.all([
+      writeFile(appendPath, marker, "utf8"),
+      // Claude Code gets no answer, so it never calls a tool; the deny rules hold anyway.
+      writeFile(settingsPath, JSON.stringify(workerSettings({}, [...CLAUDE_CODE_TOOL_NAMES])), "utf8"),
+    ]);
+
+    let resolvePrompt!: (prompt: ClaudeCodePrompt) => void;
+    let lastError: unknown;
+    const captured = new Promise<ClaudeCodePrompt>((resolve) => (resolvePrompt = resolve));
+    server = http.createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      if (request.method !== "POST" || url.pathname !== `${prefix}/v1/messages` || request.headers.origin) {
+        response.writeHead(404).end();
+        return;
+      }
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        response
+          .writeHead(400, { "content-type": "application/json", "content-length": CAPTURE_REJECTION.length })
+          .end(CAPTURE_REJECTION);
+        // Claude Code may retry in another shape after the error; the first full request wins.
+        try {
+          resolvePrompt(parseCapturedRequest(JSON.parse(Buffer.concat(chunks).toString("utf8")), marker));
+        } catch (error) {
+          lastError = error;
+        }
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server!.once("error", reject);
+      server!.listen(0, "127.0.0.1", () => resolve());
+    });
+    const { port } = server.address() as AddressInfo;
+
+    const env = { ...captureEnvironment(input.env), ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}${prefix}` };
+    const args = [
+      "-p",
+      "--model",
+      input.model,
+      "--tools",
+      CLAUDE_CODE_TOOL_NAMES.join(","),
+      "--append-system-prompt-file",
+      appendPath,
+      "--settings",
+      settingsPath,
+      "--setting-sources",
+      "",
+      "--strict-mcp-config",
+      "--disable-slash-commands",
+      "--max-turns",
+      "1",
+      "--permission-mode",
+      "dontAsk",
+      "--no-session-persistence",
+      "Reply with OK.",
+    ];
+    child = spawnCommand(command, args, {
+      // Claude Code's environment note names its working directory.
+      cwd: input.cwd,
+      env,
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => (stderr = (stderr + chunk).slice(-4_000)));
+
+    const failure = (what: string) => {
+      const reason = lastError instanceof Error ? ` ${lastError.message}.` : "";
+      const output = stderr.trim() ? ` Claude Code said: ${stderr.trim()}` : "";
+      return new Error(`Couldn't read Claude Code's system prompt: ${what}.${reason}${output}`);
+    };
+    const exited = new Promise<never>((_, reject) => {
+      child!.once("error", reject);
+      child!.once("exit", (code) => reject(failure(`Claude Code exited (code ${code ?? "none"})`)));
+    });
+    const stopped = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(failure("Claude Code took too long")), input.timeoutMs ?? 60_000);
+      onAbort = () => reject(input.signal?.reason ?? new Error("Aborted"));
+      input.signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    return await Promise.race([captured, exited, stopped]);
+  } finally {
+    clearTimeout(timer);
+    if (onAbort) input.signal?.removeEventListener("abort", onAbort);
+    if (child) killProcessTree(child);
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server!.close(() => resolve()));
+    }
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+/** A tool definition with Claude Code's description and schema, when it is one of this extension's tools. */
+function withClaudeCodeDefinition(tool: unknown, prompt: ClaudeCodePrompt): unknown {
+  if (!isRecord(tool) || typeof tool.name !== "string" || typeof tool.description !== "string") return tool;
+  if (!Object.hasOwn(CLAUDE_CODE_TOOL_DESCRIPTIONS, tool.name)) return tool;
+  const name = tool.name as ClaudeCodeToolName;
+  const own = CLAUDE_CODE_TOOL_DESCRIPTIONS[name];
+  // Another extension's tool named `Read` keeps its own definition.
+  if (!tool.description.startsWith(own)) return tool;
+  // `strict` was chosen for Pi's schema, not for Claude Code's.
+  const { strict: _strict, ...rest } = tool;
+  return {
+    ...rest,
+    // Keep what Pi appended, such as how codemode scripts call the tool.
+    description: prompt.tools[name].description + tool.description.slice(own.length),
+    input_schema: structuredClone(prompt.tools[name].input_schema),
+  };
+}
+
+/** Claude Code's prompt and environment note, then Pi's prompt; cache markers stay where Pi put them. */
+function withClaudeCodeSystem(system: unknown, prompt: ClaudeCodePrompt): unknown {
+  const blocks = typeof system === "string" ? [{ type: "text", text: system }] : Array.isArray(system) ? system : [];
+  if (blocks.length === 0) return system;
+  const first = blocks[0];
+  // Pi's client already starts an Anthropic OAuth request with Claude Code's identity line.
+  const hasIdentity = isRecord(first) && typeof first.text === "string" && IDENTITY.test(first.text);
+  const texts = [...prompt.system.filter((text) => !(hasIdentity && IDENTITY.test(text))), ...(prompt.environment ? [prompt.environment] : [])];
+  const added = texts.map((text) => ({ type: "text", text }));
+  return hasIdentity ? [first, ...added, ...blocks.slice(1)] : [...added, ...blocks];
+}
+
+/**
+ * Give an Anthropic Messages request Claude Code's tool definitions for Read, Edit,
+ * Write and Bash, and, with `system`, Claude Code's system prompt before Pi's.
+ * A request without a system prompt (a continued message thread) keeps its own.
+ */
+export function applyClaudeCodePrompt(
+  payload: Record<string, unknown>,
+  prompt: ClaudeCodePrompt,
+  options: { system: boolean },
+): Record<string, unknown> {
+  const output: Record<string, unknown> = { ...payload };
+  if (Array.isArray(payload.tools)) output.tools = payload.tools.map((tool) => withClaudeCodeDefinition(tool, prompt));
+  if (Array.isArray(payload.messages)) {
+    // Tools added mid-conversation arrive as `tool_addition` blocks in system messages.
+    output.messages = payload.messages.map((message) => {
+      if (!isRecord(message) || !Array.isArray(message.content)) return message;
+      let changed = false;
+      const content = message.content.map((block) => {
+        if (!isRecord(block) || block.type !== "tool_addition" || !isRecord(block.tool)) return block;
+        const definition = withClaudeCodeDefinition(block.tool.definition, prompt);
+        if (definition === block.tool.definition) return block;
+        changed = true;
+        return { ...block, tool: { ...block.tool, definition } };
+      });
+      return changed ? { ...message, content } : message;
+    });
+  }
+  if (options.system && payload.system !== undefined) output.system = withClaudeCodeSystem(payload.system, prompt);
+  return output;
+}
