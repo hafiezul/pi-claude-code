@@ -67,8 +67,17 @@ please open an issue.
 
 ## Claude Code mode
 
-While a Claude Code model is selected, Claude works as it does in Claude Code.
-Switching to another provider's model restores Pi's setup.
+While a Claude model is selected, Claude works as it does in Claude Code.
+Claude models are this extension's `claude-code/...` models and any model Pi
+reaches through the Anthropic Messages API with `claude` in its id, whatever
+the provider (GitHub Copilot, a company gateway, ...). Switching to another
+model restores Pi's setup.
+
+For Claude models on other providers, Claude Code must be installed and logged
+in: the extension runs it once per model and folder to read its system prompt
+and tool definitions, without sending that request anywhere (Claude Code talks
+only to a local recorder), and puts them into Pi's requests. Until then, Pi
+refuses the turn and says why.
 
 - **Tools.** `Read`, `Edit`, `Write` and `Bash` replace Pi's `read`, `edit`,
   `write` and `bash`, using Claude Code's own definitions. Pi runs every call,
@@ -76,8 +85,8 @@ Switching to another provider's model restores Pi's setup.
   hidden (on Windows `grep` and `find` stay). Claude Code itself cannot run
   any of these tools: permission rules and a `PreToolUse` hook deny every
   call.
-- **System prompt.** Claude Code's own system prompt comes first, followed by
-  Pi's.
+- **System prompt.** Claude Code's own system prompt and environment note come
+  first, followed by Pi's.
 - **Instruction files.** On top of Pi's `CLAUDE.md` files: Claude Code's
   managed policy, `~/.claude/CLAUDE.md`, `~/.claude/rules/`,
   `.claude/CLAUDE.md`, `.claude/rules/` and `CLAUDE.local.md`, with `@path`
@@ -95,6 +104,8 @@ Switching to another provider's model restores Pi's setup.
   `on` mode Claude can call them directly or from scripts.
 
 Not supported yet: `Bash` with `run_in_background`, and `Read` of PDF pages.
+A tool allowlist that leaves these tools out (`pi --tools read,bash`) keeps
+Pi's tools.
 
 | Variable | Effect |
 | - | - |

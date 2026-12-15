@@ -1,0 +1,313 @@
+import assert from "node:assert/strict";
+import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { isClaudeModel } from "../src/claude-mode.ts";
+import {
+  applyClaudeCodePrompt,
+  captureClaudeCodePrompt,
+  claudeCodeModelId,
+  parseCapturedRequest,
+  type ClaudeCodePrompt,
+} from "../src/claude-prompt.ts";
+import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "../src/claude-tools/names.ts";
+import claudeCodeExtension from "../src/index.ts";
+
+const MARKER = "PI_MARKER_123";
+
+/** A request shaped like Claude Code 2.1.347's, with `--append-system-prompt-file` holding MARKER. */
+function capturedRequest(): Record<string, unknown> {
+  const tool = (name: string) => ({
+    name,
+    description: `Claude Code's ${name}`,
+    input_schema: { type: "object", properties: { file_path: { type: "string" } }, required: ["file_path"], additionalProperties: false },
+  });
+  return {
+    model: "claude-haiku-5-5",
+    system: [
+      { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.347; cc_entrypoint=pi-agent;" },
+      { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK." },
+      { type: "text", text: `\nYou are an agent.\n\n# Harness\n...\n\n<total_tokens>15000000 tokens left</total_tokens>\n\n${MARKER}` },
+    ],
+    tools: ["Bash", "Edit", "Read", "Write"].map(tool),
+    messages: [
+      { role: "user", content: [{ type: "text", text: "<system-reminder>The user's email address is x@y.z</system-reminder>" }, { type: "text", text: "Reply with OK." }] },
+      { role: "system", content: [{ type: "text", text: "# Environment\n - Primary working directory: /w\n\n<total_tokens>15000000 tokens left</total_tokens>\n\nToday's date is 2026-12-16." }] },
+    ],
+  };
+}
+
+function samplePrompt(): ClaudeCodePrompt {
+  return parseCapturedRequest(capturedRequest(), MARKER);
+}
+
+test("maps provider model ids to Claude Code's", () => {
+  assert.equal(claudeCodeModelId("claude-haiku-5.5"), "claude-haiku-5-5");
+  assert.equal(claudeCodeModelId("claude-opus-5-5"), "claude-opus-5-5");
+  assert.equal(claudeCodeModelId("claude-opus-5-5@20261001"), "claude-opus-5-5");
+  assert.equal(claudeCodeModelId("us.anthropic.claude-sonnet-5-5-v1:0"), "claude-sonnet-5-5");
+  assert.equal(claudeCodeModelId("claude-haiku-5-5-20261001"), "claude-haiku-5-5");
+  assert.equal(claudeCodeModelId("Claude-Fable-5.2"), "claude-fable-5-2");
+});
+
+test("Claude Code mode covers Claude models on Anthropic Messages, whatever the provider", () => {
+  assert.equal(isClaudeModel({ provider: "claude-code", api: "claude-code-stream-json", id: "claude-opus-5-5" }), true);
+  assert.equal(isClaudeModel({ provider: "github-copilot", api: "anthropic-messages", id: "claude-haiku-5.5" }), true);
+  assert.equal(isClaudeModel({ provider: "my-gateway", api: "anthropic-messages", id: "claude-opus-5-5" }), true);
+  assert.equal(isClaudeModel({ provider: "my-gateway", api: "anthropic-messages", id: "DARE-NoCloud-Nova" }), false);
+  assert.equal(isClaudeModel({ provider: "github-copilot", api: "openai-completions", id: "claude-haiku-5.5" }), false);
+  assert.equal(isClaudeModel({ provider: "openai", api: "openai-responses", id: "gpt-6.1" }), false);
+  assert.equal(isClaudeModel(undefined), false);
+});
+
+test("reads Claude Code's prompt, environment note and tools from its request", () => {
+  const prompt = samplePrompt();
+  assert.equal(prompt.system.length, 2);
+  assert.match(prompt.system[0]!, /^You are Claude Code/u);
+  assert.match(prompt.system[1]!, /^You are an agent\.\n\n# Harness/u);
+  for (const text of prompt.system) {
+    assert.doesNotMatch(text, /billing-header|total_tokens|PI_MARKER/u);
+  }
+  assert.match(prompt.environment!, /^# Environment/u);
+  assert.match(prompt.environment!, /Today's date is 2026-12-16\.$/u);
+  assert.doesNotMatch(prompt.environment!, /total_tokens/u);
+  assert.deepEqual(Object.keys(prompt.tools).sort(), ["Bash", "Edit", "Read", "Write"]);
+  // The user's reminders (e-mail, attribution) never leave the capture.
+  assert.doesNotMatch(JSON.stringify(prompt), /x@y\.z/u);
+
+  const noTools = { ...capturedRequest(), tools: [] };
+  assert.throws(() => parseCapturedRequest(noTools, MARKER), /lacked these tools: Read, Edit, Write, Bash/u);
+  assert.throws(() => parseCapturedRequest(capturedRequest(), "OTHER"), /no recognisable system prompt/u);
+});
+
+test("puts Claude Code's prompt and tool definitions into a Pi request", () => {
+  const prompt = samplePrompt();
+  const pi = (name: keyof typeof CLAUDE_CODE_TOOL_DESCRIPTIONS, suffix = "") => ({
+    name,
+    description: CLAUDE_CODE_TOOL_DESCRIPTIONS[name] + suffix,
+    strict: true,
+    input_schema: { type: "object", properties: {} },
+  });
+  const cache = { type: "ephemeral" };
+  const payload = {
+    model: "claude-haiku-5.5",
+    system: [{ type: "text", text: "Pi's prompt", cache_control: cache }],
+    tools: [
+      pi("Read"),
+      pi("Bash", "\n\nCodemode: `tools.Bash(args)` resolves to ..."),
+      { name: "Write", description: "another extension's Write", input_schema: { type: "object" } },
+      { name: "codemode", description: "Run JavaScript", input_schema: { type: "object" } },
+    ],
+    messages: [
+      { role: "user", content: [{ type: "text", text: "hi" }] },
+      { role: "system", content: [{ type: "tool_addition", tool: { type: "tool_definition", definition: pi("Edit") } }] },
+    ],
+  };
+  const output = applyClaudeCodePrompt(payload, prompt, { system: true }) as any;
+
+  assert.deepEqual(
+    output.system.map((block: any) => block.text.slice(0, 20)),
+    ["You are Claude Code,", "You are an agent.\n\n#", "# Environment\n - Pri", "Pi's prompt"],
+  );
+  assert.deepEqual(output.system.at(-1).cache_control, cache, "Pi's cache marker stays on Pi's prompt");
+  assert.equal(output.tools[0].description, "Claude Code's Read");
+  assert.deepEqual(output.tools[0].input_schema, prompt.tools.Read.input_schema);
+  assert.equal(output.tools[0].strict, undefined);
+  assert.equal(output.tools[1].description, "Claude Code's Bash\n\nCodemode: `tools.Bash(args)` resolves to ...");
+  assert.equal(output.tools[2].description, "another extension's Write");
+  assert.equal(output.tools[3].description, "Run JavaScript");
+  assert.equal(output.messages[1].content[0].tool.definition.description, "Claude Code's Edit");
+  assert.equal(payload.tools[0]!.description, CLAUDE_CODE_TOOL_DESCRIPTIONS.Read, "the input payload is not changed");
+
+  // An Anthropic OAuth request already starts with Claude Code's identity line.
+  const oauth = applyClaudeCodePrompt(
+    { ...payload, system: [{ type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." }, { type: "text", text: "Pi's prompt" }] },
+    prompt,
+    { system: true },
+  ) as any;
+  assert.deepEqual(
+    oauth.system.map((block: any) => block.text.slice(0, 20)),
+    ["You are Claude Code,", "You are an agent.\n\n#", "# Environment\n - Pri", "Pi's prompt"],
+  );
+
+  const piOnly = applyClaudeCodePrompt(payload, prompt, { system: false }) as any;
+  assert.deepEqual(piOnly.system, payload.system);
+  assert.equal(piOnly.tools[0].description, "Claude Code's Read");
+});
+
+async function fakeClaude(t: test.TestContext, mode: "capture" | "logged-out"): Promise<{ executable: string; cwd: string; log: string }> {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-prompt-test-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const log = join(root, "log.json");
+  const script = join(root, "fake-claude.mjs");
+  await writeFile(
+    script,
+    `#!/usr/bin/env node
+import {readFileSync, writeFileSync} from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "auth") {
+  console.log(JSON.stringify({loggedIn: ${mode === "capture"}, authMethod: "claude.ai"}));
+  process.exit(0);
+}
+const append = readFileSync(args[args.indexOf("--append-system-prompt-file") + 1], "utf8");
+writeFileSync(${JSON.stringify(log)}, JSON.stringify({args, cwd: process.cwd(), base: process.env.ANTHROPIC_BASE_URL, bedrock: process.env.CLAUDE_CODE_USE_BEDROCK ?? null}));
+const body = {
+  model: args[args.indexOf("--model") + 1],
+  system: [{type: "text", text: "x-anthropic-billing-header: test"}, {type: "text", text: "You are Claude Code."}, {type: "text", text: "Harness rules\\n\\n" + append}],
+  tools: ["Read", "Edit", "Write", "Bash"].map(name => ({name, description: "CC " + name, input_schema: {type: "object", properties: {}}})),
+  messages: [{role: "user", content: "hi"}, {role: "system", content: [{type: "text", text: "# Environment\\ncwd " + process.cwd()}]}],
+};
+const response = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {method: "POST", body: JSON.stringify(body)});
+process.exit(response.status === 400 ? 1 : 2);
+`,
+    "utf8",
+  );
+  const executable = process.platform === "win32" ? join(root, "fake-claude.cmd") : script;
+  if (executable !== script) await writeFile(executable, `@ECHO off\r\n"${process.execPath}" "${script}" %*\r\n`, "utf8");
+  await chmod(executable, 0o755);
+  return { executable, cwd: root, log };
+}
+
+test("captures the prompt from a local Claude Code run without sending it anywhere", async (t) => {
+  const fake = await fakeClaude(t, "capture");
+  const prompt = await captureClaudeCodePrompt({
+    model: "claude-haiku-5-5",
+    cwd: fake.cwd,
+    env: { PI_CLAUDE_CODE_COMMAND: fake.executable, CLAUDE_CODE_USE_BEDROCK: "1", ANTHROPIC_BASE_URL: "https://example.invalid" },
+  });
+  assert.deepEqual(prompt.system, ["You are Claude Code.", "Harness rules"]);
+  assert.equal(prompt.environment, `# Environment\ncwd ${fake.cwd}`);
+  assert.equal(prompt.tools.Bash.description, "CC Bash");
+
+  const run = JSON.parse(await (await import("node:fs/promises")).readFile(fake.log, "utf8"));
+  assert.equal(run.cwd, fake.cwd);
+  assert.match(run.base, /^http:\/\/127\.0\.0\.1:\d+\/capture\//u, "Claude Code talks only to the local recorder");
+  assert.equal(run.bedrock, null, "a cloud backend would bypass the recorder");
+  assert.deepEqual(run.args.slice(0, 5), ["-p", "--model", "claude-haiku-5-5", "--tools", "Read,Edit,Write,Bash"]);
+});
+
+test("direct Claude models get Claude Code's tools and prompt, and need Claude Code", async (t) => {
+  const fake = await fakeClaude(t, "capture");
+  const previous = { command: process.env.PI_CLAUDE_CODE_COMMAND, tools: process.env.PI_CLAUDE_CODE_TOOLS };
+  process.env.PI_CLAUDE_CODE_COMMAND = fake.executable;
+  delete process.env.PI_CLAUDE_CODE_TOOLS;
+  t.after(() => {
+    if (previous.command === undefined) delete process.env.PI_CLAUDE_CODE_COMMAND;
+    else process.env.PI_CLAUDE_CODE_COMMAND = previous.command;
+    if (previous.tools !== undefined) process.env.PI_CLAUDE_CODE_TOOLS = previous.tools;
+  });
+
+  const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+  let active = ["read", "bash", "edit", "write", "grep"];
+  const notes: string[] = [];
+  const pi = {
+    registerProvider() {},
+    registerCommand() {},
+    registerTool() {},
+    on: (name: string, handler: (event: any, ctx: any) => unknown) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
+    getActiveTools: () => [...active],
+    setActiveTools: (names: string[]) => (active = [...names]),
+    sendMessage() {},
+    getThinkingLevel: () => "medium",
+    setThinkingLevel() {},
+    getSettings: () => ({}),
+  };
+  claudeCodeExtension(pi as never);
+  const emit = async (name: string, event: any, ctx: any) => {
+    const results = [];
+    for (const handler of handlers.get(name) ?? []) results.push(await handler(event, ctx));
+    return results;
+  };
+  const model = { provider: "github-copilot", api: "anthropic-messages", id: "claude-haiku-5.5" };
+  const ctx = { model, cwd: fake.cwd, hasUI: true, ui: { notify: (text: string) => notes.push(text) } };
+
+  await emit("session_start", {}, ctx);
+  assert.deepEqual(active.sort(), ["Bash", "Edit", "Read", "Write"]);
+  assert.deepEqual(await emit("input", { text: "hi" }, ctx), [{ action: "continue" }, { action: "continue" }]);
+
+  const request = {
+    model: "claude-haiku-5.5",
+    system: [{ type: "text", text: "Pi's prompt" }],
+    tools: [{ name: "Read", description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Read, input_schema: { type: "object" } }],
+    messages: [{ role: "user", content: "hi" }],
+  };
+  const [rewritten] = (await emit("before_provider_request", { payload: request }, ctx)) as any[];
+  assert.deepEqual(rewritten.system.map((block: any) => block.text), [
+    "You are Claude Code.",
+    "Harness rules",
+    `# Environment\ncwd ${fake.cwd}`,
+    "Pi's prompt",
+  ]);
+  assert.equal(rewritten.tools[0].description, "CC Read");
+
+  // Compaction and summaries (no tools) keep Pi's own request.
+  const summary = { ...request, tools: [] };
+  assert.deepEqual(await emit("before_provider_request", { payload: summary }, ctx), [undefined]);
+
+  // Another provider's non-Claude model: Pi's tools come back, requests stay untouched.
+  const gpt = { ...ctx, model: { provider: "openai", api: "openai-responses", id: "gpt-6.1" } };
+  await emit("model_select", {}, gpt);
+  assert.deepEqual(active.sort(), ["bash", "edit", "grep", "read", "write"]);
+  assert.deepEqual(await emit("before_provider_request", { payload: request }, gpt), [undefined]);
+  assert.deepEqual(notes, []);
+});
+
+test("keeps Pi's tools when a tool allowlist keeps Claude Code's out", () => {
+  const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+  const allowed = new Set(["read", "bash", "edit", "write"]);
+  let active = ["read", "bash", "edit", "write"];
+  const pi = {
+    registerProvider() {},
+    registerCommand() {},
+    registerTool() {},
+    on: (name: string, handler: (event: any, ctx: any) => unknown) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
+    getActiveTools: () => [...active],
+    // Like `pi --tools read,bash,edit,write`: other tools are ignored.
+    setActiveTools: (names: string[]) => (active = names.filter((name) => allowed.has(name))),
+    sendMessage() {},
+    getThinkingLevel: () => "medium",
+    setThinkingLevel() {},
+    getSettings: () => ({}),
+  };
+  claudeCodeExtension(pi as never);
+  for (const handler of handlers.get("session_start") ?? []) {
+    handler({}, { model: { provider: "claude-code", api: "claude-code-stream-json", id: "claude-opus-5-5" }, cwd: "/" });
+  }
+  assert.deepEqual(active.sort(), ["bash", "edit", "read", "write"]);
+});
+
+test("a direct Claude model refuses the turn while Claude Code isn't logged in", async (t) => {
+  const fake = await fakeClaude(t, "logged-out");
+  const previous = process.env.PI_CLAUDE_CODE_COMMAND;
+  process.env.PI_CLAUDE_CODE_COMMAND = fake.executable;
+  t.after(() => (previous === undefined ? delete process.env.PI_CLAUDE_CODE_COMMAND : (process.env.PI_CLAUDE_CODE_COMMAND = previous)));
+
+  const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+  const notes: string[] = [];
+  const pi = {
+    registerProvider() {},
+    registerCommand() {},
+    registerTool() {},
+    on: (name: string, handler: (event: any, ctx: any) => unknown) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
+    getActiveTools: () => [],
+    setActiveTools() {},
+    sendMessage() {},
+    getThinkingLevel: () => "medium",
+    setThinkingLevel() {},
+    getSettings: () => ({}),
+  };
+  claudeCodeExtension(pi as never);
+  const ctx = {
+    model: { provider: "my-gateway", api: "anthropic-messages", id: "claude-opus-5-5" },
+    cwd: fake.cwd,
+    hasUI: true,
+    ui: { notify: (text: string) => notes.push(text) },
+  };
+  const results = [];
+  for (const handler of handlers.get("input") ?? []) results.push(await handler({ text: "hi" }, ctx));
+  assert.deepEqual(results[0], { action: "handled" });
+  assert.equal(notes.length, 1);
+  assert.match(notes[0]!, /needs Claude Code installed and logged in/u);
+  assert.match(notes[0]!, /not logged in/u);
+});
