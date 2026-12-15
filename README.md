@@ -192,6 +192,17 @@ Switching to another provider's model brings Pi's tools back.
   written. Project files only import files inside their own folder.
 - **`ultrathink`.** A prompt containing `ultrathink` runs at `xhigh` effort for
   that turn.
+- **System prompt.** Claude Code's own system prompt comes first, with Pi's
+  after it (`--append-system-prompt-file`). Which prompt that is depends on
+  the model: Claude Code 2.1.347 sends Opus 5.5, Sonnet 5.5 and Haiku 5.5 a
+  short prompt (`# Harness`, `# Environment`, `# Context management`)
+  and older models its long one (`# Doing tasks`, `# Using your tools`).
+  Set `PI_CLAUDE_CODE_SYSTEM_PROMPT=pi` to send only Pi's prompt.
+- **Codemode.** With codemode's `only` mode (`"codemode": { "mode": "only" }`),
+  which hides active tools from the model, Claude still sees `Read`,
+  `Edit`, `Write` and `Bash` next to `codemode`. Pi's `read`, `edit`,
+  `write` and `bash` stay active but hidden, so scripts call those. With the
+  default `on` mode, scripts call Claude Code's tools.
 
 Settings (environment variables):
 
@@ -199,7 +210,7 @@ Settings (environment variables):
 | - | - |
 | `PI_CLAUDE_CODE_TOOLS=0` | Turn Claude Code mode off; Pi's tools stay. |
 | `PI_CLAUDE_CODE_CLAUDE_MD=0` | Don't load the extra instruction files. |
-| `PI_CLAUDE_CODE_APPEND_SYSTEM_PROMPT=1` | Keep Claude Code's own system prompt and add Pi's after it, instead of replacing it. |
+| `PI_CLAUDE_CODE_SYSTEM_PROMPT=pi` | Replace Claude Code's own system prompt with Pi's, instead of adding Pi's after it. Works for every Claude Code model, also with `PI_CLAUDE_CODE_TOOLS=0`. |
 | `PI_CLAUDE_CODE_EFFORT_TOOL=1` | Add a `change_reasoning` tool that lets Claude change its effort level. Claude Code has no such tool, so it is off by default. |
 
 ## Usage and billing
