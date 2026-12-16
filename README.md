@@ -25,7 +25,9 @@ pi install https://github.com/hafiezul/pi-claude-code
 ```
 
 There is no other setup. Both features are on by default for models from the
-**Claude Code Subscription (Experimental)** provider.
+**Claude Code Subscription (Experimental)** provider. Claude Code mode can be
+turned off with an [environment variable](#environment-variables); the
+thinking-level fix is always on for models that support it.
 
 **Check that it works:** `/claude-code-status` should report that Claude Code is
 installed and logged in. With a Claude Code model selected, Claude should
@@ -136,6 +138,10 @@ Differences from Claude Code:
   workers turn off nonessential traffic), so the relay adds Pi's definitions
   of them.
 
+## Environment variables
+
+Claude Code mode:
+
 | Variable | Effect |
 | - | - |
 | `PI_CLAUDE_CODE_TOOLS=0` | Turn Claude Code mode off. |
@@ -143,5 +149,14 @@ Differences from Claude Code:
 | `PI_CLAUDE_CODE_SYSTEM_PROMPT=pi` | Send only Pi's system prompt. |
 | `PI_CLAUDE_CODE_DEFER_TOOLS=0` | Keep all 29 tools active even with codemode or `tool_search`. |
 | `PI_CLAUDE_CODE_EFFORT_TOOL=1` | Add a `change_reasoning` tool so Claude can change its own effort (only on models with per-message effort). |
+
+Provider (unchanged from upstream):
+
+| Variable | Effect |
+| - | - |
+| `PI_CLAUDE_CODE_COMMAND` | Path to the Claude Code executable (default `claude`). |
+| `PI_CLAUDE_CODE_CONFIG_DIR` | Claude Code's configuration folder. Falls back to `CLAUDE_CONFIG_DIR`, then `~/.claude`. |
+| `PI_CLAUDE_CODE_POWERSHELL` | PowerShell host used to launch a `.ps1` Claude Code command on Windows. |
+| `PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS=1` | Allow turns charged to usage credits instead of plan limits. Without it, such turns fail with a `Claude Code billing` error. |
 
 For how both features work internally, see [ARCHITECTURE.md](ARCHITECTURE.md).
