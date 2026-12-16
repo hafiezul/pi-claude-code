@@ -1,0 +1,90 @@
+import { readFile, stat } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { defineTool, stripFrontmatter, type Skill } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { claudeConfigDir } from "../claude-md.ts";
+import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
+import { activePrimaryCwd, emitSteerMessage, getSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "./state.ts";
+
+const skillParameters = Type.Object(
+  {
+    skill: Type.String({ description: 'The skill name. E.g., "commit", "review-pr", or "pdf"' }),
+    args: Type.Optional(Type.String({ description: "Optional arguments for the skill" })),
+  },
+  { additionalProperties: false },
+);
+
+/** Substitute Claude Code skill argument placeholders ($ARGUMENTS, $ARGUMENTS[i], $i). */
+export function expandSkillBody(rawMarkdown: string, args: string | undefined): string {
+  const body = stripFrontmatter(rawMarkdown).replace(/^\r?\n/u, "");
+  const argText = args ?? "";
+  const hasPlaceholder = /\$ARGUMENTS(?:\[\d+\])?|\$\d+/u.test(body);
+  if (!hasPlaceholder) {
+    return argText ? `${body.trimEnd()}\n\n\nARGUMENTS: ${argText}` : body;
+  }
+  const tokens = argText ? argText.trim().split(/\s+/u) : [];
+  return body
+    .replace(/\$ARGUMENTS\[(\d+)\]/gu, (_m, idx) => tokens[Number(idx)] ?? "")
+    .replace(/\$ARGUMENTS\b/gu, () => argText)
+    .replace(/\$(\d+)\b/gu, (_m, idx) => tokens[Number(idx)] ?? "");
+}
+
+async function resolveSkillFile(
+  name: string,
+  cwd: string,
+  loadedSkills: readonly Skill[],
+): Promise<{ name: string; filePath: string; baseDir: string } | undefined> {
+  const clean = name.trim().replace(/^\//u, "");
+  // 1. Exact match in Pi's loaded skills.
+  const exact = loadedSkills.find((s) => s.name === clean);
+  if (exact) return { name: exact.name, filePath: exact.filePath, baseDir: exact.baseDir };
+
+  // 2. Scoped suffix match (e.g. "plugin:demo" or "apps/web:deploy" -> match basename).
+  const colon = clean.lastIndexOf(":");
+  if (colon >= 0) {
+    const scope = clean.slice(0, colon);
+    const shortName = clean.slice(colon + 1);
+    const scoped = loadedSkills.find(
+      (s) => s.name === shortName && (s.baseDir.includes(scope) || s.filePath.includes(scope)),
+    );
+    if (scoped) return { name: clean, filePath: scoped.filePath, baseDir: scoped.baseDir };
+  }
+
+  // 3. Fallback: .claude/skills/<name>/SKILL.md in cwd or ~/.claude/skills/<name>/SKILL.md
+  const candidates = [
+    join(cwd, ".claude", "skills", clean, "SKILL.md"),
+    join(claudeConfigDir(), "skills", clean, "SKILL.md"),
+  ];
+  for (const candidate of candidates) {
+    if (await stat(candidate).catch(() => undefined)) {
+      return { name: clean, filePath: candidate, baseDir: dirname(candidate) };
+    }
+  }
+  return undefined;
+}
+
+export const claudeSkillTool = defineTool({
+  name: "Skill",
+  label: "Skill",
+  description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Skill,
+  parameters: skillParameters,
+  defaultActive: false,
+  async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    const state = getSessionState(ctx);
+    const cwd = activePrimaryCwd(ctx);
+    const resolved = await resolveSkillFile(params.skill, cwd, state.skills);
+    if (!resolved) {
+      throw new Error(`<tool_use_error>Unknown skill: ${params.skill}</tool_use_error>`);
+    }
+    const raw = await readFile(resolved.filePath, "utf8");
+    const expanded = expandSkillBody(raw, params.args);
+    const instructions = `Base directory for this skill: ${resolved.baseDir}\n\n${expanded}`;
+    // Deliver as a user-role follow-up message, matching Claude Code's skill invocation
+    // (and keeping instructions out of untrusted tool output).
+    emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, instructions);
+    return {
+      content: [{ type: "text", text: `Launching skill: ${resolved.name}` }],
+      details: { skill: resolved.name, baseDir: resolved.baseDir },
+    };
+  },
+});

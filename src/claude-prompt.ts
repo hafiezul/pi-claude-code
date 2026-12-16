@@ -6,11 +6,19 @@ import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import { captureEnvironment, killProcessTree, readyClaudeCommand, spawnCommand, workerSettings } from "./claude-cli.ts";
-import { CLAUDE_CODE_TOOL_DESCRIPTIONS, CLAUDE_CODE_TOOL_NAMES, type ClaudeCodeToolName } from "./claude-tools/names.ts";
+import {
+  CLAUDE_CODE_CORE_TOOL_NAMES,
+  CLAUDE_CODE_TOOL_NAMES,
+  isKnownClaudeCodeToolName,
+  stripClaudeCodeDescriptionPrefix,
+  type ClaudeCodeCoreToolName,
+  type ClaudeCodeToolName,
+} from "./claude-tools/names.ts";
 
 /**
  * Claude Code's own system prompt and tool definitions, for Claude models that Pi
- * reaches through its own Anthropic client (GitHub Copilot, a company gateway, ...).
+ * reaches through its own Anthropic client (GitHub Copilot, a company gateway, ...)
+ * and for codemode script declarations.
  *
  * Claude Code only builds them while it makes a request, so the extension runs the
  * user's `claude` once against a local server that records the request and answers
@@ -22,12 +30,15 @@ export interface ClaudeCodeToolDefinition {
   input_schema: Record<string, unknown>;
 }
 
+export type CapturedClaudeCodeTools = Partial<Record<ClaudeCodeToolName, ClaudeCodeToolDefinition>> &
+  Record<ClaudeCodeCoreToolName, ClaudeCodeToolDefinition>;
+
 export interface ClaudeCodePrompt {
   /** Claude Code's system prompt blocks, without its billing header and without Pi's prompt. */
   system: string[];
   /** Claude Code's environment note (working directory, platform, model, date), when it sent one. */
   environment?: string;
-  tools: Record<ClaudeCodeToolName, ClaudeCodeToolDefinition>;
+  tools: CapturedClaudeCodeTools;
 }
 
 const BILLING_HEADER = /^x-anthropic-billing-header:/u;
@@ -67,6 +78,8 @@ export function claudeCodeModelId(id: string): string {
 /**
  * Read Claude Code's prompt and tools from a request it made. `marker` is the text
  * of the appended system prompt file, which marks where Claude Code's prompt ends.
+ * Core tools (Read, Edit, Write, Bash) are required; every other known Claude Code
+ * tool present in the request is captured as well.
  */
 export function parseCapturedRequest(payload: unknown, marker: string): ClaudeCodePrompt {
   if (!isRecord(payload)) throw new Error("Claude Code's request was not a JSON object");
@@ -93,10 +106,10 @@ export function parseCapturedRequest(payload: unknown, marker: string): ClaudeCo
   const tools: Partial<Record<ClaudeCodeToolName, ClaudeCodeToolDefinition>> = {};
   for (const tool of Array.isArray(payload.tools) ? payload.tools : []) {
     if (!isRecord(tool) || typeof tool.name !== "string" || typeof tool.description !== "string") continue;
-    if (!(CLAUDE_CODE_TOOL_NAMES as readonly string[]).includes(tool.name) || !isRecord(tool.input_schema)) continue;
-    tools[tool.name as ClaudeCodeToolName] = { description: tool.description, input_schema: tool.input_schema };
+    if (!isKnownClaudeCodeToolName(tool.name) || !isRecord(tool.input_schema)) continue;
+    tools[tool.name] = { description: tool.description, input_schema: tool.input_schema };
   }
-  const missing = CLAUDE_CODE_TOOL_NAMES.filter((name) => !tools[name]);
+  const missing = CLAUDE_CODE_CORE_TOOL_NAMES.filter((name) => !tools[name]);
   if (missing.length) throw new Error(`Claude Code's request lacked these tools: ${missing.join(", ")}`);
 
   // Claude Code sends its environment note as a system message after the first user
@@ -105,7 +118,7 @@ export function parseCapturedRequest(payload: unknown, marker: string): ClaudeCo
   const note = messages.find((message) => isRecord(message) && message.role === "system" && contentText(message.content).trim());
   const environment = isRecord(note) ? withoutTotalTokens(contentText(note.content)) : undefined;
 
-  return { system, ...(environment ? { environment } : {}), tools: tools as ClaudeCodePrompt["tools"] };
+  return { system, ...(environment ? { environment } : {}), tools: tools as CapturedClaudeCodeTools };
 }
 
 const CAPTURE_REJECTION = Buffer.from(
@@ -188,7 +201,6 @@ export async function captureClaudeCodePrompt(input: {
       "--setting-sources",
       "",
       "--strict-mcp-config",
-      "--disable-slash-commands",
       "--max-turns",
       "1",
       "--permission-mode",
@@ -237,18 +249,19 @@ export async function captureClaudeCodePrompt(input: {
 /** A tool definition with Claude Code's description and schema, when it is one of this extension's tools. */
 function withClaudeCodeDefinition(tool: unknown, prompt: ClaudeCodePrompt): unknown {
   if (!isRecord(tool) || typeof tool.name !== "string" || typeof tool.description !== "string") return tool;
-  if (!Object.hasOwn(CLAUDE_CODE_TOOL_DESCRIPTIONS, tool.name)) return tool;
-  const name = tool.name as ClaudeCodeToolName;
-  const own = CLAUDE_CODE_TOOL_DESCRIPTIONS[name];
+  if (!isKnownClaudeCodeToolName(tool.name)) return tool;
+  const captured = prompt.tools[tool.name];
+  if (!captured) return tool;
+  const suffix = stripClaudeCodeDescriptionPrefix(tool.name, tool.description);
   // Another extension's tool named `Read` keeps its own definition.
-  if (!tool.description.startsWith(own)) return tool;
+  if (suffix === undefined) return tool;
   // `strict` was chosen for Pi's schema, not for Claude Code's.
   const { strict: _strict, ...rest } = tool;
   return {
     ...rest,
     // Keep what Pi appended, such as how codemode scripts call the tool.
-    description: prompt.tools[name].description + tool.description.slice(own.length),
-    input_schema: structuredClone(prompt.tools[name].input_schema),
+    description: captured.description + suffix,
+    input_schema: structuredClone(captured.input_schema),
   };
 }
 
@@ -265,9 +278,10 @@ function withClaudeCodeSystem(system: unknown, prompt: ClaudeCodePrompt): unknow
 }
 
 /**
- * Give an Anthropic Messages request Claude Code's tool definitions for Read, Edit,
- * Write and Bash, and, with `system`, Claude Code's system prompt before Pi's.
- * A request without a system prompt (a continued message thread) keeps its own.
+ * Give an Anthropic Messages request Claude Code's tool definitions for every
+ * declared Claude Code tool, and, with `system`, Claude Code's system prompt
+ * before Pi's. A request without a system prompt (a continued message thread)
+ * keeps its own.
  */
 export function applyClaudeCodePrompt(
   payload: Record<string, unknown>,

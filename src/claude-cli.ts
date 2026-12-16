@@ -9,6 +9,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
+import { denyRulesForTools } from "./claude-tools/names.ts";
 import { envFlagEnabled } from "./env.ts";
 import type { DiscoveredClaudeModel } from "./model-catalog.ts";
 import type {
@@ -58,6 +59,13 @@ export interface RunClaudeInput {
    * model's calls come back to Pi like any other tool call.
    */
   claudeTools?: string[];
+  /**
+   * Pi's definitions for `claudeTools`. Claude Code leaves some of its tools out
+   * of the request (Monitor, PushNotification and DesignSync under
+   * CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC; Workflow always), so the relay adds
+   * any that are missing. Calls to them come back to Pi like any other tool call.
+   */
+  claudeToolDefinitions?: ClaudeToolDefinition[];
   signal?: AbortSignal;
   timeoutMs?: number;
   env?: Record<string, string | undefined>;
@@ -903,17 +911,64 @@ export function insertEffortMessages(messages: NativeRequestMessage[], plan: Eff
   return output;
 }
 
+export interface ClaudeToolDefinition {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
+/**
+ * Add Claude Code tools that Pi offers but Claude Code left out of its request.
+ * Claude Code sends its tools sorted by name, so each missing one goes in at its
+ * sorted place; the list then stays the same on every turn and keeps the cache.
+ */
+export function addMissingClaudeTools(tools: unknown, definitions: readonly ClaudeToolDefinition[]): unknown[] | undefined {
+  if (!Array.isArray(tools) || definitions.length === 0) return undefined;
+  const present = new Set(tools.map((tool) => (tool && typeof tool === "object" ? (tool as { name?: unknown }).name : undefined)));
+  const missing = definitions.filter((definition) => !present.has(definition.name));
+  if (missing.length === 0) return undefined;
+  const output = [...tools];
+  for (const definition of [...missing].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    const entry = { name: definition.name, description: definition.description, input_schema: definition.input_schema };
+    // Only Claude Code's own (unprefixed, non-server) tools take part in the ordering.
+    let index = output.findIndex((tool) => {
+      const record = tool as { name?: unknown; type?: unknown };
+      return (
+        typeof record.name === "string" &&
+        record.type === undefined &&
+        !record.name.startsWith("mcp__") &&
+        record.name > definition.name
+      );
+    });
+    if (index === -1) {
+      index = output.findIndex((tool) => {
+        const name = (tool as { name?: unknown }).name;
+        return typeof name === "string" && name.startsWith("mcp__");
+      });
+    }
+    if (index === -1) output.push(entry);
+    else output.splice(index, 0, entry);
+  }
+  return output;
+}
+
 export function rewriteInitialRequest(
   body: Buffer,
   frames: NativeFrame[],
   initialSystemMessages: unknown[] | undefined,
   nativeSystemInjections?: NativeSystemInjection[],
   effortPlan?: EffortMessagePlan,
+  claudeToolDefinitions?: readonly ClaudeToolDefinition[],
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
     system?: unknown;
+    tools?: unknown;
   };
+  if (claudeToolDefinitions?.length) {
+    const tools = addMissingClaudeTools(payload.tools, claudeToolDefinitions);
+    if (tools) payload.tools = tools;
+  }
   let messages = payload.messages;
   const first = messages?.[0];
   if (first?.role !== "user" || !Array.isArray(first.content)) {
@@ -1004,14 +1059,6 @@ export function replacesSystemPrompt(env: Record<string, string | undefined>): b
   return envValue(env, SYSTEM_PROMPT_ENV)?.trim().toLowerCase() === "pi";
 }
 
-/** Deny rules that block every call of Claude Code's own core tools while keeping them declared. */
-const CLAUDE_TOOL_DENY_RULES: Record<string, string> = {
-  Read: "Read(//**)",
-  Edit: "Edit(//**)",
-  Write: "Write(//**)",
-  Bash: "Bash(**)",
-};
-
 const PI_RUNS_TOOLS = "Pi runs this tool; Claude Code must not.";
 
 /**
@@ -1019,10 +1066,10 @@ const PI_RUNS_TOOLS = "Pi runs this tool; Claude Code must not.";
  * two independent layers stop Claude Code from running them, because Pi must
  * run every tool call (approvals, its own sandboxing and history):
  *
- * - permission deny rules, which Claude Code evaluates without starting a
- *   process and which fail closed;
- * - a PreToolUse hook that denies every call. A hook that cannot run is not
- *   blocking in Claude Code, so the deny rules are the layer that must hold.
+ * - scoped permission deny rules (for tools that support scoped rules without
+ *   being dropped from Claude Code's declared tool list), which Claude Code
+ *   evaluates without starting a process and which fail closed;
+ * - a universal PreToolUse hook that denies every call for all declared tools.
  *
  * `dontAsk` alone is not enough: it still runs read-only tools such as Read and
  * read-only Bash commands.
@@ -1030,9 +1077,8 @@ const PI_RUNS_TOOLS = "Pi runs this tool; Claude Code must not.";
 export function workerSettings(extraBody: Record<string, unknown>, claudeTools: string[]): Record<string, unknown> {
   const settings: Record<string, unknown> = { env: { CLAUDE_CODE_EXTRA_BODY: JSON.stringify(extraBody) } };
   if (!claudeTools.length) return settings;
-  const unknown = claudeTools.filter((name) => !CLAUDE_TOOL_DENY_RULES[name]);
-  if (unknown.length) throw new Error(`No deny rule for Claude Code tool: ${unknown.join(", ")}`);
-  settings.permissions = { deny: claudeTools.map((name) => CLAUDE_TOOL_DENY_RULES[name]) };
+  const deny = denyRulesForTools(claudeTools);
+  if (deny.length) settings.permissions = { deny };
   const denial = JSON.stringify({
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
@@ -1140,7 +1186,7 @@ class ClaudeProcess {
         "--setting-sources",
         "",
         "--strict-mcp-config",
-        "--disable-slash-commands",
+        ...((input.claudeTools ?? []).includes("Skill") ? [] : ["--disable-slash-commands"]),
         "--max-turns",
         "1",
         "--permission-mode",
@@ -1258,6 +1304,7 @@ class ClaudeProcess {
           input.initialSystemMessages,
           input.nativeSystemInjections,
           input.effortPlan,
+          input.claudeToolDefinitions,
         ),
       input.betas,
     );

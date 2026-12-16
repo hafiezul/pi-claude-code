@@ -12,9 +12,9 @@ This fork adds two things:
 
 1. **[Pi's thinking level reaches the model](#thinking-level-as-per-message-effort)**,
    and changing it keeps the prompt cache.
-2. **[Claude Code mode](#claude-code-mode)**: Claude gets Claude Code's own
-   tools, system prompt and instruction files, and Pi still runs every tool
-   call.
+2. **[Claude Code mode](#claude-code-mode)**: Claude gets all 29 of Claude
+   Code's built-in tools, its system prompt and its instruction files, and Pi
+   still runs every tool call.
 
 ## Install
 
@@ -29,8 +29,8 @@ There is no other setup. Both features are on by default for models from the
 
 **Check that it works:** `/claude-code-status` should report that Claude Code is
 installed and logged in. With a Claude Code model selected, Claude should
-list its tools as `Read`, `Edit`, `Write` and `Bash`, not Pi's lowercase
-names.
+list tools such as `Read`, `Edit`, `Bash`, `Glob` and `Grep`, not Pi's
+lowercase names.
 
 ## Thinking level as per-message effort
 
@@ -79,12 +79,13 @@ and tool definitions, without sending that request anywhere (Claude Code talks
 only to a local recorder), and puts them into Pi's requests. Until then, Pi
 refuses the turn and says why.
 
-- **Tools.** `Read`, `Edit`, `Write` and `Bash` replace Pi's `read`, `edit`,
-  `write` and `bash`, using Claude Code's own definitions. Pi runs every call,
-  so approvals and history work as before. Pi's `ls`, `grep` and `find` are
-  hidden (on Windows `grep` and `find` stay). Claude Code itself cannot run
-  any of these tools: permission rules and a `PreToolUse` hook deny every
-  call.
+- **Tools.** Claude gets every built-in tool Claude Code 2.1.348 declares,
+  with Claude Code's own names, descriptions and schemas, and the same result
+  wording. Pi runs every call, so approvals and history work as before.
+  `Read`, `Edit`, `Write`, `Bash`, `Glob` and `Grep` replace Pi's `read`,
+  `edit`, `write`, `bash`, `find` and `grep`; Pi's `ls` is hidden. Claude
+  Code itself cannot run any of them: permission rules and a `PreToolUse` hook
+  deny every call. See [Tools](#tools) for the full list.
 - **System prompt.** Claude Code's own system prompt and environment note come
   first, followed by Pi's.
 - **Instruction files.** On top of Pi's `CLAUDE.md` files: Claude Code's
@@ -93,25 +94,54 @@ refuses the turn and says why.
   imports. When Claude first reads, edits or writes a file in a subfolder,
   that subfolder's `CLAUDE.md` arrives as a `<system-reminder>`, as it does in
   Claude Code.
-- **Skills.** Pi's skills list stays, and tells Claude to load skills with
-  `Read`.
+- **Skills.** Pi's skills list stays. Claude loads a skill with the `Skill`
+  tool (Pi's skills and `.claude/skills`), or reads its file with `Read`.
 - **`ultrathink`.** A prompt containing it runs at `xhigh` effort for that
   turn.
-- **Codemode.** Pi's `read`/`edit`/`write`/`bash` stay off. Codemode
-  treats `Read`/`Edit`/`Write`/`Bash` like any other tool: with
-  `"codemode": { "mode": "only" }` Claude reaches them only from scripts
-  (`tools.Read({ file_path })`, `tools.Bash({ command })`); with the default
-  `on` mode Claude can call them directly or from scripts.
+- **Codemode and `tool_search`.** Codemode treats Claude Code's tools like
+  any other tool: with `"codemode": { "mode": "only" }` Claude reaches them
+  only from scripts (`tools.Read({ file_path })`, `tools.Bash({ command })`);
+  with the default `on` mode Claude can call them directly or from scripts.
+  The 17 tools Claude Code itself defers behind its ToolSearch are deferred
+  into a `claude_code` namespace while codemode or `tool_search` is active
+  (`api("claude_code")` lists them); otherwise all 29 are active.
 
-Not supported yet: `Bash` with `run_in_background`, and `Read` of PDF pages.
-A tool allowlist that leaves these tools out (`pi --tools read,bash`) keeps
+A tool allowlist that leaves `read` or `bash` out (`pi --tools read`) keeps
 Pi's tools.
+
+### Tools
+
+| Group | Tools | Notes |
+| - | - | - |
+| Files | `Read`, `Edit`, `Write`, `NotebookEdit` | `Read` handles images, notebooks and PDF pages (PDFs need [poppler](https://poppler.freedesktop.org/): `brew install poppler`). `Edit`, `Write` and `NotebookEdit` require an earlier `Read` of an existing file, as in Claude Code. |
+| Shell | `Bash`, `Monitor` | `cd` persists between calls inside the project. `run_in_background` and `Monitor` (command or WebSocket) report back with `<task-notification>` messages. |
+| Search | `Glob`, `Grep` | Run on [ripgrep](https://github.com/BurntSushi/ripgrep), with a slower fallback for `Glob`. |
+| Web | `WebFetch`, `WebSearch` | No other extension needed. `WebSearch` uses Anthropic's server-side web search tool. |
+| Tasks | `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Tasks are saved in the session. `TaskStop` also stops background shells, monitors, agents and workflows. |
+| Scheduling | `CronCreate`, `CronList`, `CronDelete`, `ScheduleWakeup` | Session-only, as in Claude Code. A job fires only while Pi is idle. |
+| Worktrees | `EnterWorktree`, `ExitWorktree` | Worktrees go in `.claude/worktrees/`. |
+| Agents | `Agent`, `ListAgents`, `SendMessage`, `Workflow` | `Agent` runs a Pi subagent (`pi --mode json -p`), with `.claude/agents/*.md` definitions and `isolation: "worktree"`. |
+| Other | `Skill`, `ReportFindings`, `PushNotification` | |
+| Unavailable | `DesignSync` | Declared, but needs claude.ai/design sign-in, so every call returns an error. |
+
+Differences from Claude Code:
+
+- `Agent` with `isolation: "remote"` needs Anthropic's cloud and fails with an
+  error. `SendMessage` continues an agent by running it again with its
+  conversation so far. `Workflow` runs its script in the background but does
+  not orchestrate like Claude Code's workflows.
+- `PushNotification` shows a notice in Pi; it cannot reach your phone.
+- On this extension's provider, Claude Code leaves `Monitor`,
+  `PushNotification`, `DesignSync` and `Workflow` out of its request (its
+  workers turn off nonessential traffic), so the relay adds Pi's definitions
+  of them.
 
 | Variable | Effect |
 | - | - |
 | `PI_CLAUDE_CODE_TOOLS=0` | Turn Claude Code mode off. |
 | `PI_CLAUDE_CODE_CLAUDE_MD=0` | Skip the extra instruction files. |
 | `PI_CLAUDE_CODE_SYSTEM_PROMPT=pi` | Send only Pi's system prompt. |
+| `PI_CLAUDE_CODE_DEFER_TOOLS=0` | Keep all 29 tools active even with codemode or `tool_search`. |
 | `PI_CLAUDE_CODE_EFFORT_TOOL=1` | Add a `change_reasoning` tool so Claude can change its own effort (only on models with per-message effort). |
 
 For how both features work internally, see [ARCHITECTURE.md](ARCHITECTURE.md).

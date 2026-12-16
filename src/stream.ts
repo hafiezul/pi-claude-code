@@ -25,6 +25,7 @@ import {
   getInitialSystemMessages,
   makeReplayDiagnostic,
   EFFORT_MESSAGES_BETA,
+  normalizeInputSchema,
   NATIVE_TOOL_CHANGES_BETA,
   planEffortMessages,
   prepareFrames,
@@ -354,9 +355,13 @@ export function streamClaudeCode(
       // Claude Code mode: Claude Code declares its own core tools (Read, Bash, ...),
       // so the request keeps Claude Code's tool list instead of Pi's full replacement.
       // Mid-conversation tool changes need that replacement, so they are off then.
-      const claudeTools = getCurrentTools(context.messages)
-        .filter(isClaudeCodeTool)
-        .map((tool) => tool.name);
+      const claudeToolEntries = getCurrentTools(context.messages).filter(isClaudeCodeTool);
+      const claudeTools = claudeToolEntries.map((tool) => tool.name);
+      const claudeToolDefinitions = claudeToolEntries.map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        input_schema: normalizeInputSchema(tool.parameters),
+      }));
       const nativeTranscript = claudeTools.length
         ? undefined
         : prepareNativeTranscript(context.messages, supportsNativeToolChanges(model.id));
@@ -393,6 +398,7 @@ export function streamClaudeCode(
         manifest: preparedTools.manifest,
         extraBody,
         claudeTools,
+        claudeToolDefinitions,
         signal: options?.signal,
         timeoutMs: options?.timeoutMs,
         env: options?.env,

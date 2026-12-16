@@ -10,6 +10,7 @@ import {
   closeClaudeProcesses,
   discoverClaudeModels,
   getClaudeStatus,
+  addMissingClaudeTools,
   rewriteInitialRequest,
   runClaudeRequest,
 } from "../src/claude-cli.ts";
@@ -801,3 +802,21 @@ test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () =
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 400.*upstream said: bad request/);
   assert.equal(invalid.retryable, false);
 });
+
+
+test("adds Claude Code tools that Claude Code left out, at their sorted place", () => {
+  const def = (name: string) => ({ name, description: `${name} desc`, input_schema: { type: "object", properties: {} } });
+  const sent = [def("Agent"), def("Bash"), def("ListAgents"), def("Read"), { name: "mcp__pi__codemode", description: "c", input_schema: {} }];
+  const result = addMissingClaudeTools(sent, [def("Bash"), def("Monitor"), def("Workflow"), def("DesignSync")]);
+  assert.deepEqual(
+    result?.map((tool) => (tool as { name: string }).name),
+    ["Agent", "Bash", "DesignSync", "ListAgents", "Monitor", "Read", "Workflow", "mcp__pi__codemode"],
+  );
+  assert.equal(addMissingClaudeTools(sent, [def("Bash")]), undefined);
+
+  const body = Buffer.from(JSON.stringify({ messages: [{ role: "user", content: [text("hi")] }], tools: [def("Bash")] }));
+  const frames: NativeFrame[] = [{ type: "user", message: { role: "user", content: [text("hi")] } }];
+  const rewritten = JSON.parse(rewriteInitialRequest(body, frames, undefined, undefined, undefined, [def("Monitor")]).toString("utf8"));
+  assert.deepEqual(rewritten.tools.map((tool: { name: string }) => tool.name), ["Bash", "Monitor"]);
+});
+

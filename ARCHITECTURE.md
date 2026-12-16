@@ -98,11 +98,49 @@ current tool state and may lose prompt-cache reuse.
 
 ## Claude Code mode
 
-`src/claude-mode.ts` swaps Pi's core tools for Pi-side `Read`, `Edit`, `Write`
-and `Bash` (`src/claude-tools/`) while a Claude model is selected: this
+`src/claude-mode.ts` swaps Pi's tools for Pi-side versions of Claude Code's
+29 built-in tools (`src/claude-tools/`) while a Claude model is selected: this
 extension's provider, or any `anthropic-messages` model with `claude` in its
-id. They take Claude Code's parameter names and run on Pi's own tool
-implementations.
+id.
+
+### Tool registry and implementations
+
+- `names.ts` is the single list: names, the Pi tool each replaces
+  (`read`→`Read`, `find`→`Glob`, ...), the scoped deny rule for each, which
+  ones Claude Code defers, and fallback descriptions. Capture, deny rules,
+  `planActiveTools` and the registrar all read it. `isClaudeCodeTool` tells
+  this extension's tools from others with the same name by their description
+  (fallback or captured, ignoring text codemode appends).
+- One file per area: `core.ts` (Read, Edit, Write, Bash), `search.ts`,
+  `notebook.ts`, `skill.ts`, `web.ts`, `tasks.ts`, `monitor.ts`,
+  `schedule.ts`, `worktree.ts`, `agents.ts`, `misc.ts`.
+- `state.ts` keeps per-session state, keyed by session id: which files were
+  read (path, mtime, size) for the Read-before-Edit rule, the shell's working
+  directory, background tasks and their output files under
+  `$TMPDIR/pi-claude-code-tasks/<session>`, cron jobs, the wakeup timer,
+  subagents and the WebFetch cache. Session start and shutdown dispose it and
+  kill its children. Background work reports back as Claude Code's
+  `<task-notification>` text in a steering message that starts a turn.
+- `tools.ts` registers all tools. After a capture,
+  `applyCapturedDefinitions` re-registers each with Claude Code's captured
+  description and schema (`$schema` removed), so direct calls, codemode `on`
+  and codemode `only` script declarations all show Claude Code's text.
+  `setDeferredMode` sets the 17 deferred tools' exposure: `deferred` in the
+  `claude_code` namespace while codemode or `tool_search` is active, `direct`
+  otherwise, `hidden` when the mode is off.
+
+External programs run with stdin closed (`stdio: ["ignore", ...]`):
+ripgrep with no path argument reads stdin and would otherwise wait forever.
+
+### WebSearch
+
+`WebSearch` sends one Haiku request with Anthropic's server-side
+`web_search_20250305` tool and formats the `web_search_tool_result` links and
+text the way Claude Code does. On a direct Anthropic Messages provider it posts
+to that provider's `/v1/messages` with the provider's own auth first; if that
+fails or the gateway does not support the server tool, and always on this
+extension's provider, it goes through `runClaudeRequest` on the user's Claude
+Code subscription.
 
 ### Other providers' Claude models
 
@@ -118,12 +156,16 @@ local `claude`:
 - `parseCapturedRequest` keeps the system blocks except the billing header,
   cuts the main prompt at a random marker passed with
   `--append-system-prompt-file`, drops `<total_tokens>`, keeps the
-  `# Environment` system message and the four tool definitions. The user
+  `# Environment` system message and the tool definitions (all 29 names go
+  in `--tools`; only `Read`, `Edit`, `Write` and `Bash` are required). The user
   message, whose reminders carry the account's e-mail, is never read.
 - `claude-mode.ts` keeps one capture per model and folder for the session,
   so the prompt cache holds, and starts it on model selection. An `input`
-  handler refuses the turn if the capture fails (not installed, not logged in);
-  a failure is retried on the next turn.
+  handler waits for it and re-registers the tools with its definitions before
+  the first request. It refuses the turn if the capture fails (not installed,
+  not logged in); a failure is retried on the next turn. On this extension's
+  own provider under codemode, the same capture runs best-effort, so script
+  declarations carry Claude Code's text too.
 - A `before_provider_request` handler, for agent requests (the session's
   model, with tools), runs `applyClaudeCodePrompt`: it puts Claude Code's
   system blocks and environment note before Pi's (keeping Pi's cache marker on
@@ -136,18 +178,27 @@ local `claude`:
 
 When the current tools include them, the provider:
 
-- launches Claude Code with `--tools "Read,Edit,Write,Bash"` (the active ones),
-  so Claude Code declares its own definitions of them;
+- launches Claude Code with `--tools` listing the active Claude Code tools,
+  so Claude Code declares its own definitions of them. `--disable-slash-commands`
+  is passed only when `Skill` is not among them, since it removes `Skill`;
+- adds the ones Claude Code leaves out of its request (`Monitor`,
+  `PushNotification` and `DesignSync` under
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`; `Workflow` always) in the relay,
+  from Pi's definitions, at their sorted place (`addMissingClaudeTools`), so
+  the list is the same every turn and the cache holds;
 - leaves `tools` out of `CLAUDE_CODE_EXTRA_BODY`, so the request keeps Claude
   Code's tool list: its own tools plus Pi's other tools from the inert MCP
   server. Mid-conversation tool changes need Pi's full list and are off then;
 - replays earlier calls to these tools under their own names, without the
   `mcp__pi__` prefix;
 - writes permission deny rules (`Read(//**)`, `Edit(//**)`, `Write(//**)`,
-  `Bash(**)`) and a `PreToolUse` hook that denies every call into the worker's
-  settings. The scoped rules keep the tools declared but deny every call, and
-  they hold even if the hook cannot run, which Claude Code treats as
-  non-blocking.
+  `Glob(//**)`, `Grep(//**)`, `NotebookEdit(//**)`, `Bash(**)`, `Monitor(**)`,
+  `WebFetch(domain:*)`) and a `PreToolUse` hook (matcher `*`) that denies
+  every call into the worker's settings. The scoped rules keep the tools
+  declared but deny every call, and they hold even if the hook cannot run,
+  which Claude Code treats as non-blocking. Bare or `(*)` rules are avoided:
+  they remove the tool from Claude Code's request (`Monitor(command:*)` does
+  too). Tools without a scoped rule rely on the hook.
 
 The model's call comes back to Pi exactly like a call to one of Pi's MCP tools,
 and nothing is renamed in the relay.

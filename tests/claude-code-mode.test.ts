@@ -15,7 +15,13 @@ import {
 } from "../src/claude-md.ts";
 import claudeCodeExtension from "../src/index.ts";
 import { orderContextFiles, planActiveTools, skillsSection, SUBFOLDER_INSTRUCTIONS_MESSAGE, type ModeState } from "../src/claude-mode.ts";
-import { CLAUDE_CODE_TOOL_DESCRIPTIONS, isClaudeCodeTool } from "../src/claude-tools/names.ts";
+import {
+  CLAUDE_CODE_DEFERRED_TOOL_NAMES,
+  CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
+  CLAUDE_CODE_TOOL_DESCRIPTIONS,
+  CLAUDE_CODE_TOOL_NAMES,
+  isClaudeCodeTool,
+} from "../src/claude-tools/names.ts";
 import {
   bashTimeoutSeconds,
   claudeBashTool,
@@ -53,7 +59,11 @@ test("worker settings deny every Claude Code tool call twice over", () => {
   const printed = /^printf '%s' '(.*)'$/u.exec(hook.hooks[0]!.command)?.[1];
   assert.ok(printed && !printed.includes("'"), "the denial must survive single-quoted shell");
   assert.equal(JSON.parse(printed!).hookSpecificOutput.permissionDecision, "deny");
-  assert.throws(() => workerSettings({}, ["WebFetch"]), /No deny rule/u);
+  assert.deepEqual(
+    (workerSettings({}, ["WebFetch", "Glob", "Grep", "Monitor", "TaskCreate"]) as { permissions: { deny: string[] } }).permissions.deny,
+    ["WebFetch(domain:*)", "Glob(//**)", "Grep(//**)", "Monitor(**)"],
+  );
+  assert.throws(() => workerSettings({}, ["UnknownTool"]), /No deny rule/u);
 });
 
 // ---------------------------------------------------------------- provider side
@@ -229,10 +239,10 @@ test("runs Read, Edit and Bash with Claude Code's parameters", async (t) => {
     const result = await claudeBashTool.execute("6", { command: "printf hi", timeout: 5_000 }, undefined, undefined, ctx);
     assert.match(text(result), /hi/u);
   }
-  await assert.rejects(
-    claudeBashTool.execute("7", { command: "sleep 1", run_in_background: true }, undefined, undefined, ctx),
-    /Background commands/u,
-  );
+  if (process.platform !== "win32") {
+    const bg = await claudeBashTool.execute("7", { command: "printf bg", run_in_background: true }, undefined, undefined, ctx);
+    assert.match(text(bg), /Command running in background with ID:/u);
+  }
 });
 
 // ---------------------------------------------------------------- mode switching
@@ -240,12 +250,13 @@ test("runs Read, Edit and Bash with Claude Code's parameters", async (t) => {
 test("swaps Pi's core tools for Claude Code's and back", () => {
   const state: ModeState = { on: false, removed: [] };
   const on = planActiveTools(["read", "bash", "edit", "write", "grep", "find", "ls", "todo"], state, true, { platform: "linux" });
-  assert.deepEqual(on.sort(), ["Bash", "Edit", "Read", "Write", "todo"]);
+  assert.deepEqual(on.sort(), [...CLAUDE_CODE_TOOL_NAMES, "todo"].sort());
   const off = planActiveTools(on, state, false, { platform: "linux" });
   assert.deepEqual(off.sort(), ["bash", "edit", "find", "grep", "ls", "read", "todo", "write"].sort());
 
-  const windows = planActiveTools(["read", "grep", "find", "ls"], { on: false, removed: [] }, true, { platform: "win32" });
-  assert.deepEqual(windows.sort(), ["Read", "find", "grep"]);
+  // Without bash active, extra Claude Code tools aren't forced on; grep/find still map 1:1 to Grep/Glob.
+  const readOnly = planActiveTools(["read", "grep", "find", "ls"], { on: false, removed: [] }, true, { platform: "win32" });
+  assert.deepEqual(readOnly.sort(), ["Glob", "Grep", "Read"]);
 
   // A selection that still holds Claude Code's tools from an earlier session.
   const persisted = planActiveTools(["Read", "Bash", "todo"], { on: false, removed: [] }, false);
@@ -258,10 +269,12 @@ test("swaps Pi's core tools for Claude Code's and back", () => {
     ["Read", "change_reasoning"],
   );
 
-  // Codemode stays; Claude Code's tools take the place of Pi's next to it.
+  // Codemode stays; non-deferred Claude Code tools take the place of Pi's next to it,
+  // while deferred tools stay callable via codemode's claude_code namespace.
   const withCodemode: ModeState = { on: false, removed: [] };
   const swapped = planActiveTools(["codemode", "read", "bash", "grep"], withCodemode, true, { platform: "linux" });
-  assert.deepEqual(swapped.sort(), ["Bash", "Read", "codemode"]);
+  assert.deepEqual(swapped.sort(), ["Bash", "Glob", "Grep", "Read", ...CLAUDE_CODE_DIRECT_EXTRA_TOOLS, "codemode"].sort());
+  for (const deferred of CLAUDE_CODE_DEFERRED_TOOL_NAMES) assert.equal(swapped.includes(deferred), false);
   assert.deepEqual(planActiveTools(swapped, withCodemode, false, { platform: "linux" }).sort(), ["bash", "codemode", "grep", "read"]);
 });
 
@@ -400,7 +413,7 @@ test("PI_CLAUDE_CODE_TOOLS=0 still switches a session back from Claude Code's to
   t.after(() => (previous === undefined ? delete process.env.PI_CLAUDE_CODE_TOOLS : (process.env.PI_CLAUDE_CODE_TOOLS = previous)));
   const fake = fakePi();
   claudeCodeExtension(fake.pi);
-  assert.deepEqual(fake.tools.sort(), ["Bash", "Edit", "Read", "Write"]);
+  assert.deepEqual(fake.tools.sort(), [...CLAUDE_CODE_TOOL_NAMES].sort());
   // A resumed session that used Claude Code mode.
   fake.active = ["Read", "Bash", "Edit", "Write", "todo"];
   await emit(fake, "session_start", {}, { model: { provider: "claude-code", id: "claude-opus-5-5" } });
@@ -456,7 +469,12 @@ test("under codemode, scripts call Claude Code's tools and Pi's stay off", async
     fake.active = ["codemode", "read", "bash"];
     await emit(fake, "session_start", {}, ctx);
     assert.equal(fake.definitions!.get("Read").exposure, undefined);
-    assert.deepEqual(fake.active.sort(), ["Bash", "Read", "codemode"]);
+    assert.equal(fake.definitions!.get("WebFetch").exposure, "deferred");
+    assert.equal(fake.definitions!.get("WebFetch").namespace?.name, "claude_code");
+    assert.deepEqual(
+      fake.active.sort(),
+      ["Bash", "Glob", "Grep", "Read", ...CLAUDE_CODE_DIRECT_EXTRA_TOOLS, "codemode"].sort(),
+    );
   }
   // Scripts get Pi's structured bash result from Bash.
   assert.ok(fake.definitions!.get("Bash").outputSchema);
@@ -469,9 +487,10 @@ test("under codemode, scripts call Claude Code's tools and Pi's stay off", async
   assert.match(options.sections.skills!, /Load a skill's file/u);
   assert.doesNotMatch(options.sections.skills!, /Read tool/u);
 
-  // Another provider restores Pi's tools.
+  // Another provider restores Pi's tools and hides deferred Claude Code tools.
   await emit(fake, "model_select", {}, { ...ctx, model: { provider: "anthropic", id: "x" } });
   assert.deepEqual(fake.active.sort(), ["bash", "codemode", "read"]);
+  assert.equal(fake.definitions!.get("WebFetch").exposure, "hidden");
 });
 
 test("recognises Claude Code's tools after codemode extends their description", () => {
