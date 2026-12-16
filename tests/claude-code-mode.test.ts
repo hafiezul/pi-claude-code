@@ -20,7 +20,9 @@ import {
   CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
   CLAUDE_CODE_TOOL_DESCRIPTIONS,
   CLAUDE_CODE_TOOL_NAMES,
+  hasCapturedDefinition,
   isClaudeCodeTool,
+  rememberClaudeCodeDescription,
 } from "../src/claude-tools/names.ts";
 import {
   bashTimeoutSeconds,
@@ -497,4 +499,14 @@ test("recognises Claude Code's tools after codemode extends their description", 
   const description = `${CLAUDE_CODE_TOOL_DESCRIPTIONS.Bash}\n\nCodemode: \`tools.Bash(args)\` resolves to ...`;
   assert.equal(isClaudeCodeTool({ name: "Bash", description }), true);
   assert.equal(isClaudeCodeTool({ name: "Bash", description: "someone else's Bash" }), false);
+});
+
+test("tells captured Claude Code definitions from the fallback ones", () => {
+  assert.equal(hasCapturedDefinition({ name: "Read", description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Read }), false);
+  const captured = "Reads a file from the local filesystem (captured for this test).";
+  rememberClaudeCodeDescription("Read", captured);
+  assert.equal(hasCapturedDefinition({ name: "Read", description: captured + "\n\nCodemode: ..." }), true);
+  // Claude Code never sends Workflow on this provider, so Pi's definition is the real one.
+  assert.equal(hasCapturedDefinition({ name: "Workflow", description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Workflow }), true);
+  assert.equal(hasCapturedDefinition({ name: "todo", description: "x" }), false);
 });

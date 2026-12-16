@@ -158,5 +158,6 @@ Provider (unchanged from upstream):
 | `PI_CLAUDE_CODE_CONFIG_DIR` | Claude Code's configuration folder. Falls back to `CLAUDE_CONFIG_DIR`, then `~/.claude`. |
 | `PI_CLAUDE_CODE_POWERSHELL` | PowerShell host used to launch a `.ps1` Claude Code command on Windows. |
 | `PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS=1` | Allow turns charged to usage credits instead of plan limits. Without it, such turns fail with a `Claude Code billing` error. |
+| `PI_CLAUDE_CODE_KEEP_THINKING=0` | Drop thinking from earlier turns instead of replaying it, as Claude Code keeps it. Reads less input, but Claude loses that reasoning. |
 
 For how both features work internally, see [ARCHITECTURE.md](ARCHITECTURE.md).

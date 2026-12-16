@@ -85,6 +85,18 @@ export const CLAUDE_CODE_DIRECT_EXTRA_TOOLS = [
   "Workflow",
 ] as const;
 
+/**
+ * Tools Claude Code leaves out of its request on this extension's provider (Monitor,
+ * PushNotification and DesignSync under CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
+ * Workflow always), so their definitions are never captured and Pi's are sent.
+ */
+export const CLAUDE_CODE_UNCAPTURED_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "Monitor",
+  "PushNotification",
+  "DesignSync",
+  "Workflow",
+]);
+
 export const CLAUDE_CODE_NAMESPACE: ToolNamespace = {
   name: "claude_code",
   aliases: ["claude-code", "claude"],
@@ -251,6 +263,21 @@ export function isClaudeCodeTool(tool: { name: string; description?: string }): 
   description: string;
 } {
   return stripClaudeCodeDescriptionPrefix(tool.name, tool.description) !== undefined;
+}
+
+/**
+ * Whether a declared Claude Code tool carries the definition captured from Claude Code
+ * (see claude-prompt.ts) rather than this extension's short fallback description. Tools
+ * Claude Code never sends count as captured: Pi's definition is the one they get anyway.
+ */
+export function hasCapturedDefinition(tool: { name: string; description?: string }): boolean {
+  if (!isKnownClaudeCodeToolName(tool.name) || typeof tool.description !== "string") return false;
+  if (CLAUDE_CODE_UNCAPTURED_TOOL_NAMES.has(tool.name)) return true;
+  const fallback = CLAUDE_CODE_TOOL_DESCRIPTIONS[tool.name];
+  for (const prefix of knownDescriptions.get(tool.name) ?? []) {
+    if (prefix !== fallback && tool.description.startsWith(prefix)) return true;
+  }
+  return false;
 }
 
 /**

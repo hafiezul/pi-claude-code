@@ -20,7 +20,7 @@ import {
 } from "./claude-tools/names.ts";
 import { disposeSessionState, getSessionState } from "./claude-tools/state.ts";
 import { registerClaudeCodeTools, type DeferredExposureMode } from "./claude-tools/tools.ts";
-import { envFlagEnabled } from "./env.ts";
+import { settingOn } from "./env.ts";
 import { PROVIDER_ID, supportsEffortMessages } from "./model-catalog.ts";
 
 /**
@@ -57,11 +57,6 @@ export const EFFORT_TOOL_NAME = "change_reasoning";
 
 /** Pi's tools hidden without a 1:1 counterpart (Claude Code lists directories with Bash/Glob). */
 const HIDDEN_PI_TOOLS = ["ls"];
-
-function settingOn(name: string, fallback: boolean): boolean {
-  const value = process.env[name];
-  return value === undefined || value.trim() === "" ? fallback : envFlagEnabled(value);
-}
 
 export interface ModeState {
   on: boolean;
@@ -314,9 +309,9 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
       }
     }
     // Start reading Claude Code's prompt & tool definitions now, so the first turn doesn't wait for it.
-    if (want && model && (isDirectClaudeModel(model) || active.includes("codemode"))) {
-      claudeCodePrompt(model, ctx.cwd).catch(() => undefined);
-    }
+    // On this extension's provider they let Pi send its full tool list, so tools added later
+    // (tool_search, MCP servers) keep the prompt cache (see stream.ts).
+    if (want && model) claudeCodePrompt(model, ctx.cwd).catch(() => undefined);
   };
 
   pi.on("session_start", (_event, ctx) => {
@@ -347,11 +342,9 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
         return { action: "handled" as const };
       }
     }
-    // On the claude-code provider under codemode, capture best-effort so codemode's
-    // script declarations match Claude Code's real definitions too.
-    if (pi.getActiveTools().includes("codemode")) {
-      await claudeCodePrompt(ctx.model, ctx.cwd).catch(() => undefined);
-    }
+    // On the claude-code provider, capture best-effort: declarations then carry Claude Code's
+    // definitions, and later tool additions keep the prompt cache.
+    await claudeCodePrompt(ctx.model, ctx.cwd).catch(() => undefined);
     return { action: "continue" as const };
   });
 

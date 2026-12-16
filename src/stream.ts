@@ -2,6 +2,7 @@ import {
   calculateCost,
   collapseSystemMessages,
   createAssistantMessageEventStream,
+  getDeclaredTools,
   getCurrentSystemPrompt,
   getCurrentTools,
   getInitialSystemMessage,
@@ -16,8 +17,9 @@ import {
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { describeUsageCreditsRejection } from "./billing.ts";
-import { isClaudeCodeTool } from "./claude-tools/names.ts";
+import { hasCapturedDefinition, isClaudeCodeTool } from "./claude-tools/names.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
+import { settingOn } from "./env.ts";
 import { nativeModel, supportsNativeToolChanges } from "./model-catalog.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
 import {
@@ -35,6 +37,14 @@ import {
   prepareTools,
   TOOL_PREFIX,
 } from "./transcript.ts";
+
+/**
+ * Earlier turns are replayed with their thinking, as Claude Code does with the turns it
+ * holds and as Anthropic recommends: dropping it loses that reasoning. Warm and fresh
+ * workers then send the same prefix. `PI_CLAUDE_CODE_KEEP_THINKING=0` drops replayed
+ * thinking everywhere instead, which also keeps the prefixes equal and reads less input.
+ */
+export const KEEP_THINKING_ENV = "PI_CLAUDE_CODE_KEEP_THINKING";
 
 interface IndexedText {
   type: "text";
@@ -352,19 +362,31 @@ export function streamClaudeCode(
   void (async () => {
     try {
       const context = { ...sourceContext, messages: prepareMessages(sourceContext.messages, model) };
-      // Claude Code mode: Claude Code declares its own core tools (Read, Bash, ...),
-      // so the request keeps Claude Code's tool list instead of Pi's full replacement.
-      // Mid-conversation tool changes need that replacement, so they are off then.
+      // Claude Code mode: Claude Code's own tools (Read, Bash, ...) keep their real names.
+      // When Pi's tools carry the definitions captured from Claude Code, Pi's full tool
+      // list replaces Claude Code's, so tools added later (tool_search, MCP servers) and
+      // prompt changes go in as native mid-conversation changes and keep the cache.
+      // Otherwise the request keeps Claude Code's own tool list and definitions.
       const claudeToolEntries = getCurrentTools(context.messages).filter(isClaudeCodeTool);
       const claudeTools = claudeToolEntries.map((tool) => tool.name);
-      const claudeToolDefinitions = claudeToolEntries.map((tool) => ({
-        name: tool.name,
-        description: tool.description,
-        input_schema: normalizeInputSchema(tool.parameters),
-      }));
-      const nativeTranscript = claudeTools.length
-        ? undefined
-        : prepareNativeTranscript(context.messages, supportsNativeToolChanges(model.id));
+      const declaredClaudeTools = getDeclaredTools(context.messages).filter(isClaudeCodeTool);
+      const nativeTranscript = declaredClaudeTools.every(hasCapturedDefinition)
+        ? prepareNativeTranscript(
+            context.messages,
+            supportsNativeToolChanges(model.id),
+            new Set(declaredClaudeTools.map((tool) => tool.name)),
+          )
+        : undefined;
+      const claudeToolDefinitions = nativeTranscript
+        ? []
+        : claudeToolEntries.map((tool) => ({
+            name: tool.name,
+            description: tool.description,
+            input_schema: normalizeInputSchema(tool.parameters),
+          }));
+      const replayNames = new Set(
+        nativeTranscript ? declaredClaudeTools.map((tool) => tool.name) : claudeTools,
+      );
       const transcript = nativeTranscript ? context : collapseSystemMessages(context);
       const initialSystem = getInitialSystemMessage(transcript.messages);
       const systemPrompt = nativeTranscript
@@ -373,13 +395,14 @@ export function streamClaudeCode(
           : ""
         : getCurrentSystemPrompt(transcript.messages);
       const tools = getCurrentTools(transcript.messages);
-      const frames = prepareFrames(transcript.messages, new Set(claudeTools));
+      const keepThinking = settingOn(KEEP_THINKING_ENV, true);
+      const frames = prepareFrames(transcript.messages, replayNames, keepThinking);
       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
       const preparedTools = prepareTools(tools.filter((tool) => !isClaudeCodeTool(tool)));
       const effortPlan = planEffortMessages(model, transcript.messages, options);
       const extraBody = buildExtraBody(
         model.id,
-        claudeTools.length ? undefined : (nativeTranscript?.requestTools ?? preparedTools.nativeTools),
+        nativeTranscript?.requestTools ?? (claudeTools.length ? undefined : preparedTools.nativeTools),
         options,
         effortPlan,
       );
@@ -406,6 +429,7 @@ export function streamClaudeCode(
         nativeSystemInjections: nativeTranscript?.systemInjections,
         betas: betas.length ? betas : undefined,
         effortPlan,
+        keepThinking,
         sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
         onEvent: (event) => translator.event(event),
       });

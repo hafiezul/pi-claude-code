@@ -13,6 +13,7 @@ import {
   addMissingClaudeTools,
   rewriteInitialRequest,
   runClaudeRequest,
+  withoutReplayedThinking,
 } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
@@ -820,3 +821,34 @@ test("adds Claude Code tools that Claude Code left out, at their sorted place", 
   assert.deepEqual(rewritten.tools.map((tool: { name: string }) => tool.name), ["Bash", "Monitor"]);
 });
 
+test("drops replayed thinking so warm and fresh workers send the same prefix", () => {
+  const thinking = { type: "thinking", thinking: "plan", signature: "sig" };
+  const canonical = [
+    { role: "user", content: [text("go")] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "A" }] },
+  ];
+  // A warm Claude Code process keeps the thinking of the turn it produced itself.
+  const warm = [
+    canonical[0]!,
+    { role: "assistant", content: [thinking, { type: "tool_use", id: "t1", name: "read", input: {} }] },
+    canonical[2]!,
+  ];
+  const fresh = rewrite(structuredClone(canonical), framesFor(canonical));
+  assert.deepEqual(withoutMarkers(rewrite(warm, framesFor(canonical))), withoutMarkers(fresh));
+
+  // Opt-in: the thinking stays.
+  const body = Buffer.from(JSON.stringify({ messages: warm }));
+  const kept = JSON.parse(
+    rewriteInitialRequest(body, framesFor(canonical), undefined, undefined, undefined, undefined, true).toString("utf8"),
+  ) as { messages: WireMessage[] };
+  assert.equal((kept.messages[1]!.content as Block[])[0]!.type, "thinking");
+
+  // A message holding only thinking is left alone rather than emptied.
+  const only = [{ role: "assistant", content: [thinking] }];
+  withoutReplayedThinking(only);
+  assert.deepEqual(only[0]!.content, [thinking]);
+  const redacted = [{ role: "assistant", content: [{ type: "redacted_thinking", data: "x" }, text("hi")] }];
+  withoutReplayedThinking(redacted);
+  assert.deepEqual(redacted[0]!.content, [text("hi")]);
+});

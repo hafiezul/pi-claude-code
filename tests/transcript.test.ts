@@ -304,3 +304,54 @@ test("normalizes foreign tool call ids and drops foreign reasoning before replay
   assert.equal((frames[2]?.message.content[0] as { tool_use_id: string }).tool_use_id, toolUse[1]!.id);
   assert.deepEqual(messages, original);
 });
+
+test("labels replayed assistant turns with their model only when thinking is kept", () => {
+  const assistant: AssistantMessage = {
+    role: "assistant",
+    api: "claude-code-stream-json",
+    provider: "claude-code",
+    model: "default",
+    content: [
+      { type: "thinking", thinking: "plan", thinkingSignature: "sig" },
+      { type: "text", text: "done" },
+    ],
+    usage,
+    stopReason: "stop",
+    timestamp: 1,
+  };
+  // The carrier holds the model Anthropic named, which Claude Code compares with its own.
+  const native = {
+    role: "assistant" as const,
+    model: "claude-opus-5-5",
+    content: [{ type: "thinking" as const, thinking: "plan", signature: "sig" }, { type: "text" as const, text: "done" }],
+  };
+  assistant.diagnostics = [makeReplayDiagnostic(native, assistant) as never];
+  const messages: Message[] = [
+    { role: "user", content: "go", timestamp: 0 },
+    assistant,
+    { role: "user", content: "again", timestamp: 2 },
+  ];
+  assert.equal(prepareFrames(messages)[1]?.message.model, undefined);
+  assert.equal(prepareFrames(messages, new Set(), true)[1]?.message.model, "claude-opus-5-5");
+  const plain = { ...assistant, diagnostics: undefined };
+  assert.equal(prepareFrames([messages[0]!, plain, messages[2]!], new Set(), true)[1]?.message.model, "default");
+});
+
+test("keeps Claude Code's tool names in the native tool list and its changes", () => {
+  const tool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } }) as unknown as Tool;
+  const messages: Message[] = [
+    { role: "system", content: "base", toolsAdded: [tool("codemode"), tool("Read")], timestamp: 0 },
+    { role: "user", content: "first", timestamp: 1 },
+    { role: "system", content: "", toolsAdded: [tool("Agent"), tool("lookup")], timestamp: 2 },
+    { role: "user", content: "second", timestamp: 3 },
+  ];
+  const plan = prepareNativeTranscript(messages, true, new Set(["Read", "Agent"]))!;
+  assert.deepEqual(
+    plan.requestTools.map((entry) => entry.name),
+    [TOOL_PREFIX + "codemode", "Read", "__pi_deferred_placeholder__", "Agent", TOOL_PREFIX + "lookup"],
+  );
+  assert.deepEqual(
+    plan.systemInjections[0]?.content.map((block) => (block.tool as { name: string }).name),
+    ["Agent", TOOL_PREFIX + "lookup"],
+  );
+});
