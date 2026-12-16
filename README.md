@@ -8,13 +8,15 @@ unchanged (requirements, login, configuration, Windows, model discovery,
 billing, and the warning about Anthropic's `claude -p` billing), see the
 [upstream README](https://github.com/earendil-works/pi-claude-code#readme).
 
-This fork adds two things:
+This fork adds three things:
 
 1. **[Pi's thinking level reaches the model](#thinking-level-as-per-message-effort)**,
    and changing it keeps the prompt cache.
 2. **[Claude Code mode](#claude-code-mode)**: Claude gets all 29 of Claude
    Code's built-in tools, its system prompt and its instruction files, and Pi
    still runs every tool call.
+3. **[Prompt cache fixes](#prompt-cache-fixes)**: earlier thinking and tools
+   added mid-session no longer break the cache.
 
 ## Install
 
@@ -66,6 +68,27 @@ same cache reads as upstream.
 Not yet verified: long sessions with compaction, `/tree` branching, and Fable
 models. If a request fails with a 400 that mentions `output_config` or a beta,
 please open an issue.
+
+## Prompt cache fixes
+
+On this extension's provider:
+
+- **Earlier thinking is kept.** Claude Code keeps a replayed turn's thinking
+  only when the turn names its model, which Pi's replay did not. A fresh
+  Claude Code process dropped all earlier thinking, while a reused one kept
+  its own last turn, so the two sent different prompts and the cache missed.
+  Claude also lost its earlier reasoning, which
+  [Anthropic advises against](https://platform.claude.com/docs/en/build-with-claude/thinking-tool-workflows).
+  Each replayed turn now names its model, so thinking is kept everywhere.
+- **Tools added mid-session keep the cache.** In Claude Code mode, a tool
+  loaded through `tool_search` or an MCP server rewrote the whole cache. Once
+  Claude Code's tool definitions are captured, Pi sends its full tool list,
+  and later tools go in as mid-conversation additions.
+
+**Results** (Haiku 5.5, Claude Code 2.1.348, small samples): after a
+`tool_search` load, cache writes for that request fell from ~25.6k tokens to
+~5.9k. Sessions that resumed a reused Claude Code process kept a matching
+prefix in 7 of 7 runs, against 1 break in 2 runs before.
 
 ## Claude Code mode
 
@@ -158,6 +181,11 @@ Provider (unchanged from upstream):
 | `PI_CLAUDE_CODE_CONFIG_DIR` | Claude Code's configuration folder. Falls back to `CLAUDE_CONFIG_DIR`, then `~/.claude`. |
 | `PI_CLAUDE_CODE_POWERSHELL` | PowerShell host used to launch a `.ps1` Claude Code command on Windows. |
 | `PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS=1` | Allow turns charged to usage credits instead of plan limits. Without it, such turns fail with a `Claude Code billing` error. |
-| `PI_CLAUDE_CODE_KEEP_THINKING=0` | Drop thinking from earlier turns instead of replaying it, as Claude Code keeps it. Reads less input, but Claude loses that reasoning. |
 
-For how both features work internally, see [ARCHITECTURE.md](ARCHITECTURE.md).
+Prompt cache:
+
+| Variable | Effect |
+| - | - |
+| `PI_CLAUDE_CODE_KEEP_THINKING=0` | Drop thinking from earlier turns instead of keeping it. Requests read less input, but Claude loses that reasoning. |
+
+For how these features work internally, see [ARCHITECTURE.md](ARCHITECTURE.md).
