@@ -188,11 +188,13 @@ When the current tools include them, the provider:
 - launches Claude Code with `--tools` listing the active Claude Code tools,
   so Claude Code declares its own definitions of them. `--disable-slash-commands`
   is passed only when `Skill` is not among them, since it removes `Skill`;
-- adds the ones Claude Code leaves out of its request (`Monitor`,
-  `PushNotification` and `DesignSync` under
+- while the request keeps Claude Code's tool list (before the capture, see
+  the next item), adds the ones Claude Code leaves out of its request
+  (`Monitor`, `PushNotification` and `DesignSync` under
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`; `Workflow` always) in the relay,
   from Pi's definitions, at their sorted place (`addMissingClaudeTools`), so
-  the list is the same every turn and the cache holds;
+  the list is the same every turn and the cache holds. Pi's full list already
+  has them;
 - when every declared Claude Code tool carries the captured definition (the
   capture runs for this provider too), sends Pi's full tool list in
   `CLAUDE_CODE_EXTRA_BODY` with Claude Code's tools under their own names, so
