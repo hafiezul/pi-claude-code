@@ -37,6 +37,12 @@ export interface NativeFrame {
   message: {
     role: "user" | "assistant";
     content: unknown[];
+    /**
+     * Model that produced a replayed assistant message. Claude Code keeps an assistant
+     * message's signed thinking only when this names the request's model; without it,
+     * every replayed turn loses its thinking.
+     */
+    model?: string;
   };
   shouldQuery?: false;
 }

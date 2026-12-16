@@ -77,6 +77,13 @@ tool execution. In particular, it:
   to the original. Workers also disable auto-memory and CLAUDE.md loading, so
   those reminders are not created in the first place. If a request no longer
   lines up with Pi's history, the turn fails rather than sending a guess;
+- keeps thinking in replayed assistant messages. Claude Code keeps a replayed
+  message's signed thinking only when its frame names the request's model, so
+  each assistant frame carries the model that produced it. Without the label a
+  fresh process dropped all replayed thinking while a warm one kept it on the
+  turn it produced itself: the two sent different prefixes, the prompt cache
+  missed from that turn on, and Claude lost its earlier reasoning.
+  `PI_CLAUDE_CODE_KEEP_THINKING=0` drops replayed thinking everywhere instead;
 - records Claude Code's initial native system messages (environment, date),
   then restores their stable layout during full-history replay. It also adjusts
   cache breakpoints so tool rounds do not continually invalidate the
@@ -164,8 +171,8 @@ local `claude`:
   handler waits for it and re-registers the tools with its definitions before
   the first request. It refuses the turn if the capture fails (not installed,
   not logged in); a failure is retried on the next turn. On this extension's
-  own provider under codemode, the same capture runs best-effort, so script
-  declarations carry Claude Code's text too.
+  own provider the same capture runs best-effort, so Pi's declarations carry
+  Claude Code's text and the provider can send Pi's full tool list.
 - A `before_provider_request` handler, for agent requests (the session's
   model, with tools), runs `applyClaudeCodePrompt`: it puts Claude Code's
   system blocks and environment note before Pi's (keeping Pi's cache marker on
@@ -186,9 +193,14 @@ When the current tools include them, the provider:
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`; `Workflow` always) in the relay,
   from Pi's definitions, at their sorted place (`addMissingClaudeTools`), so
   the list is the same every turn and the cache holds;
-- leaves `tools` out of `CLAUDE_CODE_EXTRA_BODY`, so the request keeps Claude
-  Code's tool list: its own tools plus Pi's other tools from the inert MCP
-  server. Mid-conversation tool changes need Pi's full list and are off then;
+- when every declared Claude Code tool carries the captured definition (the
+  capture runs for this provider too), sends Pi's full tool list in
+  `CLAUDE_CODE_EXTRA_BODY` with Claude Code's tools under their own names, so
+  tools added later (`tool_search`, MCP servers) go in as native
+  mid-conversation changes and the prompt cache holds. Before the capture,
+  leaves `tools` out, so the request keeps Claude Code's tool list: its own
+  tools plus Pi's other tools from the inert MCP server, with mid-conversation
+  tool changes off;
 - replays earlier calls to these tools under their own names, without the
   `mcp__pi__` prefix;
 - writes permission deny rules (`Read(//**)`, `Edit(//**)`, `Write(//**)`,

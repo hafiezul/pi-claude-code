@@ -236,10 +236,30 @@ function assistantContent(
 }
 
 /**
+ * The model that produced an assistant message, as Anthropic named it. Claude Code
+ * keeps a replayed assistant message's thinking only when this matches the request's
+ * model, as it does for the turns it holds itself; unlabelled turns lose it. Other
+ * models' thinking was already dropped by `prepareMessages`, and Claude Code drops
+ * it on a mismatch.
+ */
+function assistantModel(message: AssistantMessage): string | undefined {
+  const native = replayCarrier(message)?.message.model;
+  if (typeof native === "string" && native) return native;
+  return message.model || undefined;
+}
+
+/**
  * Build Claude Code input frames from Pi's history. `claudeTools` names Claude
  * Code's own tools that are declared under their real names in this request.
+ * With `keepThinking` each replayed assistant turn names its model, so Claude Code
+ * keeps its signed thinking, as it does for its own turns. Without it Claude Code
+ * drops replayed thinking.
  */
-export function prepareFrames(messages: Message[], claudeTools: ReadonlySet<string> = new Set()): NativeFrame[] {
+export function prepareFrames(
+  messages: Message[],
+  claudeTools: ReadonlySet<string> = new Set(),
+  keepThinking = false,
+): NativeFrame[] {
   const frames: NativeFrame[] = [];
 
   for (const message of messages) {
@@ -270,6 +290,9 @@ export function prepareFrames(messages: Message[], claudeTools: ReadonlySet<stri
     const previous = frames.at(-1);
     if (role === "user" && previous?.type === "user") {
       previous.message.content.push(...blocks);
+    } else if (message.role === "assistant") {
+      const model = keepThinking ? assistantModel(message) : undefined;
+      frames.push({ type: role, message: { role, content: blocks, ...(model ? { model } : {}) } });
     } else {
       frames.push({ type: role, message: { role, content: blocks } });
     }
@@ -353,20 +376,20 @@ export function prepareTools(tools: Tool[]): {
   return { manifest, nativeTools, names };
 }
 
-function nativeSystemBlocks(message: SystemMessage): Array<Record<string, unknown>> {
+function nativeSystemBlocks(message: SystemMessage, claudeTools: ReadonlySet<string>): Array<Record<string, unknown>> {
   const blocks: Array<Record<string, unknown>> = [];
   const text = renderSystemMessageUpdate(message);
   if (text) blocks.push({ type: "text", text: sanitizeSurrogates(text) });
   for (const tool of message.toolsRemoved ?? []) {
     blocks.push({
       type: "tool_removal",
-      tool: { type: "tool_reference", name: `${TOOL_PREFIX}${tool.name}` },
+      tool: { type: "tool_reference", name: nativeToolName(tool.name, claudeTools) },
     });
   }
   for (const tool of message.toolsAdded ?? []) {
     blocks.push({
       type: "tool_addition",
-      tool: { type: "tool_reference", name: `${TOOL_PREFIX}${tool.name}` },
+      tool: { type: "tool_reference", name: nativeToolName(tool.name, claudeTools) },
     });
   }
   return blocks;
@@ -375,10 +398,12 @@ function nativeSystemBlocks(message: SystemMessage): Array<Record<string, unknow
 /**
  * Build Anthropic's cache-preserving native representation of transcript tool changes.
  * The placeholder keeps deferred-tool prompt scaffolding stable from the first request.
+ * `claudeTools` names Claude Code's own tools, which keep their real names.
  */
 export function prepareNativeTranscript(
   messages: Message[],
   supported: boolean,
+  claudeTools: ReadonlySet<string> = new Set(),
 ): NativeTranscriptPlan | undefined {
   const initial = getInitialSystemMessage(messages);
   const initialTools = initial?.toolsAdded ?? [];
@@ -386,8 +411,11 @@ export function prepareNativeTranscript(
 
   const declared = getDeclaredTools(messages);
   const prepared = prepareTools(declared);
-  const nativeByName = new Map(
-    prepared.nativeTools.map((tool) => [String(tool.name).slice(TOOL_PREFIX.length), tool]),
+  const nativeByName = new Map<string, Record<string, unknown>>(
+    declared.map((tool, index) => [
+      tool.name,
+      { ...prepared.nativeTools[index]!, name: nativeToolName(tool.name, claudeTools) },
+    ]),
   );
   const initialNames = new Set(initialTools.map((tool) => tool.name));
   const initialNative = initialTools.map((tool) => structuredClone(nativeByName.get(tool.name)!));
@@ -407,7 +435,7 @@ export function prepareNativeTranscript(
   for (let index = 1; index < messages.length; index++) {
     const message = messages[index]!;
     if (message.role === "system") {
-      const blocks = nativeSystemBlocks(message);
+      const blocks = nativeSystemBlocks(message, claudeTools);
       if (blocks.length) pending.push(blocks);
     } else if (message.role === "assistant" && assistantContent(message).length > 0) {
       flush(assistantOrdinal);

@@ -78,6 +78,12 @@ export interface RunClaudeInput {
   betas?: string[];
   /** Per-message effort levels to insert so effort changes keep the prompt cache. */
   effortPlan?: EffortMessagePlan;
+  /**
+   * Keep earlier turns' thinking in the request. Without it the relay drops replayed
+   * thinking everywhere, also from the turn a warm process holds itself, so warm and
+   * fresh processes send the same prefix.
+   */
+  keepThinking?: boolean;
   onEvent?: (event: AnthropicStreamEvent) => void;
   /** Pi session whose linear continuation may reuse a warm Claude process. */
   sessionId?: string;
@@ -952,6 +958,22 @@ export function addMissingClaudeTools(tools: unknown, definitions: readonly Clau
   return output;
 }
 
+/**
+ * Drop thinking from every replayed assistant message. Claude Code drops it when it
+ * replays Pi's history into a fresh process, but a warm process keeps it on the turn
+ * it produced itself; without this the two send different prefixes and the prompt
+ * cache misses from that turn on. A message that holds only thinking keeps it.
+ */
+export function withoutReplayedThinking(messages: NativeRequestMessage[]): void {
+  for (const message of messages) {
+    if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
+    const content = message.content.filter(
+      (block) => !isBlock(block) || (block.type !== "thinking" && block.type !== "redacted_thinking"),
+    );
+    if (content.length > 0 && content.length !== message.content.length) message.content = content;
+  }
+}
+
 export function rewriteInitialRequest(
   body: Buffer,
   frames: NativeFrame[],
@@ -959,6 +981,7 @@ export function rewriteInitialRequest(
   nativeSystemInjections?: NativeSystemInjection[],
   effortPlan?: EffortMessagePlan,
   claudeToolDefinitions?: readonly ClaudeToolDefinition[],
+  keepThinking = false,
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
@@ -975,6 +998,7 @@ export function rewriteInitialRequest(
     throw new Error("Claude Code request is missing its initial user message");
   }
   if (messages) restoreCanonicalUserContent(messages, frames);
+  if (messages && !keepThinking) withoutReplayedThinking(messages);
 
   if (initialSystemMessages?.length && messages) {
     let systemEnd = 1;
@@ -1040,10 +1064,12 @@ function digest(value: unknown): string {
 }
 
 function frameHistoryHash(frames: NativeFrame[]): string {
+  // The model label only tells Claude Code whether to keep a turn's thinking; the
+  // warm process already holds its own turns, so it is left out of the comparison.
   return digest(
     frames.map((frame) => ({
       type: frame.type,
-      message: frame.message,
+      message: { role: frame.message.role, content: frame.message.content },
     })),
   );
 }
@@ -1105,6 +1131,7 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
       extraBody: input.extraBody,
       manifest: input.manifest,
       claudeTools: input.claudeTools ?? [],
+      keepThinking: input.keepThinking === true,
       model: input.model,
       systemPrompt: input.systemPrompt,
       timeoutMs,
@@ -1305,6 +1332,7 @@ class ClaudeProcess {
           input.nativeSystemInjections,
           input.effortPlan,
           input.claudeToolDefinitions,
+          input.keepThinking,
         ),
       input.betas,
     );
