@@ -3,49 +3,60 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { formatSkillsForPrompt, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { replacesSystemPrompt } from "./claude-cli.ts";
-import { ancestorFolders, claudeConfigDir, launchInstructionFiles, subfolderInstructionFiles, subfolderInstructionText } from "./claude-md.ts";
+import {
+  ancestorFolders,
+  claudeConfigDir,
+  launchInstructionFiles,
+  subfolderInstructionFiles,
+  subfolderInstructionText,
+} from "./claude-md.ts";
 import { applyClaudeCodePrompt, captureClaudeCodePrompt, claudeCodeModelId, type ClaudeCodePrompt } from "./claude-prompt.ts";
-import { CLAUDE_CODE_TOOL_NAMES, type ClaudeCodeToolName } from "./claude-tools/names.ts";
-import { registerClaudeCodeTools } from "./claude-tools/tools.ts";
+import {
+  CLAUDE_CODE_DEFERRED_TOOL_NAMES,
+  CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
+  CLAUDE_CODE_TOOL_NAMES,
+  isKnownClaudeCodeToolName,
+  PI_TO_CLAUDE_TOOL,
+} from "./claude-tools/names.ts";
+import { disposeSessionState, getSessionState } from "./claude-tools/state.ts";
+import { registerClaudeCodeTools, type DeferredExposureMode } from "./claude-tools/tools.ts";
 import { envFlagEnabled } from "./env.ts";
 import { PROVIDER_ID, supportsEffortMessages } from "./model-catalog.ts";
 
 /**
  * Claude Code mode: while a Claude model is selected, Pi's core tools are swapped
- * for Claude Code's own (Read, Edit, Write, Bash), Claude Code's extra instruction
+ * for Claude Code's full built-in tool set (Read, Edit, Write, Bash, Glob, Grep,
+ * Skill, Agent, NotebookEdit, WebFetch, WebSearch, Task*, Monitor, Cron*,
+ * ScheduleWakeup, EnterWorktree/ExitWorktree, SendMessage, ListAgents, Workflow,
+ * PushNotification, ReportFindings, DesignSync), Claude Code's extra instruction
  * files are loaded, and `ultrathink` raises effort for one turn. Switching to
  * another model restores Pi's tools.
  *
  * Claude models are this extension's own provider and every model Pi reaches
  * through its Anthropic Messages client with `claude` in its id (GitHub Copilot,
- * a company gateway, ...). For the latter, Claude Code isn't in the request path,
- * so the extension reads Claude Code's system prompt and tool definitions from the
- * user's `claude` once per model and folder (claude-prompt.ts) and puts them into
- * each request.
+ * a company gateway, ...). For direct Claude models (and for codemode script
+ * declarations on all Claude models), the extension reads Claude Code's system
+ * prompt and tool definitions from the user's `claude` once per model and folder
+ * (claude-prompt.ts) and re-registers Pi's tool definitions with them so direct
+ * mode, codemode `on`, and codemode `only` all see Claude Code's exact schemas
+ * and descriptions.
  *
  * Settings (environment variables):
  * - PI_CLAUDE_CODE_TOOLS=0 turns the whole mode off;
  * - PI_CLAUDE_CODE_CLAUDE_MD=0 skips the extra instruction files;
- * - PI_CLAUDE_CODE_EFFORT_TOOL=1 adds a change_reasoning tool (off by default:
- *   Claude Code has no such tool).
+ * - PI_CLAUDE_CODE_DEFER_TOOLS=0 activates deferred Claude Code tools directly even when codemode/tool_search is active;
+ * - PI_CLAUDE_CODE_EFFORT_TOOL=1 adds a change_reasoning tool (off by default).
  * The system prompt setting, PI_CLAUDE_CODE_SYSTEM_PROMPT, is read in claude-cli.ts.
  */
 
 export const MODE_ENV = "PI_CLAUDE_CODE_TOOLS";
 export const CLAUDE_MD_ENV = "PI_CLAUDE_CODE_CLAUDE_MD";
+export const DEFER_TOOLS_ENV = "PI_CLAUDE_CODE_DEFER_TOOLS";
 export const EFFORT_TOOL_ENV = "PI_CLAUDE_CODE_EFFORT_TOOL";
 export const EFFORT_TOOL_NAME = "change_reasoning";
 
-/** Pi's tools that Claude Code mode replaces, and their Claude Code counterparts. */
-const REPLACEMENTS: Record<string, ClaudeCodeToolName> = { read: "Read", edit: "Edit", write: "Write", bash: "Bash" };
-/**
- * Pi's tools hidden without a counterpart. Claude Code's default tool set on macOS,
- * Linux and WSL has no Glob or Grep (it searches with Bash), so Pi's find and grep
- * stay available only on Windows.
- */
-function hiddenTools(platform: NodeJS.Platform): string[] {
-  return platform === "win32" ? ["ls"] : ["ls", "grep", "find"];
-}
+/** Pi's tools hidden without a 1:1 counterpart (Claude Code lists directories with Bash/Glob). */
+const HIDDEN_PI_TOOLS = ["ls"];
 
 function settingOn(name: string, fallback: boolean): boolean {
   const value = process.env[name];
@@ -66,6 +77,22 @@ function sameTools(left: string[], right: string[]): boolean {
   return left.length === right.length && left.every((name) => right.includes(name));
 }
 
+export interface PlanActiveToolsOptions {
+  platform?: NodeJS.Platform;
+  effortTool?: boolean;
+  /**
+   * Whether to activate Claude Code's extra built-in tools (Skill, Agent, Task*, ...).
+   * Defaults to true whenever the standard coding pair (read + bash) is active.
+   */
+  extraTools?: boolean;
+  /**
+   * Whether deferred Claude Code tools stay `deferred` (reachable via codemode/tool_search)
+   * instead of being added directly to the active list. Defaults to true when `codemode`
+   * or `tool_search` is active.
+   */
+  deferTools?: boolean;
+}
+
 /**
  * The active tool list for a mode change. Pure, for tests: given the current
  * active tools, returns the next list and updates `state`.
@@ -74,29 +101,44 @@ export function planActiveTools(
   active: string[],
   state: ModeState,
   want: boolean,
-  options: { platform?: NodeJS.Platform; effortTool?: boolean } = {},
+  options: PlanActiveToolsOptions = {},
 ): string[] {
-  const hidden = hiddenTools(options.platform ?? process.platform);
   const ours: string[] = [...CLAUDE_CODE_TOOL_NAMES, EFFORT_TOOL_NAME];
   if (want) {
     const replaced = unique([
       ...(state.on ? state.removed : []),
-      ...active.filter((name) => name in REPLACEMENTS || hidden.includes(name)),
+      ...active.filter((name) => name in PI_TO_CLAUDE_TOOL || HIDDEN_PI_TOOLS.includes(name)),
     ]);
     state.removed = replaced;
     state.on = true;
-    const added = replaced.filter((name) => name in REPLACEMENTS).map((name) => REPLACEMENTS[name]!);
+
+    const added = replaced.filter((name) => name in PI_TO_CLAUDE_TOOL).map((name) => PI_TO_CLAUDE_TOOL[name]!);
+    const hasCorePair =
+      (replaced.includes("read") || active.includes("Read")) &&
+      (replaced.includes("bash") || active.includes("Bash"));
+    const includeExtras = options.extraTools ?? hasCorePair;
+    const canDefer = active.includes("codemode") || active.includes("tool_search");
+    const defer = options.deferTools ?? canDefer;
+
+    const extras: string[] = includeExtras
+      ? [
+          "Glob",
+          "Grep",
+          ...CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
+          ...(defer ? [] : CLAUDE_CODE_DEFERRED_TOOL_NAMES),
+        ]
+      : [];
     const effort = options.effortTool ? [EFFORT_TOOL_NAME] : [];
     const kept = active.filter((name) => !replaced.includes(name) && (name !== EFFORT_TOOL_NAME || options.effortTool));
-    return unique([...kept, ...added, ...effort]);
+    return unique([...kept, ...added, ...extras, ...effort]);
   }
-  // Off. Also undo a persisted selection that still holds Claude Code's tools.
-  const restored = [
-    ...(state.on ? state.removed : []),
-    ...Object.entries(REPLACEMENTS)
-      .filter(([, claudeName]) => active.includes(claudeName))
-      .map(([piName]) => piName),
-  ];
+  // Off. When turning off an active mode, restore the exact Pi tools it took out;
+  // otherwise undo a persisted selection that still holds Claude Code's tools.
+  const restored = state.on
+    ? state.removed
+    : Object.entries(PI_TO_CLAUDE_TOOL)
+        .filter(([, claudeName]) => active.includes(claudeName))
+        .map(([piName]) => piName);
   state.on = false;
   state.removed = [];
   return unique([...active.filter((name) => !ours.includes(name)), ...restored]);
@@ -121,8 +163,6 @@ export function orderContextFiles(
 ): Array<{ path: string; content: string }> {
   const folders = ancestorFolders(cwd);
   const config = resolve(configDir);
-  // Where a file sits in Claude Code's order: its folder's index, or -1 for global files.
-  // Undefined for a file imported from elsewhere, which stays with the file importing it.
   const ownerFolder = (path: string): number | undefined => {
     const full = resolve(path);
     if (isInsideFolder(config, full)) return -1;
@@ -137,7 +177,6 @@ export function orderContextFiles(
   for (const file of piFiles) {
     entries.push({ file, order: entries.length, folder: ownerFolder(file.path) ?? -1, rank: rank(file.path) });
   }
-  // `extraFiles` lists each import right after the file importing it.
   let previous = { folder: -1, rank: 0 };
   for (const file of extraFiles) {
     const folder = ownerFolder(file.path);
@@ -192,9 +231,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   const modeEnabled = settingOn(MODE_ENV, true);
   // Registered even with the mode off: a session that used them must still be able
   // to switch back to Pi's tools, which needs the names to be known tools.
-  // They are ordinary `direct` tools, so codemode treats them like Pi's own: declared
-  // next to `codemode` in its `on` mode, reachable only from scripts in `only` mode.
-  registerClaudeCodeTools(pi);
+  const registrar = registerClaudeCodeTools(pi);
 
   const effortTool = settingOn(EFFORT_TOOL_ENV, false);
   if (effortTool) {
@@ -219,15 +256,19 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   let loadedFolders = new Set<string>();
   let ultrathinkRestore: string | undefined;
 
-  // Claude Code's prompt for direct Claude models, by Claude Code model id and folder.
-  // Kept for the session, so the prompt (and the prompt cache) stays the same.
+  // Claude Code's prompt and tool definitions, cached by Claude Code model id and folder.
   let prompts = new Map<string, Promise<ClaudeCodePrompt>>();
   const promptKey = (model: Model<Api>, cwd: string) => JSON.stringify([claudeCodeModelId(model.id), cwd]);
   const claudeCodePrompt = (model: Model<Api>, cwd: string): Promise<ClaudeCodePrompt> => {
     const key = promptKey(model, cwd);
     let prompt = prompts.get(key);
     if (!prompt) {
-      prompt = captureClaudeCodePrompt({ model: claudeCodeModelId(model.id), cwd });
+      prompt = captureClaudeCodePrompt({ model: claudeCodeModelId(model.id), cwd }).then((captured) => {
+        // Re-register Pi's tool definitions with Claude Code's exact captured descriptions
+        // and schemas so direct mode, codemode `on`, and codemode `only` all see them.
+        registrar.applyCapturedDefinitions(captured.tools);
+        return captured;
+      });
       prompts.set(key, prompt);
       // A failed attempt is retried on the next turn, for example after `claude auth login`.
       prompt.catch(() => {
@@ -241,45 +282,77 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   const sync = (ctx: ExtensionContext) => {
     const active = pi.getActiveTools();
     const model = ctx.model;
+    const want = wanted(ctx);
+    const deferSetting = settingOn(DEFER_TOOLS_ENV, true);
+    const canDefer = active.includes("codemode") || active.includes("tool_search");
+    const deferTools = deferSetting && canDefer;
+
     const effortMessages =
       !!model &&
       (model.provider === PROVIDER_ID
         ? supportsEffortMessages(model.id)
         : (model.compat as { supportsMidConvoEffort?: boolean } | undefined)?.supportsMidConvoEffort === true);
-    const next = planActiveTools(active, state, wanted(ctx), { effortTool: effortTool && effortMessages });
+
+    // Update deferred tools' exposure BEFORE calling setActiveTools so newly direct tools can be activated.
+    const nextDeferredMode: DeferredExposureMode = !want ? "hidden" : deferTools ? "deferred" : "direct";
+    registrar.setDeferredMode(nextDeferredMode);
+
+    const next = planActiveTools(active, state, want, {
+      effortTool: effortTool && effortMessages,
+      deferTools,
+    });
     if (!sameTools(next, active)) {
       pi.setActiveTools(next);
       // A tool allowlist (`--tools read,bash`) keeps Claude Code's tools out. Then keep
       // Pi's rather than leave Claude with none.
-      const refused = next.filter((name) => (CLAUDE_CODE_TOOL_NAMES as readonly string[]).includes(name) && !pi.getActiveTools().includes(name));
+      const refused = next.filter((name) => isKnownClaudeCodeToolName(name) && !pi.getActiveTools().includes(name));
       if (refused.length) {
         state.on = false;
         state.removed = [];
+        registrar.setDeferredMode("hidden");
         pi.setActiveTools(active);
       }
     }
-    // Start reading Claude Code's prompt now, so the first turn doesn't wait for it.
-    if (wanted(ctx) && isDirectClaudeModel(model)) claudeCodePrompt(model, ctx.cwd).catch(() => undefined);
+    // Start reading Claude Code's prompt & tool definitions now, so the first turn doesn't wait for it.
+    if (want && model && (isDirectClaudeModel(model) || active.includes("codemode"))) {
+      claudeCodePrompt(model, ctx.cwd).catch(() => undefined);
+    }
   };
 
   pi.on("session_start", (_event, ctx) => {
+    disposeSessionState(ctx);
     loadedFolders = new Set();
     prompts = new Map();
     sync(ctx);
   });
+  pi.on("session_shutdown", (_event, ctx) => {
+    disposeSessionState(ctx);
+  });
   pi.on("model_select", (_event, ctx) => sync(ctx));
 
-  // Claude Code is a prerequisite for direct Claude models: without its prompt, refuse the turn.
+  // Capture Claude Code's prompt & re-register exact tool definitions BEFORE before_agent_start
+  // runs so codemode's system prompt section sees Claude Code's definitions on turn 1.
   pi.on("input", async (_event, ctx) => {
-    if (!wanted(ctx) || !isDirectClaudeModel(ctx.model)) return { action: "continue" as const };
-    try {
-      await claudeCodePrompt(ctx.model, ctx.cwd);
-      return { action: "continue" as const };
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      ctx.ui.notify(`Claude Code mode needs Claude Code installed and logged in (${MODE_ENV}=0 turns the mode off). ${reason}`, "error");
-      return { action: "handled" as const };
+    if (!wanted(ctx) || !ctx.model) return { action: "continue" as const };
+    if (isDirectClaudeModel(ctx.model)) {
+      try {
+        await claudeCodePrompt(ctx.model, ctx.cwd);
+        return { action: "continue" as const };
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        ctx.ui.notify(
+          `Claude Code mode needs Claude Code installed and logged in (${MODE_ENV}=0 turns the mode off). ${reason}`,
+          "error",
+        );
+        return { action: "handled" as const };
+      }
     }
+    // On the claude-code provider under codemode, capture best-effort so codemode's
+    // script declarations match Claude Code's real definitions too.
+    if (pi.getActiveTools().includes("codemode")) {
+      await claudeCodePrompt(ctx.model, ctx.cwd).catch(() => undefined);
+    }
+    return { action: "continue" as const };
   });
 
   // Claude Code's tool definitions, and its system prompt before Pi's, for direct Claude models.
@@ -298,6 +371,8 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   pi.on("before_agent_start", async (event, ctx) => {
     sync(ctx);
     const options = event.systemPromptOptions;
+    // Keep Pi's loaded skills available for the Skill tool.
+    getSessionState(ctx).skills = [...options.skills];
     // Pi lists skills only when its own read or bash tool is selected. Keep them,
     // pointing at Read, which can load a skill's file.
     if (state.on && options.skills.length && !options.sections.skills) {
@@ -315,7 +390,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
 
   // Claude Code's tools are only for Claude Code models; stop a stray call elsewhere.
   pi.on("tool_call", (event) => {
-    if (!state.on && (CLAUDE_CODE_TOOL_NAMES as readonly string[]).includes(event.toolName)) {
+    if (!state.on && isKnownClaudeCodeToolName(event.toolName)) {
       return { block: true, reason: "This tool is only available with Claude models." };
     }
     return undefined;
@@ -324,8 +399,8 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   // Claude Code loads a subfolder's CLAUDE.md once Claude reads, writes or edits a file there.
   pi.on("tool_result", async (event, ctx) => {
     if (!state.on || event.isError || !settingOn(CLAUDE_MD_ENV, true)) return undefined;
-    if (!["Read", "Edit", "Write"].includes(event.toolName)) return undefined;
-    const filePath = event.input.file_path;
+    if (!["Read", "Edit", "Write", "NotebookEdit"].includes(event.toolName)) return undefined;
+    const filePath = event.input.file_path ?? event.input.notebook_path;
     if (typeof filePath !== "string") return undefined;
     const files = await subfolderInstructionFiles(ctx.cwd, filePath, loadedFolders);
     if (!files.length) return undefined;

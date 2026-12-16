@@ -1,28 +1,246 @@
+import type { ToolNamespace } from "@earendil-works/pi-coding-agent";
+
 /**
- * Claude Code's own core tools, which Claude Code mode exposes under their real
- * names. Claude Code sends its own definitions for them, the launch settings stop
- * Claude Code from running them, and Pi runs the calls with its own tools.
+ * Single registry of Claude Code's built-in tools.
+ *
+ * Every tool Claude Code declares is represented here so capture, parsing,
+ * launch deny rules, active-tool planning, and Pi-side execution all read from
+ * one source of truth.
  */
-export const CLAUDE_CODE_TOOL_NAMES = ["Read", "Edit", "Write", "Bash"] as const;
+
+export const CLAUDE_CODE_CORE_TOOL_NAMES = ["Read", "Edit", "Write", "Bash"] as const;
+export type ClaudeCodeCoreToolName = (typeof CLAUDE_CODE_CORE_TOOL_NAMES)[number];
+
+export const CLAUDE_CODE_TOOL_NAMES = [
+  "Read",
+  "Edit",
+  "Write",
+  "Bash",
+  "Glob",
+  "Grep",
+  "NotebookEdit",
+  "WebFetch",
+  "WebSearch",
+  "Skill",
+  "TaskCreate",
+  "TaskGet",
+  "TaskList",
+  "TaskUpdate",
+  "TaskStop",
+  "Monitor",
+  "CronCreate",
+  "CronDelete",
+  "CronList",
+  "ScheduleWakeup",
+  "EnterWorktree",
+  "ExitWorktree",
+  "Agent",
+  "SendMessage",
+  "ListAgents",
+  "Workflow",
+  "PushNotification",
+  "ReportFindings",
+  "DesignSync",
+] as const;
+
 export type ClaudeCodeToolName = (typeof CLAUDE_CODE_TOOL_NAMES)[number];
 
 /**
- * Descriptions of the Pi-side tools. They also mark a tool as this extension's:
- * another extension's tool named `Read` keeps going to Claude Code as an ordinary
- * Pi tool. In Claude Code mode the model sees Claude Code's descriptions instead.
+ * Tools Claude Code defers behind ToolSearch by default.
+ * When Pi has `tool_search` or `codemode` active, these use `deferred` exposure
+ * under {@link CLAUDE_CODE_NAMESPACE} so scripts can call them directly and
+ * `tool_search` can load them on demand without bloating the initial prompt.
+ * Without `tool_search` or `codemode`, they are activated as `direct` tools.
+ */
+export const CLAUDE_CODE_DEFERRED_TOOL_NAMES = [
+  "NotebookEdit",
+  "WebFetch",
+  "WebSearch",
+  "TaskCreate",
+  "TaskGet",
+  "TaskList",
+  "TaskUpdate",
+  "TaskStop",
+  "Monitor",
+  "CronCreate",
+  "CronDelete",
+  "CronList",
+  "EnterWorktree",
+  "ExitWorktree",
+  "SendMessage",
+  "PushNotification",
+  "DesignSync",
+] as const;
+
+/**
+ * Non-deferred extra Claude Code tools (beyond the 1:1 Pi replacements
+ * Read/Edit/Write/Bash/Glob/Grep).
+ */
+export const CLAUDE_CODE_DIRECT_EXTRA_TOOLS = [
+  "Skill",
+  "Agent",
+  "ScheduleWakeup",
+  "ListAgents",
+  "ReportFindings",
+  "Workflow",
+] as const;
+
+export const CLAUDE_CODE_NAMESPACE: ToolNamespace = {
+  name: "claude_code",
+  aliases: ["claude-code", "claude"],
+  description:
+    "Claude Code built-in tools: NotebookEdit, WebFetch, WebSearch, TaskCreate/Get/List/Update/Stop, " +
+    "Monitor, CronCreate/Delete/List, EnterWorktree, ExitWorktree, SendMessage, PushNotification, DesignSync.",
+};
+
+export interface ClaudeCodeToolSpec {
+  name: ClaudeCodeToolName;
+  description: string;
+  /** Pi built-in tool replaced 1:1 by this Claude Code tool, if any. */
+  replacesPiTool?: string;
+  /**
+   * Scoped Claude Code `permissions.deny` rule that blocks execution while keeping
+   * the tool declared in Claude Code's request. Tools without a scoped rule rely on
+   * the universal `PreToolUse` deny hook (and `dontAsk`).
+   */
+  denyRule?: string;
+  /** Whether Claude Code itself defers this tool behind ToolSearch. */
+  deferred: boolean;
+}
+
+/**
+ * Fallback descriptions of the Pi-side tools (used before Claude Code's own
+ * definitions are captured, and as identity prefixes for {@link isClaudeCodeTool}).
  */
 export const CLAUDE_CODE_TOOL_DESCRIPTIONS: Record<ClaudeCodeToolName, string> = {
   Read:
     "Reads a file from the local filesystem. file_path must be absolute. Text comes back with line numbers " +
-    "(cat -n style, starting at 1); use offset and limit to read part of a long file. Images come back as attachments.",
+    "(cat -n style, starting at 1); use offset and limit to read part of a long file. Supports images, PDFs (with pages), and Jupyter notebooks (.ipynb).",
   Edit:
-    "Replaces old_string with new_string in a file. old_string must match exactly and, unless replace_all is true, " +
-    "occur exactly once.",
-  Write: "Writes content to a file, replacing it if it exists and creating parent folders as needed.",
+    "Performs exact string replacement in a file. You must Read the file before editing. old_string must match " +
+    "exactly and, unless replace_all is true, occur exactly once.",
+  Write:
+    "Writes a file to the local filesystem, overwriting if one exists (must Read existing files first) and creating parent folders as needed.",
   Bash:
-    "Runs a shell command in the working directory and returns its output. timeout is in milliseconds " +
-    "(default 120000, max 600000).",
+    "Executes a bash command in the working directory and returns its output. cd persists within the workspace. " +
+    "timeout is in milliseconds (default 120000, max 600000). Supports run_in_background.",
+  Glob:
+    "Fast file pattern matching. Supports glob patterns like '**/*.js' or 'src/**/*.ts'. Returns matching file paths sorted by modification time.",
+  Grep:
+    "Content search built on ripgrep. Supports output_mode ('files_with_matches', 'content', 'count'), context lines (-A/-B/-C), glob/type filters, pagination, and multiline.",
+  NotebookEdit:
+    "Replaces, inserts, or deletes a single cell in a Jupyter notebook (.ipynb). You must Read the notebook first.",
+  WebFetch:
+    "Fetches a URL, converts the page to markdown, and answers prompt against it. HTTP is upgraded to HTTPS; cross-host redirects are returned rather than followed.",
+  WebSearch:
+    "Searches the web and returns result blocks with titles and URLs. Supports allowed_domains and blocked_domains filtering.",
+  Skill:
+    "Invokes a skill by name, loading its instructions into the conversation with optional arguments.",
+  TaskCreate: "Creates a new task in the session task list.",
+  TaskGet: "Retrieves a task by ID from the session task list.",
+  TaskList: "Lists all tasks in the session task list with their status and blockers.",
+  TaskUpdate: "Updates a task's status, details, blockers, owner, or metadata in the session task list.",
+  TaskStop: "Stops a running background task (background Bash command, Monitor, background Agent, or Workflow) by task_id.",
+  Monitor:
+    "Starts a background monitor streaming events from a shell command (one event per stdout line) or WebSocket URL.",
+  CronCreate: "Schedules a session-only recurring or one-shot prompt using a standard 5-field cron expression.",
+  CronDelete: "Cancels a scheduled session cron job by its ID.",
+  CronList: "Lists all active session cron jobs.",
+  ScheduleWakeup: "Schedules when to resume work in dynamic /loop mode, or stops the dynamic loop.",
+  EnterWorktree: "Creates or switches into an isolated git worktree for the current session.",
+  ExitWorktree: "Exits a worktree session created by EnterWorktree and returns to the original working directory.",
+  Agent:
+    "Launches a subagent to handle complex, multi-step tasks (in background by default, or foreground with run_in_background: false).",
+  SendMessage: "Sends a message to a spawned subagent by name or agentId to continue its work.",
+  ListAgents: "Lists spawned agents that can be messaged with SendMessage.",
+  Workflow: "Executes a workflow script in the background and notifies on completion.",
+  PushNotification: "Sends a short notification to the user.",
+  ReportFindings: "Reports verified code-review findings as a structured list.",
+  DesignSync: "Reads and updates claude.ai/design design-system projects (requires Claude Design authorization).",
 };
+
+const DEFERRED_SET = new Set<string>(CLAUDE_CODE_DEFERRED_TOOL_NAMES);
+
+const PI_REPLACEMENTS: Partial<Record<ClaudeCodeToolName, string>> = {
+  Read: "read",
+  Edit: "edit",
+  Write: "write",
+  Bash: "bash",
+  Glob: "find",
+  Grep: "grep",
+};
+
+const SCOPED_DENY_RULES: Partial<Record<ClaudeCodeToolName, string>> = {
+  Read: "Read(//**)",
+  Edit: "Edit(//**)",
+  Write: "Write(//**)",
+  Bash: "Bash(**)",
+  Glob: "Glob(//**)",
+  Grep: "Grep(//**)",
+  NotebookEdit: "NotebookEdit(//**)",
+  WebFetch: "WebFetch(domain:*)",
+  Monitor: "Monitor(**)",
+};
+
+export const CLAUDE_CODE_TOOL_REGISTRY: Record<ClaudeCodeToolName, ClaudeCodeToolSpec> = Object.fromEntries(
+  CLAUDE_CODE_TOOL_NAMES.map((name) => [
+    name,
+    {
+      name,
+      description: CLAUDE_CODE_TOOL_DESCRIPTIONS[name],
+      ...(PI_REPLACEMENTS[name] ? { replacesPiTool: PI_REPLACEMENTS[name] } : {}),
+      ...(SCOPED_DENY_RULES[name] ? { denyRule: SCOPED_DENY_RULES[name] } : {}),
+      deferred: DEFERRED_SET.has(name),
+    },
+  ]),
+) as Record<ClaudeCodeToolName, ClaudeCodeToolSpec>;
+
+/** Map from Pi built-in tool name to its Claude Code replacement. */
+export const PI_TO_CLAUDE_TOOL: Record<string, ClaudeCodeToolName> = Object.fromEntries(
+  Object.values(CLAUDE_CODE_TOOL_REGISTRY)
+    .filter((spec): spec is ClaudeCodeToolSpec & { replacesPiTool: string } => !!spec.replacesPiTool)
+    .map((spec) => [spec.replacesPiTool, spec.name]),
+);
+
+const TOOL_NAME_SET = new Set<string>(CLAUDE_CODE_TOOL_NAMES);
+
+/**
+ * Known description prefixes for each Claude Code tool: always starts with the
+ * fallback description, and grows as real Claude Code descriptions are captured
+ * and re-registered onto Pi's tool definitions.
+ */
+const knownDescriptions = new Map<ClaudeCodeToolName, Set<string>>(
+  CLAUDE_CODE_TOOL_NAMES.map((name) => [name, new Set([CLAUDE_CODE_TOOL_DESCRIPTIONS[name]])]),
+);
+
+export function isKnownClaudeCodeToolName(name: string): name is ClaudeCodeToolName {
+  return TOOL_NAME_SET.has(name);
+}
+
+/** Record a captured Claude Code description so re-registered tools remain recognised. */
+export function rememberClaudeCodeDescription(name: ClaudeCodeToolName, description: string): void {
+  const set = knownDescriptions.get(name);
+  if (set && description) set.add(description);
+}
+
+/**
+ * If `description` belongs to this extension's Claude Code tool `name`, returns
+ * whatever Pi appended after the tool's own description (such as codemode's call
+ * note); otherwise returns `undefined`.
+ */
+export function stripClaudeCodeDescriptionPrefix(name: string, description: string | undefined): string | undefined {
+  if (!isKnownClaudeCodeToolName(name) || typeof description !== "string") return undefined;
+  const prefixes = knownDescriptions.get(name);
+  if (!prefixes) return undefined;
+  // Longest matching prefix first so an extended description doesn't leave stray text.
+  let best: string | undefined;
+  for (const prefix of prefixes) {
+    if (description.startsWith(prefix) && (best === undefined || prefix.length > best.length)) {
+      best = prefix;
+    }
+  }
+  return best === undefined ? undefined : description.slice(best.length);
+}
 
 /**
  * Whether a declared tool is one of this extension's Claude Code tools. Codemode's `on`
@@ -32,9 +250,20 @@ export function isClaudeCodeTool(tool: { name: string; description?: string }): 
   name: ClaudeCodeToolName;
   description: string;
 } {
-  return (
-    (CLAUDE_CODE_TOOL_NAMES as readonly string[]).includes(tool.name) &&
-    typeof tool.description === "string" &&
-    tool.description.startsWith(CLAUDE_CODE_TOOL_DESCRIPTIONS[tool.name as ClaudeCodeToolName])
-  );
+  return stripClaudeCodeDescriptionPrefix(tool.name, tool.description) !== undefined;
+}
+
+/**
+ * Validate `claudeTools` against the registry and return the scoped Claude Code
+ * `permissions.deny` rules for the tools that support scoped rules.
+ */
+export function denyRulesForTools(claudeTools: readonly string[]): string[] {
+  const unknown = claudeTools.filter((name) => !isKnownClaudeCodeToolName(name));
+  if (unknown.length) throw new Error(`No deny rule for Claude Code tool: ${unknown.join(", ")}`);
+  const rules: string[] = [];
+  for (const name of claudeTools) {
+    const rule = CLAUDE_CODE_TOOL_REGISTRY[name as ClaudeCodeToolName].denyRule;
+    if (rule) rules.push(rule);
+  }
+  return rules;
 }

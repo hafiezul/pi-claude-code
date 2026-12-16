@@ -11,7 +11,7 @@ import {
   parseCapturedRequest,
   type ClaudeCodePrompt,
 } from "../src/claude-prompt.ts";
-import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "../src/claude-tools/names.ts";
+import { CLAUDE_CODE_TOOL_DESCRIPTIONS, CLAUDE_CODE_TOOL_NAMES } from "../src/claude-tools/names.ts";
 import claudeCodeExtension from "../src/index.ts";
 
 const MARKER = "PI_MARKER_123";
@@ -184,7 +184,7 @@ test("captures the prompt from a local Claude Code run without sending it anywhe
   assert.equal(run.cwd, fake.cwd);
   assert.match(run.base, /^http:\/\/127\.0\.0\.1:\d+\/capture\//u, "Claude Code talks only to the local recorder");
   assert.equal(run.bedrock, null, "a cloud backend would bypass the recorder");
-  assert.deepEqual(run.args.slice(0, 5), ["-p", "--model", "claude-haiku-5-5", "--tools", "Read,Edit,Write,Bash"]);
+  assert.deepEqual(run.args.slice(0, 5), ["-p", "--model", "claude-haiku-5-5", "--tools", CLAUDE_CODE_TOOL_NAMES.join(",")]);
 });
 
 test("direct Claude models get Claude Code's tools and prompt, and need Claude Code", async (t) => {
@@ -223,7 +223,7 @@ test("direct Claude models get Claude Code's tools and prompt, and need Claude C
   const ctx = { model, cwd: fake.cwd, hasUI: true, ui: { notify: (text: string) => notes.push(text) } };
 
   await emit("session_start", {}, ctx);
-  assert.deepEqual(active.sort(), ["Bash", "Edit", "Read", "Write"]);
+  assert.deepEqual(active.sort(), [...CLAUDE_CODE_TOOL_NAMES].sort());
   assert.deepEqual(await emit("input", { text: "hi" }, ctx), [{ action: "continue" }, { action: "continue" }]);
 
   const request = {
