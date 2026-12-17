@@ -1,22 +1,24 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { getClaudeStatus } from "./claude-cli.ts";
 import { registerClaudeCodeMode } from "./claude-mode.ts";
 import { claudeCodeEnv, createClaudeCodeProvider } from "./provider.ts";
+import { formatSelfCheck, runSelfCheck } from "./self-check.ts";
 
 export default function claudeCodeExtension(pi: ExtensionAPI): void {
   pi.registerProvider(createClaudeCodeProvider());
   registerClaudeCodeMode(pi);
 
   pi.registerCommand("claude-code-status", {
-    description: "Check the Claude Code executable and subscription login",
+    description: "Check that Claude Code and this extension are set up and working",
     handler: async (_args, ctx) => {
-      const status = await getClaudeStatus(claudeCodeEnv(), ctx.signal);
-      if (!status.available || !status.loggedIn) {
-        ctx.ui.notify(status.detail ?? "Claude Code is not ready", "error");
-        return;
-      }
-      const plan = status.plan ? ` (${status.plan})` : "";
-      ctx.ui.notify(`Claude Code is installed and logged in${plan}`, "info");
+      const checks = await runSelfCheck({
+        env: claudeCodeEnv(),
+        cwd: ctx.cwd,
+        model: ctx.model,
+        activeTools: pi.getActiveTools(),
+        signal: ctx.signal,
+      });
+      const { text, level } = formatSelfCheck(checks);
+      ctx.ui.notify(text, level);
     },
   });
 }

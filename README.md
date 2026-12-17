@@ -31,8 +31,14 @@ There is no other setup. Both features are on by default for models from the
 turned off with an [environment variable](#environment-variables); the
 thinking-level fix is always on for models that support it.
 
-**Check that it works:** `/claude-code-status` should report that Claude Code is
-installed and logged in. With a Claude Code model selected, Claude should
+**Check that it works:** run `/claude-code-status` with a Claude model
+selected. It checks that Claude Code is installed and logged in, its version
+against the one this fork was tested with (2.1.348), your
+`PI_CLAUDE_CODE_*` settings, that Claude Code mode is on with its tools
+active, that Claude Code's prompt can be read for the current model and
+folder (locally, nothing is sent to Anthropic), that ripgrep and poppler are
+installed, and whether usage credits are allowed. `✗` lines need fixing; `!`
+lines are warnings. With a Claude Code model selected, Claude should
 list tools such as `Read`, `Edit`, `Bash`, `Glob` and `Grep`, not Pi's
 lowercase names.
 
