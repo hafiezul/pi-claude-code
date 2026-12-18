@@ -3,13 +3,20 @@ import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { CLAUDE_CODE_TOOL_NAMES, CLAUDE_CODE_UNCAPTURED_TOOL_NAMES } from "../src/claude-tools/names.ts";
 import { API_ID, PROVIDER_ID } from "../src/model-catalog.ts";
 import { formatSelfCheck, runSelfCheck, TESTED_CLAUDE_CODE_VERSION, type Check } from "../src/self-check.ts";
 
-/** A fake `claude` that answers `auth status`, `--version`, and a prompt capture with Claude Code's 4 core tools. */
+/** The tools Claude Code declares in its own request. */
+const CAPTURABLE = CLAUDE_CODE_TOOL_NAMES.filter((name) => !CLAUDE_CODE_UNCAPTURED_TOOL_NAMES.has(name));
+
+/**
+ * A fake `claude` that answers `auth status`, `--version` (failing if it sees
+ * `ANTHROPIC_API_KEY`), and a prompt capture declaring `tools`.
+ */
 async function fakeClaude(
   t: test.TestContext,
-  options: { loggedIn: boolean; version: string },
+  options: { loggedIn: boolean; version: string; tools?: readonly string[]; versionExit?: number },
 ): Promise<{ executable: string; cwd: string }> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-self-check-test-")));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -24,14 +31,15 @@ if (args[0] === "auth") {
   process.exit(0);
 }
 if (args[0] === "--version") {
+  if (process.env.ANTHROPIC_API_KEY) process.exit(3);
   console.log("${options.version} (Claude Code)");
-  process.exit(0);
+  process.exit(${options.versionExit ?? 0});
 }
 const append = readFileSync(args[args.indexOf("--append-system-prompt-file") + 1], "utf8");
 const body = {
   model: args[args.indexOf("--model") + 1],
   system: [{type: "text", text: "You are Claude Code."}, {type: "text", text: "Rules\\n\\n" + append}],
-  tools: ["Read", "Edit", "Write", "Bash"].map(name => ({name, description: "CC " + name, input_schema: {type: "object", properties: {}}})),
+  tools: ${JSON.stringify(options.tools ?? CAPTURABLE)}.map(name => ({name, description: "CC " + name, input_schema: {type: "object", properties: {}}})),
   messages: [{role: "user", content: "hi"}],
 };
 const response = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {method: "POST", body: JSON.stringify(body)});
@@ -48,20 +56,26 @@ process.exit(response.status === 400 ? 1 : 2);
 const model = { provider: PROVIDER_ID, api: API_ID, id: "claude-haiku-5-5" } as never;
 const byName = (checks: Check[]) => Object.fromEntries(checks.map((check) => [check.name, check]));
 
-function withoutModeSetting(t: test.TestContext): void {
+function withModeSetting(t: test.TestContext, value?: string): void {
   const previous = process.env.PI_CLAUDE_CODE_TOOLS;
-  delete process.env.PI_CLAUDE_CODE_TOOLS;
+  if (value === undefined) delete process.env.PI_CLAUDE_CODE_TOOLS;
+  else process.env.PI_CLAUDE_CODE_TOOLS = value;
   t.after(() => {
-    if (previous !== undefined) process.env.PI_CLAUDE_CODE_TOOLS = previous;
+    if (previous === undefined) delete process.env.PI_CLAUDE_CODE_TOOLS;
+    else process.env.PI_CLAUDE_CODE_TOOLS = previous;
   });
 }
+const withoutModeSetting = (t: test.TestContext) => withModeSetting(t);
 
 test("reports a working setup without sending anything upstream", async (t) => {
   withoutModeSetting(t);
   const fake = await fakeClaude(t, { loggedIn: true, version: TESTED_CLAUDE_CODE_VERSION });
+  const env = { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable };
   const checks = byName(
     await runSelfCheck({
-      env: { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable },
+      // The version check must not pass ANTHROPIC_API_KEY on to Claude Code.
+      env: { ...env, ANTHROPIC_API_KEY: "sk-test" },
+      modeEnv: env,
       cwd: fake.cwd,
       model,
       activeTools: ["Read", "Edit", "Write", "Bash", "Glob", "Grep"],
@@ -74,17 +88,107 @@ test("reports a working setup without sending anything upstream", async (t) => {
   assert.equal(checks.Settings.detail, `PI_CLAUDE_CODE_COMMAND=${fake.executable}`);
   assert.equal(checks["Claude Code mode"].status, "ok");
   assert.match(checks["Claude Code mode"].detail, /6 of 29 tools active/u);
-  // The fake declares 4 of 29 tools, so the capture works but warns.
-  assert.equal(checks["Prompt capture"].status, "warn");
-  assert.match(checks["Prompt capture"].detail, /4 of 29 tool definitions/u);
+  // Claude Code never sends the uncaptured tools, so all it does send counts as complete.
+  assert.equal(checks["Prompt capture"].status, "ok");
+  assert.match(checks["Prompt capture"].detail, new RegExp(`all ${CAPTURABLE.length} tool definitions`, "u"));
   assert.equal(checks["Usage credits"].status, "ok");
+});
+
+test("warns about missing tool definitions and a failing version command", async (t) => {
+  withoutModeSetting(t);
+  const fake = await fakeClaude(t, {
+    loggedIn: true,
+    version: TESTED_CLAUDE_CODE_VERSION,
+    tools: ["Read", "Edit", "Write", "Bash"],
+    versionExit: 1,
+  });
+  const env = { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable };
+  const checks = byName(
+    await runSelfCheck({ env, modeEnv: env, cwd: fake.cwd, model, activeTools: ["Read", "Edit", "Write", "Bash"], probe: async () => true }),
+  );
+  assert.equal(checks.Version.status, "warn");
+  assert.match(checks.Version.detail, /exited with code 1/u);
+  assert.equal(checks["Prompt capture"].status, "warn");
+  assert.match(checks["Prompt capture"].detail, new RegExp(`4 of ${CAPTURABLE.length} tool definitions; missing Glob, `, "u"));
+});
+
+test("captures with the mode's environment, not the provider's config", async (t) => {
+  withoutModeSetting(t);
+  const fake = await fakeClaude(t, { loggedIn: true, version: TESTED_CLAUDE_CODE_VERSION });
+  const checks = byName(
+    await runSelfCheck({
+      env: { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable },
+      // The mode doesn't see the provider's PI_CLAUDE_CODE_COMMAND, so it can't find Claude Code.
+      modeEnv: { PATH: "", PI_CLAUDE_CODE_COMMAND: join(tmpdir(), "no-such-claude") },
+      cwd: fake.cwd,
+      model,
+      activeTools: ["Read", "Edit", "Write", "Bash"],
+      probe: async () => true,
+    }),
+  );
+  assert.equal(checks["Claude Code"].status, "ok");
+  assert.equal(checks["Prompt capture"].status, "warn");
+  assert.match(checks["Prompt capture"].detail, /not installed/u);
+});
+
+test("captures even when the provider's environment can't find Claude Code", async (t) => {
+  withoutModeSetting(t);
+  const fake = await fakeClaude(t, { loggedIn: true, version: TESTED_CLAUDE_CODE_VERSION });
+  const checks = byName(
+    await runSelfCheck({
+      env: { PATH: "", PI_CLAUDE_CODE_COMMAND: join(tmpdir(), "no-such-claude") },
+      modeEnv: { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable },
+      cwd: fake.cwd,
+      model,
+      activeTools: ["Read", "Edit", "Write", "Bash"],
+      probe: async () => true,
+    }),
+  );
+  // This provider's turns use the provider's environment, so that check fails...
+  assert.equal(checks["Claude Code"].status, "fail");
+  // ...but the mode's capture uses its own and still works.
+  assert.equal(checks["Prompt capture"].status, "ok");
+});
+
+test("checks Claude Code with the mode's environment for another provider's Claude model", async (t) => {
+  withoutModeSetting(t);
+  const fake = await fakeClaude(t, { loggedIn: true, version: TESTED_CLAUDE_CODE_VERSION });
+  const checks = byName(
+    await runSelfCheck({
+      env: { PATH: "", PI_CLAUDE_CODE_COMMAND: join(tmpdir(), "no-such-claude") },
+      modeEnv: { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable },
+      cwd: fake.cwd,
+      model: { provider: "anthropic", api: "anthropic-messages", id: "claude-haiku-5-5" } as never,
+      activeTools: ["Read", "Edit", "Write", "Bash"],
+      probe: async () => true,
+    }),
+  );
+  assert.equal(checks["Claude Code"].status, "ok");
+  assert.equal(checks.Version.status, "ok");
+  assert.equal(checks["Prompt capture"].status, "ok");
+});
+
+test("reports the mode setting's actual value when it is off", async (t) => {
+  withModeSetting(t, "no");
+  const checks = byName(
+    await runSelfCheck({
+      env: { PATH: "", PI_CLAUDE_CODE_COMMAND: join(tmpdir(), "no-such-claude") },
+      cwd: process.cwd(),
+      model,
+      activeTools: [],
+      probe: async () => true,
+    }),
+  );
+  assert.deepEqual(checks["Claude Code mode"], { name: "Claude Code mode", status: "warn", detail: "off (PI_CLAUDE_CODE_TOOLS=no)" });
 });
 
 test("flags a logged-out Claude Code, an untested version and missing helpers", async (t) => {
   withoutModeSetting(t);
   const fake = await fakeClaude(t, { loggedIn: false, version: "9.0.0" });
+  const env = { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable, PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS: "1" };
   const checks = await runSelfCheck({
-    env: { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable, PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS: "1" },
+    env,
+    modeEnv: env,
     cwd: fake.cwd,
     model,
     activeTools: ["read", "bash"],
@@ -96,7 +200,9 @@ test("flags a logged-out Claude Code, an untested version and missing helpers", 
   assert.match(named.Version.detail, /newer than/u);
   assert.equal(named["Claude Code mode"].status, "warn");
   assert.match(named["Claude Code mode"].detail, /Read, Edit, Write, Bash not active/u);
-  assert.equal(named["Prompt capture"].status, "skip");
+  // The capture reports the logout itself; this provider's turns work without it.
+  assert.equal(named["Prompt capture"].status, "warn");
+  assert.match(named["Prompt capture"].detail, /not logged in/u);
   assert.equal(named.ripgrep.status, "warn");
   assert.equal(named.poppler.status, "warn");
   assert.equal(named["Usage credits"].status, "warn");
@@ -123,6 +229,7 @@ test("skips the mode checks for a model that isn't Claude, and finds a missing e
   assert.equal(checks.Version.status, "skip");
   assert.equal(checks["Claude Code mode"].status, "skip");
   assert.equal(checks["Prompt capture"].status, "skip");
+  assert.equal(checks["Usage credits"].status, "skip");
 });
 
 test("summarises an all-good run as info", () => {

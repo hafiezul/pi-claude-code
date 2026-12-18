@@ -173,7 +173,8 @@ function resolvePowerShell(env: Record<string, string | undefined>): string {
   return "powershell.exe";
 }
 
-function claudeEnvironment(env: Record<string, string | undefined>): Record<string, string> {
+/** The environment Claude Code runs with: no `ANTHROPIC_API_KEY`, and `PI_CLAUDE_CODE_CONFIG_DIR` mapped. */
+export function claudeEnvironment(env: Record<string, string | undefined>): Record<string, string> {
   const output: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined) continue;
