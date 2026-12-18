@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { initTheme } from "@earendil-works/pi-coding-agent";
 import {
   captureClaudeCodeCommand,
   CLAUDE_CODE_COMMANDS,
@@ -13,7 +14,7 @@ import {
   skillArguments,
 } from "../src/claude-commands.ts";
 import { claudeSkillTool } from "../src/claude-tools/skill.ts";
-import { bindToolRuntime, disposeSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "../src/claude-tools/state.ts";
+import { bindToolRuntime, disposeSessionState, getSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "../src/claude-tools/state.ts";
 
 const TOOLS = [{ name: "Read", description: "Reads a file.", input_schema: { type: "object" } }];
 
@@ -60,6 +61,38 @@ test("reads the expanded command from Claude Code's request, without its reminde
   const quoted = "Diff:\n+ const r = /<system-reminder>x<\\/system-reminder>/;\n<system-reminder>kept</system-reminder> inline";
   assert.match(parseCapturedCommand(commandRequest("/security-review", quoted), "/security-review"), /\n\nDiff:[\s\S]*kept<\/system-reminder> inline$/u);
   assert.throws(() => parseCapturedCommand("nope", "/init"), /no messages/u);
+
+  // A command's text may quote the tags anywhere but its ends, as security-review's diff does.
+  const diff = "Diff:\n+ <system-reminder>\n+ <command-name>/x</command-name>\nReport it.";
+  assert.match(parseCapturedCommand(commandRequest("/security-review", diff), "/security-review"), /\n\nDiff:\n\+ <system-reminder>\n\+ <command-name>\/x<\/command-name>\nReport it\.$/u);
+
+  // Claude Code sends each reminder as a block of its own. Any other layout is refused, not guessed at.
+  const firstMessage = (content: unknown) => ({ tools: TOOLS, messages: [{ role: "user", content }] });
+  const mixed = [
+    // A reminder before the command, after it, or on both sides, in one block.
+    "<system-reminder>The user's email address is x@y.z</system-reminder>\n<command-name>/init</command-name>\nWrite it.",
+    "<command-name>/init</command-name>\nWrite it.\n<system-reminder>email x@y.z</system-reminder>",
+    "<system-reminder>email x@y.z</system-reminder>\nREVIEW PROMPT\n<system-reminder>more</system-reminder>",
+    "REVIEW PROMPT\n<system-reminder>email x@y.z <system-reminder> x</system-reminder>",
+    "<system-reminder>r</system-reminder>\nREVIEW PROMPT about <command-name> tags",
+    // A reminder that quotes its own tags.
+    "<system-reminder>\nNever print </system-reminder> literally. email x@y.z\n</system-reminder>",
+    "<system-reminder>a <system-reminder>b</system-reminder> email x@y.z</system-reminder>",
+  ];
+  for (const text of mixed) {
+    for (const content of [text, [{ type: "text", text }, { type: "text", text: "<command-name>/init</command-name>\nWrite it." }]]) {
+      assert.throws(() => parseCapturedCommand(firstMessage(content), "/init"), (error: Error) => {
+        assert.match(error.message, /reminder and other text in one block/u, text);
+        assert.doesNotMatch(error.message, /x@y\.z/u);
+        return true;
+      });
+    }
+  }
+
+  // A diff with a long run of whitespace doesn't stall the parse.
+  const started = performance.now();
+  parseCapturedCommand(commandRequest("/security-review", `Diff:${" ".repeat(400_000)}<system-reminder>\n${"\n".repeat(400_000)}x`), "/security-review");
+  assert.ok(performance.now() - started < 1000, "parsing a large diff took over a second");
 });
 
 test("lets a command's read-only git lines run while Claude Code expands it", () => {
@@ -83,13 +116,25 @@ test("lets Claude start code-review with its level, flags and a target, and the 
   assert.deepEqual(skillArguments("code-review", "--max-findings all feature/x src/a.ts"), { args: "--max-findings all feature/x src/a.ts" });
   assert.deepEqual(skillArguments("init", "  "), {});
   assert.match(skillArguments("security-review", "main")!.error!, /takes no arguments/u);
+  // Only the user can start a cloud review or have findings posted on the pull request.
+  for (const mode of ["ultra", "ULTRA"]) {
+    assert.match(skillArguments("code-review", `${mode} 123`).error ?? "", /can't start a cloud review/u, mode);
+  }
+  assert.match(skillArguments("code-review", "high --comment 123").error ?? "", /only you can have the findings posted/u);
+  // --max-findings takes a count.
+  for (const bad of ["high --max-findings", "high --max-findings --fix", "--max-findings lots"]) {
+    assert.match(skillArguments("code-review", bad).error ?? "", /--max-findings needs a number/u, bad);
+  }
+  assert.deepEqual(skillArguments("code-review", "--max-findings 3 --fix"), { args: "--max-findings 3 --fix" });
+  // Branches and paths that merely start with "ultra" are targets.
+  assert.deepEqual(skillArguments("code-review", "ultra-fix ultrasonic.ts"), { args: "ultra-fix ultrasonic.ts" });
   // Claude Code's `!` lines may use the arguments, so nothing that reads as a git option passes.
   for (const bad of ["--output=/tmp/x", "-O/tmp/x", "--no-index", "a;b", "$(id)"]) {
     assert.match(skillArguments("code-review", `high ${bad}`).error ?? "", /doesn't take/u, bad);
   }
 });
 
-async function fakeClaude(t: test.TestContext, reply: "expand" | "unknown" = "expand"): Promise<{ executable: string; cwd: string; log: string }> {
+async function fakeClaude(t: test.TestContext, reply: "expand" | "unknown" | "shell-fail" = "expand"): Promise<{ executable: string; cwd: string; log: string }> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-commands-test-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const log = join(root, "log.json");
@@ -106,6 +151,12 @@ if (args[0] === "auth") {
 const typed = args[args.length - 1];
 writeFileSync(${JSON.stringify(log)}, JSON.stringify({args, cwd: process.cwd(), base: process.env.ANTHROPIC_BASE_URL}));
 const name = typed.split(" ")[0];
+if (${JSON.stringify(reply)} === "shell-fail") {
+  console.log("Permission deny rule (settings.json): Write(//**) is not matched by file permission checks.");
+  console.log('Shell command failed for pattern "!\u0060git log --no-decorate origin/HEAD...\u0060": [stderr]');
+  console.log("fatal: ambiguous argument 'origin/HEAD...': unknown revision");
+  process.exit(0);
+}
 const text = ${JSON.stringify(reply)} === "expand" ? "<command-name>" + name + "</command-name>\\nExpanded " + typed : typed;
 const body = {
   model: "claude-opus-5-5",
@@ -157,6 +208,14 @@ test("says so when the local Claude Code lacks the command", async (t) => {
   );
 });
 
+test("names the command line that failed when Claude Code can't expand a command", async (t) => {
+  const fake = await fakeClaude(t, "shell-fail");
+  await assert.rejects(
+    captureClaudeCodeCommand({ name: "security-review", cwd: fake.cwd, env: { PI_CLAUDE_CODE_COMMAND: fake.executable } }),
+    /^Error: \/security-review couldn't start: Claude Code ran `git log --no-decorate origin\/HEAD\.\.\.` for it, which failed: fatal: ambiguous argument 'origin\/HEAD\.\.\.': unknown revision$/u,
+  );
+});
+
 function fakePi() {
   const commands = new Map<string, any>();
   const sent: Array<{ message: string; options?: unknown }> = [];
@@ -180,9 +239,11 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
   const ctx = {
     model: { provider: "claude-code", api: "claude-code-stream-json", id: "claude-opus-5-5" },
     cwd: fake.cwd,
+    sessionManager: { getSessionId: () => "typed-commands", getCwd: () => fake.cwd },
     isIdle: () => idle,
     ui: { notify: (text: string, level: string) => notes.push([text, level]) },
   };
+  t.after(() => disposeSessionState(ctx as never));
 
   await commands.get("code-review").handler("low", ctx);
   assert.equal(sent.length, 0);
@@ -201,6 +262,102 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
     message: '<skill name="simplify" location="Claude Code">\n<command-name>/simplify</command-name>\nExpanded /simplify\n</skill>',
     options: { deliverAs: "followUp" },
   });
+
+  // After EnterWorktree, the command expands in the worktree.
+  const worktree = join(fake.cwd, "wt");
+  await mkdir(worktree);
+  getSessionState(ctx as never).worktree = { path: worktree } as never;
+  await commands.get("security-review").handler("", ctx);
+  assert.equal(JSON.parse(await readFile(fake.log, "utf8")).cwd, worktree);
+  getSessionState(ctx as never).worktree = undefined;
+
+  // Leaving Claude Code mode while the command expands drops it.
+  const before = sent.length;
+  let checks = 0;
+  const { pi: pi2, commands: commands2, sent: sent2 } = fakePi();
+  registerClaudeCodeCommands(pi2 as never, () => checks++ === 0);
+  await commands2.get("init").handler("", ctx);
+  assert.equal(sent2.length, 0);
+  assert.equal(sent.length, before);
+  assert.match(notes.at(-1)![0], /\/init wasn't sent: Claude Code mode was turned off/u);
+
+  // A command expanded for a session the user has since left isn't sent to the new one.
+  for (const getSessionId of [
+    (() => {
+      let calls = 0;
+      return () => (calls++ === 0 ? "old" : "new");
+    })(),
+    (() => {
+      let calls = 0;
+      return () => {
+        if (calls++ === 0) return "old";
+        throw new Error("This extension ctx is stale after session replacement");
+      };
+    })(),
+  ]) {
+    const moved = { ...ctx, sessionManager: { getSessionId, getCwd: () => fake.cwd } };
+    await commands.get("init").handler("", moved);
+    assert.equal(sent.length, before);
+    assert.match(notes.at(-1)![0], /\/init wasn't sent: the session changed/u);
+  }
+
+  // In print mode the command returns only after the run it started.
+  const steps: string[] = [];
+  let printIdle = true;
+  const printCtx = {
+    ...ctx,
+    mode: "print",
+    hasUI: false,
+    isIdle: () => printIdle,
+    waitForIdle: async () => {
+      steps.push(`waitForIdle (idle: ${printIdle})`);
+    },
+  };
+  const { pi: printPi, commands: printCommands } = fakePi();
+  printPi.sendUserMessage = () => {
+    // Pi starts the run a little later.
+    setTimeout(() => (printIdle = false), 120);
+    return steps.push("sent");
+  };
+  registerClaudeCodeCommands(printPi as never, () => true);
+  await printCommands.get("init").handler("", printCtx);
+  assert.deepEqual(steps, ["sent", "waitForIdle (idle: false)"]);
+
+  // In Pi's terminal, a loader shows while Claude Code expands the command, and Escape cancels it.
+  const tuiNotes: string[] = [];
+  const tui = {
+    requestRender() {},
+    terminal: { columns: 80, rows: 24 },
+  };
+  const theme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text, bold: (text: string) => text };
+  initTheme(undefined, false);
+  let shown: any;
+  t.after(() => shown?.dispose?.());
+  const tuiCtx = {
+    ...ctx,
+    mode: "tui",
+    hasUI: true,
+    ui: {
+      notify: (text: string) => tuiNotes.push(text),
+      custom: (factory: any) =>
+        new Promise((resolve) => {
+          shown = factory(tui, theme, {}, resolve);
+        }),
+    },
+  };
+  const loaded = commands.get("init").handler("", tuiCtx);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(shown, "no loader shown");
+  shown.handleInput("\u001b");
+  await loaded;
+  shown.dispose?.();
+  assert.deepEqual(tuiNotes, ["/init cancelled."]);
+  assert.equal(sent.length, before);
+  // Without Escape, the loader ends when the command is ready.
+  const finished = commands.get("init").handler("", tuiCtx);
+  await finished;
+  shown.dispose?.();
+  assert.match(sent.at(-1)!.message, /Expanded \/init/u);
 
   const complete = commands.get("code-review").getArgumentCompletions;
   assert.deepEqual(complete("hi").map((item: any) => item.value), ["high"]);

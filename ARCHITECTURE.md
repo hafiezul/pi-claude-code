@@ -233,19 +233,39 @@ and for code-review the level and flags, so nothing is bundled:
   the deny-everything hook and the deny rules on Bash, Read, Glob and Grep,
   which Claude Code also applies to the files a git command reads. Other tools
   stay denied, and since the recorder never answers, Claude Code calls none.
-- `parseCapturedCommand` takes the first user message's text without its
-  `<system-reminder>` blocks (account e-mail, session details). It skips
-  requests without tools (Claude Code's side requests) and, for every command
-  but code-review, requests without that command's `<command-name>` tag.
+- `parseCapturedCommand` takes the first user message's text without
+  Claude Code's `<system-reminder>` blocks (account e-mail, session details).
+  It reads only the layout Claude Code is recorded to send (2.1.339 to
+  2.1.352): each reminder is a text block of its own with one opening and one
+  closing tag, and the command's blocks never start or end with one, though
+  they may quote the tags inside (security-review's diff). `commandBlock`
+  drops such a reminder block and refuses any block that mixes a reminder with
+  other text, rather than guess where a reminder ends: a wrong guess would
+  send the e-mail to the model or cut the command short. Only plain string
+  checks run, since a block may hold a large diff. The parser skips requests
+  without tools (Claude Code's side requests) and, for every command but
+  code-review, requests without that command's `<command-name>` tag; for
+  code-review the first request with tools is the review prompt itself.
   Claude Code sends an unknown command as the typed text, which counts as a
-  failure.
+  failure. When one of a command's `!` lines fails (security-review's
+  `git log origin/HEAD...` without an origin), the error names that line.
 - Code-review runs as a subagent inside Claude Code, with a generic agent
   system prompt; in Pi the expanded prompt goes to the main conversation.
 - The command sends the text as a user message inside a `<skill>` block, which
   Pi shows collapsed, as it does for `/skill:name`. The `Skill` tool delivers
   it as a skill-instructions message, as for other skills. Claude chooses the
   `Skill` tool's arguments and a command's `!` lines may use them, so
-  `skillArguments` lets through only code-review's level, flags and a target
-  that can't read as an option. Commands refuse outside Claude Code mode,
-  since the prompts call Claude Code's tools by name. A typed command doesn't
-  use the running turn's abort signal, so stopping that turn doesn't drop it.
+  `skillArguments` lets through only code-review's level, `--fix`,
+  `--max-findings` with a count, and a target that can't read as an option.
+  `ultra` (a review in Anthropic's cloud) and `--comment` (posting on the pull
+  request) are left for the user to type. Commands refuse outside Claude Code
+  mode, since the prompts call Claude Code's tools by name.
+- A typed command expands in the active primary folder (the worktree after
+  EnterWorktree), as the `Skill` tool does. It doesn't use the running turn's
+  abort signal, so stopping that turn doesn't drop it; in Pi's terminal it
+  shows a `BorderedLoader` whose Escape cancels the expansion and stops Claude
+  Code. Expanding can take minutes, so afterwards the handler checks that the
+  session and Claude Code mode are unchanged before sending, and tells the
+  user if not. `pi.sendUserMessage` doesn't wait for the run it starts, and
+  print and JSON mode end the session when the command returns, so there the
+  handler waits for that run to end.
