@@ -10,15 +10,24 @@ export default function claudeCodeExtension(pi: ExtensionAPI): void {
   pi.registerCommand("claude-code-status", {
     description: "Check that Claude Code and this extension are set up and working",
     handler: async (_args, ctx) => {
-      const checks = await runSelfCheck({
-        env: claudeCodeEnv(),
-        cwd: ctx.cwd,
-        model: ctx.model,
-        activeTools: pi.getActiveTools(),
-        signal: ctx.signal,
-      });
-      const { text, level } = formatSelfCheck(checks);
-      ctx.ui.notify(text, level);
+      try {
+        const checks = await runSelfCheck({
+          env: claudeCodeEnv(),
+          cwd: ctx.cwd,
+          model: ctx.model,
+          activeTools: pi.getActiveTools(),
+          signal: ctx.signal,
+        });
+        const { text, level } = formatSelfCheck(checks);
+        ctx.ui.notify(text, level);
+      } catch (error) {
+        if (ctx.signal?.aborted) {
+          ctx.ui.notify("pi-claude-code self-check: cancelled", "info");
+          return;
+        }
+        const detail = error instanceof Error ? error.message : String(error);
+        ctx.ui.notify(`pi-claude-code self-check: couldn't finish: ${detail}`, "error");
+      }
     },
   });
 }

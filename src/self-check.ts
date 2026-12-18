@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { ALLOW_USAGE_CREDITS_ENV } from "./billing.ts";
-import { captureProcess, getClaudeStatus } from "./claude-cli.ts";
+import { captureProcess, claudeEnvironment, getClaudeStatus } from "./claude-cli.ts";
 import { isClaudeModel, MODE_ENV } from "./claude-mode.ts";
 import { captureClaudeCodePrompt, claudeCodeModelId } from "./claude-prompt.ts";
-import { CLAUDE_CODE_TOOL_NAMES } from "./claude-tools/names.ts";
+import { CLAUDE_CODE_TOOL_NAMES, CLAUDE_CODE_UNCAPTURED_TOOL_NAMES } from "./claude-tools/names.ts";
 import { envFlagEnabled, settingOn } from "./env.ts";
 import { PROVIDER_ID } from "./model-catalog.ts";
 
@@ -13,6 +13,9 @@ export const TESTED_CLAUDE_CODE_VERSION = "2.1.348";
 
 /** The tools Claude Code mode cannot work without (`--tools` requires them, see claude-prompt.ts). */
 const REQUIRED_TOOLS = ["Read", "Edit", "Write", "Bash"] as const;
+
+/** The tools Claude Code declares in its own request, so a prompt capture should find all of them. */
+const CAPTURABLE_TOOLS = CLAUDE_CODE_TOOL_NAMES.filter((name) => !CLAUDE_CODE_UNCAPTURED_TOOL_NAMES.has(name));
 
 export type CheckStatus = "ok" | "warn" | "fail" | "skip";
 
@@ -25,6 +28,11 @@ export interface Check {
 export interface SelfCheckInput {
   /** The environment the provider uses to find Claude Code (see `claudeCodeEnv`). */
   env: Record<string, string | undefined>;
+  /**
+   * The environment Claude Code mode captures the prompt with. The mode reads only
+   * `process.env`, not the provider's config, so that is the default.
+   */
+  modeEnv?: Record<string, string | undefined>;
   cwd: string;
   model?: Model<Api>;
   activeTools: readonly string[];
@@ -43,10 +51,6 @@ function probeProgram(command: string, args: string[]): Promise<boolean> {
   });
 }
 
-function definedEnv(env: Record<string, string | undefined>): Record<string, string> {
-  return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined));
-}
-
 function compareVersions(a: string, b: string): number {
   const left = a.split(".").map(Number);
   const right = b.split(".").map(Number);
@@ -60,14 +64,23 @@ function compareVersions(a: string, b: string): number {
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
- * Check that Claude Code and this extension are set up to work, without sending
- * anything to Anthropic: the prompt capture talks only to a local recorder.
+ * Check that Claude Code and this extension are set up to work. The prompt capture's
+ * request goes to a local recorder, not to Anthropic, though Claude Code itself may
+ * still contact Anthropic, for example to refresh its login.
  */
 export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
   const checks: Check[] = [];
   const probe = input.probe ?? probeProgram;
 
-  const status = await getClaudeStatus(input.env, input.signal);
+  const model = input.model;
+  const modeOn = settingOn(MODE_ENV, true);
+  const claudeModel = !!model && isClaudeModel(model);
+  const modeEnv = input.modeEnv ?? process.env;
+  // A Claude model from another provider reaches Claude Code only through the mode,
+  // which reads `modeEnv`; this extension's own turns use the provider's `env`.
+  const claudeEnv = modeOn && claudeModel && model.provider !== PROVIDER_ID ? modeEnv : input.env;
+
+  const status = await getClaudeStatus(claudeEnv, input.signal);
   if (!status.available || !status.loggedIn) {
     checks.push({ name: "Claude Code", status: "fail", detail: status.detail ?? "Claude Code is not ready" });
   } else if (!status.subscription) {
@@ -84,9 +97,16 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
     checks.push({ name: "Version", status: "skip", detail: "Claude Code was not found" });
   } else {
     try {
-      const result = await captureProcess(status.command, ["--version"], definedEnv(input.env), input.signal, 10_000);
-      const version = /\d+\.\d+\.\d+/u.exec(result.stdout)?.[0];
-      if (!version) {
+      const result = await captureProcess(status.command, ["--version"], claudeEnvironment(claudeEnv), input.signal, 10_000);
+      const version = result.code === 0 ? /\d+\.\d+\.\d+/u.exec(result.stdout)?.[0] : undefined;
+      if (result.code !== 0) {
+        const output = (result.stderr || result.stdout).trim().slice(-300);
+        checks.push({
+          name: "Version",
+          status: "warn",
+          detail: `\`claude --version\` exited with code ${result.code}${output ? `: ${output}` : ""}`,
+        });
+      } else if (!version) {
         checks.push({ name: "Version", status: "warn", detail: `couldn't read the version from \`claude --version\`` });
       } else {
         const order = compareVersions(version, TESTED_CLAUDE_CODE_VERSION);
@@ -115,11 +135,8 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
     detail: changed.length ? changed.map((name) => `${name}=${input.env[name]}`).join(", ") : "defaults",
   });
 
-  const model = input.model;
-  const modeOn = settingOn(MODE_ENV, true);
-  const claudeModel = !!model && isClaudeModel(model);
   if (!modeOn) {
-    checks.push({ name: "Claude Code mode", status: "warn", detail: `off (${MODE_ENV}=0)` });
+    checks.push({ name: "Claude Code mode", status: "warn", detail: `off (${MODE_ENV}=${process.env[MODE_ENV]})` });
   } else if (!model) {
     checks.push({ name: "Claude Code mode", status: "skip", detail: "no model selected" });
   } else if (!claudeModel) {
@@ -146,32 +163,41 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
     );
   }
 
-  if (!modeOn || !claudeModel || !status.loggedIn) {
-    checks.push({
-      name: "Prompt capture",
-      status: "skip",
-      detail: !status.loggedIn ? "needs Claude Code logged in" : "needs Claude Code mode with a Claude model",
-    });
+  if (!modeOn || !claudeModel) {
+    checks.push({ name: "Prompt capture", status: "skip", detail: "needs Claude Code mode with a Claude model" });
   } else {
+    // Not gated on `status`: it may come from the provider's environment, and the
+    // capture reports a missing or logged-out Claude Code itself.
     try {
       const prompt = await captureClaudeCodePrompt({
         model: claudeCodeModelId(model.id),
         cwd: input.cwd,
-        env: input.env,
+        env: modeEnv,
         signal: input.signal,
+        // Shorter than the mode's 60 s so the interactive command answers sooner.
         timeoutMs: input.captureTimeoutMs ?? 30_000,
       });
-      const tools = Object.keys(prompt.tools).length;
-      checks.push({
-        name: "Prompt capture",
-        status: tools === CLAUDE_CODE_TOOL_NAMES.length ? "ok" : "warn",
-        detail: `read Claude Code's prompt and ${tools} of ${CLAUDE_CODE_TOOL_NAMES.length} tool definitions (nothing sent to Anthropic)`,
-      });
+      const missing = CAPTURABLE_TOOLS.filter((name) => !(name in prompt.tools));
+      const found = CAPTURABLE_TOOLS.length - missing.length;
+      const local = "the request went to a local recorder, not to Anthropic";
+      checks.push(
+        missing.length
+          ? {
+              name: "Prompt capture",
+              status: "warn",
+              detail: `read Claude Code's prompt and ${found} of ${CAPTURABLE_TOOLS.length} tool definitions; missing ${missing.join(", ")} (${local})`,
+            }
+          : {
+              name: "Prompt capture",
+              status: "ok",
+              detail: `read Claude Code's prompt and all ${CAPTURABLE_TOOLS.length} tool definitions it sends (${local})`,
+            },
+      );
     } catch (error) {
       if (input.signal?.aborted) throw error;
       // This extension's provider works without it (the capture is best-effort there); other providers refuse the turn.
-      const status = model.provider === PROVIDER_ID ? "warn" : "fail";
-      checks.push({ name: "Prompt capture", status, detail: message(error) });
+      const captureStatus = model.provider === PROVIDER_ID ? "warn" : "fail";
+      checks.push({ name: "Prompt capture", status: captureStatus, detail: message(error) });
     }
   }
 
@@ -185,10 +211,13 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
       : { name: "poppler", status: "warn", detail: "`pdftoppm` not found: Read can't render PDF pages" },
   );
 
+  // Only this extension's provider refuses turns charged to usage credits.
   checks.push(
-    envFlagEnabled(input.env[ALLOW_USAGE_CREDITS_ENV])
-      ? { name: "Usage credits", status: "warn", detail: `turns charged to usage credits are allowed (${ALLOW_USAGE_CREDITS_ENV})` }
-      : { name: "Usage credits", status: "ok", detail: "turns charged to usage credits are refused" },
+    model?.provider !== PROVIDER_ID
+      ? { name: "Usage credits", status: "skip", detail: `applies only to ${PROVIDER_ID} models` }
+      : envFlagEnabled(input.env[ALLOW_USAGE_CREDITS_ENV])
+        ? { name: "Usage credits", status: "warn", detail: `turns charged to usage credits are allowed (${ALLOW_USAGE_CREDITS_ENV})` }
+        : { name: "Usage credits", status: "ok", detail: "turns charged to usage credits are refused" },
   );
 
   return checks;

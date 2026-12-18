@@ -36,7 +36,7 @@ selected. It checks that Claude Code is installed and logged in, its version
 against the one this fork was tested with (2.1.348), your
 `PI_CLAUDE_CODE_*` settings, that Claude Code mode is on with its tools
 active, that Claude Code's prompt can be read for the current model and
-folder (locally, nothing is sent to Anthropic), that ripgrep and poppler are
+folder (the request goes to a local recorder, not to Anthropic), that ripgrep and poppler are
 installed, and whether usage credits are allowed. `✗` lines need fixing; `!`
 lines are warnings. With a Claude Code model selected, Claude should
 list tools such as `Read`, `Edit`, `Bash`, `Glob` and `Grep`, not Pi's
