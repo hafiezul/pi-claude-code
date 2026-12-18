@@ -187,6 +187,8 @@ function canonicalAssistantContent(
 ): NativeContentBlock[] {
   const blocks: NativeContentBlock[] = [];
   for (const block of message.content) {
+    // The advisor's status line is for display only (see ADVISOR_RUNNING in stream.ts).
+    if (block.type === "text" && (block as { advisor?: unknown }).advisor === true) continue;
     if (block.type === "text" && block.text.trim()) {
       blocks.push({ type: "text", text: sanitizeSurrogates(block.text) });
     } else if (block.type === "thinking" && block.thinking.trim() && block.thinkingSignature) {

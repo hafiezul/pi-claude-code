@@ -225,7 +225,11 @@ and nothing is renamed in the relay.
   `speed: "fast"` + `fast-mode-2026-02-01`; advisor adds Anthropic's
   server-side `advisor_20260301` tool + `advisor-tool-2026-03-01` (with
   `AnthropicCapture` handling `server_tool_use` / `advisor_tool_result` SSE
-  blocks for replay); output styles load custom `.claude/output-styles/*.md`
+  blocks for replay). The advisor shows as Claude Code shows it: "Advising using
+  Opus 5.5" while it runs, then "⎿  ✔ Advisor has reviewed the conversation and
+  will apply the feedback" (or "⎿  Advisor unavailable (code)"), as a text block
+  marked `advisor: true`; replay sends the native blocks instead, and subagent
+  reports leave it out. Output styles load custom `.claude/output-styles/*.md`
   files or capture built-in style blocks on demand from the local `claude`.
 - `src/claude-md.ts` loads launch instruction files, subfolder `CLAUDE.md` /
   `.claude/` rules, lazy path-scoped `rules/` (`paths:` YAML frontmatter),
