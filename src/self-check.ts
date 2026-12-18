@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { ALLOW_USAGE_CREDITS_ENV } from "./billing.ts";
-import { captureProcess, claudeEnvironment, getClaudeStatus } from "./claude-cli.ts";
+import { captureProcess, claudeEnvironment, getClaudeStatus, resolveClaudeExecutable } from "./claude-cli.ts";
 import { isClaudeModel, MODE_ENV } from "./claude-mode.ts";
 import { captureClaudeCodePrompt, claudeCodeModelId } from "./claude-prompt.ts";
 import { CLAUDE_CODE_TOOL_NAMES, CLAUDE_CODE_UNCAPTURED_TOOL_NAMES } from "./claude-tools/names.ts";
@@ -17,7 +17,8 @@ const REQUIRED_TOOLS = ["Read", "Edit", "Write", "Bash"] as const;
 /** The tools Claude Code declares in its own request, so a prompt capture should find all of them. */
 const CAPTURABLE_TOOLS = CLAUDE_CODE_TOOL_NAMES.filter((name) => !CLAUDE_CODE_UNCAPTURED_TOOL_NAMES.has(name));
 
-export type CheckStatus = "ok" | "warn" | "fail" | "skip";
+/** `info`: optional, nothing to fix; it doesn't count as a warning. */
+export type CheckStatus = "ok" | "info" | "warn" | "fail" | "skip";
 
 export interface Check {
   name: string;
@@ -40,6 +41,23 @@ export interface SelfCheckInput {
   /** Overrides for tests. */
   captureTimeoutMs?: number;
   probe?: (command: string, args: string[]) => Promise<boolean>;
+  platform?: NodeJS.Platform;
+}
+
+/** Install commands for a helper program, by package manager. */
+interface Packages {
+  brew: string;
+  apt: string;
+  scoop: string;
+}
+
+const RIPGREP: Packages = { brew: "ripgrep", apt: "ripgrep", scoop: "ripgrep" };
+const POPPLER: Packages = { brew: "poppler", apt: "poppler-utils", scoop: "poppler" };
+
+function installCommand(packages: Packages, platform: NodeJS.Platform): string {
+  if (platform === "darwin") return `\`brew install ${packages.brew}\``;
+  if (platform === "win32") return `\`scoop install ${packages.scoop}\``;
+  return `your package manager, e.g. \`sudo apt-get install ${packages.apt}\``;
 }
 
 /** Whether a helper program runs at all. A non-zero exit still means it is installed. */
@@ -71,6 +89,7 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
   const checks: Check[] = [];
   const probe = input.probe ?? probeProgram;
+  const platform = input.platform ?? process.platform;
 
   const model = input.model;
   const modeOn = settingOn(MODE_ENV, true);
@@ -93,6 +112,9 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
     checks.push({ name: "Claude Code", status: "ok", detail: `installed and logged in (${status.plan})` });
   }
 
+  // A version other than the tested one is fine when the prompt capture below reads
+  // all its tool definitions: the mode uses the installed version's prompt and tools.
+  let untested: { check: Check; version: string } | undefined;
   if (!status.command) {
     checks.push({ name: "Version", status: "skip", detail: "Claude Code was not found" });
   } else {
@@ -110,15 +132,17 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
         checks.push({ name: "Version", status: "warn", detail: `couldn't read the version from \`claude --version\`` });
       } else {
         const order = compareVersions(version, TESTED_CLAUDE_CODE_VERSION);
-        checks.push(
-          order === 0
-            ? { name: "Version", status: "ok", detail: version }
-            : {
-                name: "Version",
-                status: "warn",
-                detail: `${version}, ${order > 0 ? "newer" : "older"} than ${TESTED_CLAUDE_CODE_VERSION}, the version this extension was tested with`,
-              },
-        );
+        if (order === 0) {
+          checks.push({ name: "Version", status: "ok", detail: version });
+        } else {
+          const check: Check = {
+            name: "Version",
+            status: "warn",
+            detail: `${version}, ${order > 0 ? "newer" : "older"} than ${TESTED_CLAUDE_CODE_VERSION}, the version this extension was tested with`,
+          };
+          untested = { check, version };
+          checks.push(check);
+        }
       }
     } catch (error) {
       if (input.signal?.aborted) throw error;
@@ -193,6 +217,12 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
               detail: `read Claude Code's prompt and all ${CAPTURABLE_TOOLS.length} tool definitions it sends (${local})`,
             },
       );
+      // Only a capture of the same `claude` vouches for the version read above.
+      const captured = untested && !missing.length ? await resolveClaudeExecutable({ ...process.env, ...modeEnv }) : undefined;
+      if (untested && captured === status.command) {
+        untested.check.status = "ok";
+        untested.check.detail = `${untested.version} (tested with ${TESTED_CLAUDE_CODE_VERSION}; its prompt and tool definitions read fine)`;
+      }
     } catch (error) {
       if (input.signal?.aborted) throw error;
       // This extension's provider works without it (the capture is best-effort there); other providers refuse the turn.
@@ -205,10 +235,18 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
   checks.push(
     ripgrep
       ? { name: "ripgrep", status: "ok", detail: "installed" }
-      : { name: "ripgrep", status: "warn", detail: "`rg` not found: Grep fails and Glob uses a slower fallback" },
+      : {
+          name: "ripgrep",
+          status: "warn",
+          detail: `\`rg\` not found: Grep fails and Glob uses a slower fallback; install it with ${installCommand(RIPGREP, platform)}`,
+        },
     poppler
       ? { name: "poppler", status: "ok", detail: "installed" }
-      : { name: "poppler", status: "warn", detail: "`pdftoppm` not found: Read can't render PDF pages" },
+      : {
+          name: "poppler",
+          status: "info",
+          detail: `not installed (optional): only needed to Read PDF pages; install it with ${installCommand(POPPLER, platform)}`,
+        },
   );
 
   // Only this extension's provider refuses turns charged to usage credits.
@@ -223,7 +261,7 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
   return checks;
 }
 
-const MARKS: Record<CheckStatus, string> = { ok: "✓", warn: "!", fail: "✗", skip: "-" };
+const MARKS: Record<CheckStatus, string> = { ok: "✓", info: "·", warn: "!", fail: "✗", skip: "-" };
 
 /** One summary line, then one line per check. */
 export function formatSelfCheck(checks: readonly Check[]): { text: string; level: "info" | "warning" | "error" } {

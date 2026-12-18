@@ -35,12 +35,14 @@ thinking-level fix is always on for models that support it.
 
 **Check that it works:** run `/claude-code-status` with a Claude model
 selected. It checks that Claude Code is installed and logged in, its version
-against the one this fork was tested with (2.1.348), your
+against the one this fork was tested with (2.1.348; a newer or older version
+passes when the prompt capture below reads all its tool definitions), your
 `PI_CLAUDE_CODE_*` settings, that Claude Code mode is on with its tools
 active, that Claude Code's prompt can be read for the current model and
 folder (the request goes to a local recorder, not to Anthropic), that ripgrep and poppler are
 installed, and whether usage credits are allowed. `✗` lines need fixing; `!`
-lines are warnings. With a Claude Code model selected, Claude should
+lines are warnings; `·` lines are optional extras (poppler, for PDF
+pages). With a Claude Code model selected, Claude should
 list tools such as `Read`, `Edit`, `Bash`, `Glob` and `Grep`, not Pi's
 lowercase names.
 

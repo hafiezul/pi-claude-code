@@ -168,6 +168,64 @@ test("checks Claude Code with the mode's environment for another provider's Clau
   assert.equal(checks["Prompt capture"].status, "ok");
 });
 
+test("accepts an untested version whose prompt reads fine, and calls poppler optional", async (t) => {
+  withoutModeSetting(t);
+  const fake = await fakeClaude(t, { loggedIn: true, version: "9.0.0" });
+  const env = { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable };
+  const checks = await runSelfCheck({
+    env,
+    modeEnv: env,
+    cwd: fake.cwd,
+    model,
+    activeTools: ["Read", "Edit", "Write", "Bash"],
+    probe: async (command) => command !== "pdftoppm",
+    platform: "darwin",
+  });
+  const named = byName(checks);
+  assert.deepEqual(named.Version, {
+    name: "Version",
+    status: "ok",
+    detail: `9.0.0 (tested with ${TESTED_CLAUDE_CODE_VERSION}; its prompt and tool definitions read fine)`,
+  });
+  assert.equal(named.poppler.status, "info");
+  assert.match(named.poppler.detail, /`brew install poppler`/u);
+  const { text, level } = formatSelfCheck(checks);
+  assert.equal(level, "info");
+  assert.match(text, /^pi-claude-code self-check: all good$/mu);
+  assert.match(text, /^· poppler: /mu);
+});
+
+test("keeps the untested-version warning when the prompt capture misses tools", async (t) => {
+  withoutModeSetting(t);
+  const fake = await fakeClaude(t, { loggedIn: true, version: "9.0.0", tools: ["Read", "Edit", "Write", "Bash"] });
+  const env = { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable };
+  const checks = byName(
+    await runSelfCheck({ env, modeEnv: env, cwd: fake.cwd, model, activeTools: ["Read", "Edit", "Write", "Bash"], probe: async () => true }),
+  );
+  assert.equal(checks.Version.status, "warn");
+  assert.match(checks.Version.detail, /newer than/u);
+});
+
+test("keeps the untested-version warning when the capture read another Claude Code", async (t) => {
+  withoutModeSetting(t);
+  const untested = await fakeClaude(t, { loggedIn: true, version: "9.0.0" });
+  const tested = await fakeClaude(t, { loggedIn: true, version: TESTED_CLAUDE_CODE_VERSION });
+  const checks = byName(
+    await runSelfCheck({
+      // This provider's turns use one `claude`; the mode captures with another.
+      env: { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: untested.executable },
+      modeEnv: { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: tested.executable },
+      cwd: tested.cwd,
+      model,
+      activeTools: ["Read", "Edit", "Write", "Bash"],
+      probe: async () => true,
+    }),
+  );
+  assert.equal(checks["Prompt capture"].status, "ok");
+  assert.equal(checks.Version.status, "warn");
+  assert.match(checks.Version.detail, /^9\.0\.0, newer than/u);
+});
+
 test("reports the mode setting's actual value when it is off", async (t) => {
   withModeSetting(t, "no");
   const checks = byName(
@@ -193,6 +251,7 @@ test("flags a logged-out Claude Code, an untested version and missing helpers", 
     model,
     activeTools: ["read", "bash"],
     probe: async () => false,
+    platform: "linux",
   });
   const named = byName(checks);
   assert.equal(named["Claude Code"].status, "fail");
@@ -204,7 +263,10 @@ test("flags a logged-out Claude Code, an untested version and missing helpers", 
   assert.equal(named["Prompt capture"].status, "warn");
   assert.match(named["Prompt capture"].detail, /not logged in/u);
   assert.equal(named.ripgrep.status, "warn");
-  assert.equal(named.poppler.status, "warn");
+  assert.match(named.ripgrep.detail, /apt-get install ripgrep/u);
+  // poppler only adds PDF pages, so its absence is a note, not a warning.
+  assert.equal(named.poppler.status, "info");
+  assert.match(named.poppler.detail, /optional.*apt-get install poppler-utils/u);
   assert.equal(named["Usage credits"].status, "warn");
 
   const { text, level } = formatSelfCheck(checks);
