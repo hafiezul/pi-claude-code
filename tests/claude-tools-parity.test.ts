@@ -12,7 +12,7 @@ import {
   CLAUDE_CODE_TOOL_NAMES,
   isClaudeCodeTool,
 } from "../src/claude-tools/names.ts";
-import { formatSubagentHandback } from "../src/claude-tools/agents.ts";
+import { expandDisallowedTools, formatSubagentHandback, loadAgentDefinition } from "../src/claude-tools/agents.ts";
 import { describeCron, nextCronDate, parseCronExpression } from "../src/claude-tools/schedule.ts";
 import { matchGlob } from "../src/claude-tools/search.ts";
 import { expandSkillBody } from "../src/claude-tools/skill.ts";
@@ -832,7 +832,7 @@ test("Agent helpers, ListAgents, SendMessage, Workflow, PushNotification, Report
     textOf(
       await claudeReportFindingsTool.execute(
         "7",
-        { findings: [{ file: "src/a.ts", line: 10, summary: "bug", failure_scenario: "crash" }] },
+        { findings: [{ file: "src/a.ts", line: 10, branch: "feat/stack-1", summary: "bug", failure_scenario: "crash" }] },
         undefined,
         undefined,
         ctx,
@@ -853,4 +853,53 @@ test("Agent helpers, ListAgents, SendMessage, Workflow, PushNotification, Report
   for (const name of CLAUDE_CODE_TOOL_NAMES) {
     assert.ok(CLAUDE_CODE_TOOL_DESCRIPTIONS[name].length > 10, "missing description for " + name);
   }
+});
+
+test("Agent built-in definitions (Explore, Plan, ...) and .claude/agents/*.md frontmatter", async (t) => {
+  const root = await tempDir(t);
+  const explore = await loadAgentDefinition("Explore", root);
+  assert.deepEqual(explore.disallowedTools, ["Edit", "Write", "NotebookEdit", "Agent"]);
+  assert.match(explore.systemPrompt ?? "", /read-only Explore agent/u);
+
+  const plan = await loadAgentDefinition("Plan", root);
+  assert.deepEqual(plan.disallowedTools, ["Edit", "Write", "NotebookEdit", "Agent"]);
+  assert.match(plan.systemPrompt ?? "", /Plan agent/u);
+
+  const guide = await loadAgentDefinition("claude-code-guide", root);
+  assert.deepEqual(guide.tools, ["Glob", "Grep", "Read", "WebFetch", "WebSearch"]);
+
+  assert.deepEqual(expandDisallowedTools(["Edit", "Write", "NotebookEdit", "Agent"]), [
+    "Edit",
+    "edit",
+    "Write",
+    "write",
+    "NotebookEdit",
+    "Agent",
+  ]);
+
+  // Project .claude/agents/*.md overrides built-ins and supports full frontmatter.
+  await mkdir(join(root, ".claude", "agents"), { recursive: true });
+  await writeFile(
+    join(root, ".claude", "agents", "reviewer.md"),
+    [
+      "---",
+      "model: inherit",
+      "effort: high",
+      "tools: Read, Grep, Glob",
+      "disallowedTools: Edit, Write",
+      "isolation: worktree",
+      "background: false",
+      "---",
+      "Review carefully.",
+    ].join("\n"),
+    "utf8",
+  );
+  const custom = await loadAgentDefinition("reviewer", root);
+  assert.equal(custom.model, undefined, "model: inherit stays undefined to inherit parent model");
+  assert.equal(custom.effort, "high");
+  assert.deepEqual(custom.tools, ["Read", "Grep", "Glob"]);
+  assert.deepEqual(custom.disallowedTools, ["Edit", "Write"]);
+  assert.equal(custom.isolation, "worktree");
+  assert.equal(custom.background, false);
+  assert.equal(custom.systemPrompt, "Review carefully.");
 });

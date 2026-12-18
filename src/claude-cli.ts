@@ -78,6 +78,10 @@ export interface RunClaudeInput {
   betas?: string[];
   /** Per-message effort levels to insert so effort changes keep the prompt cache. */
   effortPlan?: EffortMessagePlan;
+  /** Enable Claude Code fast mode (`speed: "fast"`). */
+  fastMode?: boolean;
+  /** Advisor model alias (`fable`, `opus`, `sonnet`) for mid-turn consultation. */
+  advisorModel?: string;
   /**
    * Keep earlier turns' thinking in the request. Without it the relay drops replayed
    * thinking everywhere, also from the turn a warm process holds itself, so warm and
@@ -1101,8 +1105,16 @@ const PI_RUNS_TOOLS = "Pi runs this tool; Claude Code must not.";
  * `dontAsk` alone is not enough: it still runs read-only tools such as Read and
  * read-only Bash commands.
  */
-export function workerSettings(extraBody: Record<string, unknown>, claudeTools: string[]): Record<string, unknown> {
-  const settings: Record<string, unknown> = { env: { CLAUDE_CODE_EXTRA_BODY: JSON.stringify(extraBody) } };
+export function workerSettings(
+  extraBody: Record<string, unknown>,
+  claudeTools: string[],
+  options: { fastMode?: boolean; advisorModel?: string } = {},
+): Record<string, unknown> {
+  const settings: Record<string, unknown> = {
+    env: { CLAUDE_CODE_EXTRA_BODY: JSON.stringify(extraBody) },
+    ...(options.fastMode ? { fastMode: true } : {}),
+    ...(options.advisorModel ? { advisorModel: options.advisorModel } : {}),
+  };
   if (!claudeTools.length) return settings;
   const deny = denyRulesForTools(claudeTools);
   if (deny.length) settings.permissions = { deny };
@@ -1133,6 +1145,8 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
       manifest: input.manifest,
       claudeTools: input.claudeTools ?? [],
       keepThinking: input.keepThinking === true,
+      fastMode: input.fastMode === true,
+      advisorModel: input.advisorModel ?? null,
       model: input.model,
       systemPrompt: input.systemPrompt,
       timeoutMs,
@@ -1181,7 +1195,16 @@ class ClaudeProcess {
     try {
       await Promise.all([
         writeFile(toolsPath, JSON.stringify(input.manifest), "utf8"),
-        writeFile(settingsPath, JSON.stringify(workerSettings(input.extraBody, input.claudeTools ?? [])), "utf8"),
+        writeFile(
+          settingsPath,
+          JSON.stringify(
+            workerSettings(input.extraBody, input.claudeTools ?? [], {
+              fastMode: input.fastMode,
+              advisorModel: input.advisorModel,
+            }),
+          ),
+          "utf8",
+        ),
         writeFile(systemPath, input.systemPrompt, "utf8"),
       ]);
 

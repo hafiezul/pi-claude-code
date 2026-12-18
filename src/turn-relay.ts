@@ -63,14 +63,14 @@ export class AnthropicCapture {
         else if (delta.type === "thinking_delta" && block.type === "thinking") block.thinking += delta.thinking;
         else if (delta.type === "signature_delta" && block.type === "thinking") {
           block.signature = (block.signature ?? "") + delta.signature;
-        } else if (delta.type === "input_json_delta" && block.type === "tool_use") {
+        } else if (delta.type === "input_json_delta" && (block.type === "tool_use" || block.type === "server_tool_use")) {
           this.argumentsByIndex.set(event.index, (this.argumentsByIndex.get(event.index) ?? "") + delta.partial_json);
         }
         break;
       }
       case "content_block_stop": {
         const block = this.message?.content[event.index];
-        if (block?.type === "tool_use" && this.argumentsByIndex.has(event.index)) {
+        if ((block?.type === "tool_use" || block?.type === "server_tool_use") && this.argumentsByIndex.has(event.index)) {
           const raw = this.argumentsByIndex.get(event.index) ?? "";
           block.input = raw.trim() ? (JSON.parse(raw) as Record<string, unknown>) : {};
           this.argumentsByIndex.delete(event.index);

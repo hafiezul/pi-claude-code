@@ -5,9 +5,14 @@ import { join } from "node:path";
 import test from "node:test";
 import { closeClaudeProcesses, workerSettings } from "../src/claude-cli.ts";
 import {
+  autoMemoryFile,
+  claudeProjectSlug,
   findImports,
   hasPathsFrontmatter,
   launchInstructionFiles,
+  matchesRulePaths,
+  parsePathsFrontmatter,
+  pathScopedRuleFiles,
   stripBlockComments,
   subfolderInstructionFiles,
   subfolderInstructionText,
@@ -292,6 +297,17 @@ test("parses imports, comments and path-scoped rules", () => {
   assert.equal(stripBlockComments("a\n<!-- note -->\nb\n```\n<!-- kept -->\n```"), "a\nb\n```\n<!-- kept -->\n```");
   assert.equal(hasPathsFrontmatter("---\npaths:\n  - src/**\n---\nbody"), true);
   assert.equal(hasPathsFrontmatter("---\ntitle: x\n---\nbody"), false);
+  assert.deepEqual(parsePathsFrontmatter('---\npaths:\n  - "src/**/*.ts"\n  - "!src/**/*.test.ts"\n---\nbody'), [
+    "src/**/*.ts",
+    "!src/**/*.test.ts",
+  ]);
+  assert.deepEqual(parsePathsFrontmatter('---\npaths: ["api/*.{ts,js}", "lib/**"]\n---\nbody'), [
+    "api/*.{ts,js}",
+    "lib/**",
+  ]);
+  assert.equal(matchesRulePaths("src/a.ts", ["src/**/*.ts", "!src/**/*.test.ts"]), true);
+  assert.equal(matchesRulePaths("src/a.test.ts", ["src/**/*.ts", "!src/**/*.test.ts"]), false);
+  assert.equal(matchesRulePaths("api/v1.ts", ["api/*.{ts,js}"]), true);
 });
 
 test("loads Claude Code's launch files that Pi skips, in Claude Code's order", async (t) => {
@@ -509,4 +525,78 @@ test("tells captured Claude Code definitions from the fallback ones", () => {
   // Claude Code never sends Workflow on this provider, so Pi's definition is the real one.
   assert.equal(hasCapturedDefinition({ name: "Workflow", description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Workflow }), true);
   assert.equal(hasCapturedDefinition({ name: "todo", description: "x" }), false);
+});
+
+test("loads path-scoped rules lazily on matching files, subfolder .claude/ rules, and auto-memory", async (t) => {
+  const root = await tempDir(t);
+  const config = join(root, "config");
+  const repo = join(root, "repo");
+  await mkdir(join(repo, ".claude", "rules"), { recursive: true });
+  await mkdir(join(repo, "api", ".claude", "rules"), { recursive: true });
+  await mkdir(join(config, "rules"), { recursive: true });
+  await writeFile(
+    join(repo, ".claude", "rules", "ts.md"),
+    '---\npaths:\n  - "api/**/*.ts"\n  - "!api/**/*.test.ts"\n---\nUse strict types in API.',
+    "utf8",
+  );
+  await writeFile(join(repo, "api", ".claude", "CLAUDE.md"), "api dot-claude", "utf8");
+  await writeFile(join(repo, "api", ".claude", "rules", "always.md"), "api always rule", "utf8");
+  await writeFile(join(config, "rules", "json.md"), "---\npaths: *.json\n---\nFormat JSON cleanly.", "utf8");
+
+  // Subfolder .claude/CLAUDE.md and unscoped .claude/rules/ load when entering the subfolder.
+  const loadedFolders = new Set<string>();
+  const sub = await subfolderInstructionFiles(repo, join(repo, "api", "handler.ts"), loadedFolders);
+  assert.deepEqual(sub.map((f) => f.content), ["api dot-claude", "api always rule"]);
+
+  // Path-scoped rules load once per matching file and skip negated / non-matching files.
+  const loadedRules = new Set<string>();
+  assert.deepEqual(await pathScopedRuleFiles(repo, join(repo, "api", "handler.test.ts"), loadedRules, config), []);
+  const matched = await pathScopedRuleFiles(repo, join(repo, "api", "handler.ts"), loadedRules, config);
+  assert.deepEqual(matched.map((f) => f.content), ["Use strict types in API."]);
+  // Already loaded in this session -> not repeated.
+  assert.deepEqual(await pathScopedRuleFiles(repo, join(repo, "api", "other.ts"), loadedRules, config), []);
+  // User-level path-scoped rule matches by basename/glob.
+  const userMatched = await pathScopedRuleFiles(repo, join(repo, "package.json"), loadedRules, config);
+  assert.deepEqual(userMatched.map((f) => f.content), ["Format JSON cleanly."]);
+
+  // Auto-memory MEMORY.md loads from ~/.claude/projects/<slug>/memory/MEMORY.md.
+  const realRepo = await (await import("node:fs/promises")).realpath(repo);
+  const memDir = join(config, "projects", claudeProjectSlug(realRepo), "memory");
+  await mkdir(memDir, { recursive: true });
+  await writeFile(join(memDir, "MEMORY.md"), "- [Note](note.md) — remember this", "utf8");
+  const mem = await autoMemoryFile(repo, config);
+  assert.equal(mem?.content, "- [Note](note.md) — remember this");
+  // Auto-memory is OFF by default so users who don't opt in never load MEMORY.md.
+  const defaultLaunched = await launchInstructionFiles({ cwd: repo, configDir: config, managedPolicy: join(root, "none.md") });
+  assert.ok(!defaultLaunched.some((f) => f.path.endsWith("MEMORY.md")));
+  const withMem = await launchInstructionFiles({
+    cwd: repo,
+    configDir: config,
+    managedPolicy: join(root, "none.md"),
+    autoMemory: true,
+  });
+  assert.ok(withMem.some((f) => f.path.endsWith("MEMORY.md") && f.content.includes("remember this")));
+});
+
+test("keeps Claude Code mode active when --exclude-tools blocks a subset (e.g. read-only Explore/Plan subagent)", async (t) => {
+  const previous = process.env.PI_CLAUDE_CODE_TOOLS;
+  delete process.env.PI_CLAUDE_CODE_TOOLS;
+  t.after(() => (previous === undefined ? undefined : (process.env.PI_CLAUDE_CODE_TOOLS = previous)));
+  const fake = fakePi();
+  const excluded = new Set(["Edit", "Write", "NotebookEdit", "Agent", "edit", "write"]);
+  fake.pi.setActiveTools = (names: string[]) => {
+    fake.active = names.filter((n) => !excluded.has(n));
+  };
+  claudeCodeExtension(fake.pi);
+  // Pi starts without excluded edit/write; Claude Code mode swaps read/bash/grep/find -> Read/Bash/Grep/Glob
+  // and stays ON even though Agent/NotebookEdit were refused by --exclude-tools.
+  fake.active = ["read", "bash", "grep", "find", "ls"];
+  await emit(fake, "session_start", {}, { model: { provider: "claude-code", id: "claude-opus-5-5" }, cwd: "/", hasUI: false });
+  assert.ok(fake.active.includes("Read"));
+  assert.ok(fake.active.includes("Bash"));
+  assert.ok(fake.active.includes("Grep"));
+  assert.ok(fake.active.includes("Glob"));
+  assert.ok(!fake.active.includes("Edit"));
+  assert.ok(!fake.active.includes("Write"));
+  assert.ok(!fake.active.includes("Agent"));
 });

@@ -20,7 +20,13 @@ import { describeUsageCreditsRejection } from "./billing.ts";
 import { hasCapturedDefinition, isClaudeCodeTool } from "./claude-tools/names.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
 import { settingOn } from "./env.ts";
-import { nativeModel, supportsNativeToolChanges } from "./model-catalog.ts";
+import {
+  ADVISOR_TOOL_BETA,
+  buildAdvisorServerTool,
+  FAST_MODE_BETA,
+  getSessionOptions,
+} from "./claude-session-options.ts";
+import { nativeModel, supportsFastMode, supportsNativeToolChanges } from "./model-catalog.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
 import {
   buildExtraBody,
@@ -399,6 +405,9 @@ export function streamClaudeCode(
       const frames = prepareFrames(transcript.messages, replayNames, keepThinking);
       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
       const preparedTools = prepareTools(tools.filter((tool) => !isClaudeCodeTool(tool)));
+      const sessionOpts = getSessionOptions(options?.sessionId);
+      const fastMode = sessionOpts.fastMode && supportsFastMode(model.id);
+      const advisorModel = sessionOpts.advisorModel;
       const effortPlan = planEffortMessages(model, transcript.messages, options);
       const extraBody = buildExtraBody(
         model.id,
@@ -406,9 +415,19 @@ export function streamClaudeCode(
         options,
         effortPlan,
       );
+      if (fastMode) extraBody.speed = "fast";
+      const injectAdvisorInExtraBody = !!advisorModel && Array.isArray(extraBody.tools);
+      if (injectAdvisorInExtraBody) {
+        const hasAdvisor = (extraBody.tools as unknown[]).some(
+          (t) => t && typeof t === "object" && (t as { name?: unknown }).name === "advisor",
+        );
+        if (!hasAdvisor) extraBody.tools = [...(extraBody.tools as unknown[]), buildAdvisorServerTool(advisorModel)];
+      }
       const betas = [
         ...(nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : []),
         ...(effortPlan ? [EFFORT_MESSAGES_BETA, THINKING_BINDING_BETA] : []),
+        ...(fastMode ? [FAST_MODE_BETA] : []),
+        ...(advisorModel ? [ADVISOR_TOOL_BETA] : []),
       ];
       const translator = new EventTranslator(model, output, stream);
 
@@ -429,6 +448,10 @@ export function streamClaudeCode(
         nativeSystemInjections: nativeTranscript?.systemInjections,
         betas: betas.length ? betas : undefined,
         effortPlan,
+        fastMode,
+        // When extraBody.tools carries advisor_20260301 directly, leave advisorModel out of
+        // workerSettings so Claude Code doesn't duplicate the # Advisor Tool section Pi adds.
+        ...(advisorModel && !injectAdvisorInExtraBody ? { advisorModel } : {}),
         keepThinking,
         sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
         onEvent: (event) => translator.event(event),

@@ -30,7 +30,9 @@ export type NativeContentBlock =
   | { type: "text"; text: string; [key: string]: unknown }
   | { type: "thinking"; thinking: string; signature?: string; [key: string]: unknown }
   | { type: "redacted_thinking"; data: string; [key: string]: unknown }
-  | { type: "tool_use"; id: string; name: string; input: Record<string, unknown>; [key: string]: unknown };
+  | { type: "tool_use"; id: string; name: string; input: Record<string, unknown>; [key: string]: unknown }
+  | { type: "server_tool_use"; id: string; name: string; input: Record<string, unknown>; [key: string]: unknown }
+  | { type: "advisor_tool_result"; tool_use_id: string; content: unknown; [key: string]: unknown };
 
 export interface NativeFrame {
   type: "user" | "assistant";
