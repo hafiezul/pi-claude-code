@@ -8,7 +8,7 @@ unchanged (requirements, login, configuration, Windows, model discovery,
 billing, and the warning about Anthropic's `claude -p` billing), see the
 [upstream README](https://github.com/earendil-works/pi-claude-code#readme).
 
-This fork adds three things:
+This fork adds four things:
 
 1. **[Pi's thinking level reaches the model](#thinking-level-as-per-message-effort)**,
    and changing it keeps the prompt cache.
@@ -17,6 +17,8 @@ This fork adds three things:
    still runs every tool call.
 3. **[Prompt cache fixes](#prompt-cache-fixes)**: earlier thinking and tools
    added mid-session no longer break the cache.
+4. **[Claude Code's commands](#claude-codes-commands)**: `/code-review`,
+   `/simplify`, `/security-review` and `/init`, run by Pi.
 
 ## Install
 
@@ -166,6 +168,38 @@ Differences from Claude Code:
   `PushNotification`, `DesignSync` and `Workflow` out of its request (its
   workers turn off nonessential traffic), so the relay adds Pi's definitions
   of them.
+
+## Claude Code's commands
+
+With Claude Code mode on, four of Claude Code's built-in commands work in Pi:
+
+| Command | What Claude does |
+| - | - |
+| `/code-review [level] [target] [--fix] [--comment]` | Reviews your changes for bugs. `level` is `low`, `medium`, `high`, `xhigh` or `max`; without one, Claude Code picks. `--fix` applies the findings; `--comment` posts them on the pull request. |
+| `/simplify [target]` | Reviews your changed code for reuse, simplification and efficiency, then applies the fixes. |
+| `/security-review` | Reviews your branch's changes for security problems. |
+| `/init` | Writes a `CLAUDE.md` for the project. |
+
+Claude can also start them itself through the `Skill` tool, for example when
+you ask it to review your changes. It can pass code-review a level, its flags
+and a target (a PR number, branch or path), and nothing to the other three.
+
+The prompts are Claude Code's own, so they change with your Claude Code
+version (and with code-review's level and flags). The extension doesn't ship
+them: when you run a command, it asks your local `claude` to expand it,
+against the same local recorder that reads Claude Code's system prompt, so
+nothing reaches Anthropic and no usage is spent. Pi then sends the expanded
+prompt to Claude and runs every tool call itself, with your approvals and
+history. Each command takes a few extra seconds while Claude Code starts.
+
+Notes:
+
+- `/code-review` at `medium` and above, and `/simplify`, start subagents, which
+  run as Pi subagents and use your plan like any other turn.
+- `/security-review` runs a few read-only `git` commands while Claude Code
+  builds its prompt, and needs a repository whose `origin` has a default
+  branch (`git remote set-head origin --auto`).
+- Commands your Claude Code version lacks report that instead of running.
 
 ## Environment variables
 

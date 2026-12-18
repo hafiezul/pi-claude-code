@@ -1,11 +1,15 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { registerClaudeCodeMode } from "./claude-mode.ts";
+import { registerClaudeCodeCommands } from "./claude-commands.ts";
+import { isClaudeModel, registerClaudeCodeMode } from "./claude-mode.ts";
+import { isKnownClaudeCodeToolName } from "./claude-tools/names.ts";
 import { claudeCodeEnv, createClaudeCodeProvider } from "./provider.ts";
 import { formatSelfCheck, runSelfCheck } from "./self-check.ts";
 
 export default function claudeCodeExtension(pi: ExtensionAPI): void {
   pi.registerProvider(createClaudeCodeProvider());
   registerClaudeCodeMode(pi);
+  // Claude Code's prompts call its tools by name, so they run only in Claude Code mode.
+  registerClaudeCodeCommands(pi, (ctx) => isClaudeModel(ctx.model) && pi.getActiveTools().some(isKnownClaudeCodeToolName));
 
   pi.registerCommand("claude-code-status", {
     description: "Check that Claude Code and this extension are set up and working",
