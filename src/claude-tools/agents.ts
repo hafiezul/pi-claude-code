@@ -406,13 +406,16 @@ export async function runPiSubagent(input: {
           type?: string;
           message?: {
             role?: string;
-            content?: Array<{ type?: string; text?: string }>;
+            content?: Array<{ type?: string; text?: string; advisor?: boolean }>;
             usage?: { input?: number; output?: number; totalTokens?: number };
           };
         };
         if (event.type === "message_end" && event.message?.role === "assistant") {
           const blocks = event.message.content ?? [];
-          const texts = blocks.filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text!);
+          // The advisor's status line is display-only, not part of the subagent's report.
+          const texts = blocks
+            .filter((b) => b.type === "text" && typeof b.text === "string" && b.advisor !== true)
+            .map((b) => b.text!);
           if (texts.length) finalReport = texts.join("");
           toolUses += blocks.filter((b) => b.type === "toolCall").length;
           const u = event.message.usage;
