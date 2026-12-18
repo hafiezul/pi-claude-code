@@ -2,6 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { defineTool, stripFrontmatter, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { forkedSkillResult, runReviewSubagent } from "../claude-code-review.ts";
 import { captureClaudeCodeCommand, commandCaptureInput, isClaudeCodeCommandName, skillArguments } from "../claude-commands.ts";
 import { claudeConfigDir } from "../claude-md.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
@@ -83,11 +84,21 @@ export const claudeSkillTool = defineTool({
       const { args, error } = skillArguments(name, params.args);
       if (error) throw new Error(`<tool_use_error>${error}</tool_use_error>`);
       let body: string;
+      let report: string | undefined;
       try {
         body = await captureClaudeCodeCommand({ ...commandCaptureInput({ model: ctx.model, cwd, signal }), name, args });
+        // Claude Code forks code-review into a subagent and hands Claude its final text.
+        if (name === "code-review") {
+          const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+          report = await runReviewSubagent({ prompt: body, cwd, model, effort: ctx.thinkingLevel, signal });
+        }
       } catch (failure) {
+        if (signal?.aborted) throw failure;
         const detail = failure instanceof Error ? failure.message : String(failure);
         throw new Error(`<tool_use_error>${detail.length > 600 ? `${detail.slice(0, 600)}…` : detail}</tool_use_error>`);
+      }
+      if (report !== undefined) {
+        return { content: [{ type: "text", text: forkedSkillResult(name, report) }], details: { skill: name, baseDir: "Claude Code" } };
       }
       emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, body);
       return {

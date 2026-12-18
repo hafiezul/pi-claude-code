@@ -13,6 +13,7 @@ import {
   registerClaudeCodeCommands,
   skillArguments,
 } from "../src/claude-commands.ts";
+import { formatCodeReview, setReviewSubagentRunner, type ReviewSubagentInput } from "../src/claude-code-review.ts";
 import { claudeSkillTool } from "../src/claude-tools/skill.ts";
 import { bindToolRuntime, disposeSessionState, getSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "../src/claude-tools/state.ts";
 
@@ -134,7 +135,10 @@ test("lets Claude start code-review with its level, flags and a target, and the 
   }
 });
 
-async function fakeClaude(t: test.TestContext, reply: "expand" | "unknown" | "shell-fail" = "expand"): Promise<{ executable: string; cwd: string; log: string }> {
+async function fakeClaude(
+  t: test.TestContext,
+  reply: "expand" | "unknown" | "shell-fail" | "format-error" = "expand",
+): Promise<{ executable: string; cwd: string; log: string }> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-commands-test-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const log = join(root, "log.json");
@@ -157,15 +161,30 @@ if (${JSON.stringify(reply)} === "shell-fail") {
   console.log("fatal: ambiguous argument 'origin/HEAD...': unknown revision");
   process.exit(0);
 }
-const text = ${JSON.stringify(reply)} === "expand" ? "<command-name>" + name + "</command-name>\\nExpanded " + typed : typed;
+const text = ${JSON.stringify(reply)} === "unknown" ? typed : "<command-name>" + name + "</command-name>\\nExpanded " + typed;
+const streamJson = args.includes("stream-json");
+// A side request without tools comes first, as Claude Code's do; it gets an error.
+await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {method: "POST", body: JSON.stringify({model: "claude-haiku-5-5", messages: [{role: "user", content: "title"}]})});
 const body = {
   model: "claude-opus-5-5",
+  stream: streamJson,
   system: [{type: "text", text: "You are Claude Code."}],
   tools: [{name: "Read", description: "Reads a file.", input_schema: {type: "object"}}],
   messages: [{role: "user", content: [{type: "text", text: "<system-reminder>The user's email address is x@y.z</system-reminder>"}, {type: "text", text}]}],
 };
 const response = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {method: "POST", body: JSON.stringify(body)});
-process.exit(response.status === 400 ? 1 : 2);
+if (!response.ok) process.exit(response.status === 400 ? 1 : 2);
+// Replayed: read the streamed answer and print it the way \`claude -p --output-format stream-json\` ends.
+let answer = "";
+for (const line of (await response.text()).split("\\n")) {
+  if (!line.startsWith("data: ")) continue;
+  const event = JSON.parse(line.slice(6));
+  if (event.delta?.type === "text_delta") answer += event.delta.text;
+}
+console.log(JSON.stringify({type: "system", subtype: "init"}));
+const failed = ${JSON.stringify(reply)} === "format-error";
+console.log(JSON.stringify({type: "result", subtype: "success", is_error: failed, result: "Formatted: " + answer}));
+process.exit(0);
 `,
     "utf8",
   );
@@ -219,17 +238,46 @@ test("names the command line that failed when Claude Code can't expand a command
 function fakePi() {
   const commands = new Map<string, any>();
   const sent: Array<{ message: string; options?: unknown }> = [];
+  const posted: Array<{ message: any; options?: unknown }> = [];
   const pi = {
     registerCommand: (name: string, options: any) => commands.set(name, options),
     sendUserMessage: (message: string, options?: unknown) => sent.push({ message, options }),
+    sendMessage: (message: any, options?: unknown) => posted.push({ message, options }),
   };
-  return { pi, commands, sent };
+  return { pi, commands, sent, posted };
 }
+
+/** A review subagent that answers `report`, recording what it was asked. */
+function fakeReviewer(t: test.TestContext, report: string | ((input: ReviewSubagentInput) => Promise<{ report: string; exitCode: number }>)) {
+  const calls: ReviewSubagentInput[] = [];
+  setReviewSubagentRunner(async (input) => {
+    calls.push(input);
+    return typeof report === "string" ? { report, exitCode: 0 } : report(input);
+  });
+  t.after(() => setReviewSubagentRunner());
+  return calls;
+}
+
+test("has the local Claude Code format a review's answer, as it shows it to the user", async (t) => {
+  const fake = await fakeClaude(t);
+  const env = { PI_CLAUDE_CODE_COMMAND: fake.executable };
+  const formatted = await formatCodeReview({ cwd: fake.cwd, model: "claude-opus-5-5", env, args: " high ", report: '[{"file":"a.ts"}]' });
+  assert.equal(formatted, 'Formatted: [{"file":"a.ts"}]');
+  const run = JSON.parse(await readFile(fake.log, "utf8"));
+  assert.match(run.base, /^http:\/\/127\.0\.0\.1:\d+\/capture\//u, "Claude Code talks only to the local recorder");
+  assert.equal(run.args.at(-1), "/code-review high");
+  assert.ok(run.args.includes("stream-json"), "Claude Code formats findings only in its stream-json result");
+
+  // When Claude Code can't format it, the answer is shown as it is.
+  const broken = await fakeClaude(t, "format-error");
+  assert.equal(await formatCodeReview({ cwd: broken.cwd, env: { PI_CLAUDE_CODE_COMMAND: broken.executable }, report: "[]" }), "[]");
+});
 
 test("registers Claude Code's commands and sends the expanded prompt to Claude", async (t) => {
   const fake = await fakeClaude(t);
   useFakeClaude(t, fake.executable);
-  const { pi, commands, sent } = fakePi();
+  const fakePiInstance = fakePi();
+  const { pi, commands, sent } = fakePiInstance;
   let modeOn = false;
   registerClaudeCodeCommands(pi as never, () => modeOn);
   assert.deepEqual([...commands.keys()], Object.keys(CLAUDE_CODE_COMMANDS));
@@ -249,12 +297,32 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
   assert.equal(sent.length, 0);
   assert.match(notes[0]![0], /needs Claude Code mode/u);
 
+  // code-review runs in a subagent with a fresh context; its findings, as Claude Code
+  // formats them, are posted without starting a turn.
   modeOn = true;
-  await commands.get("code-review").handler("low", ctx);
-  assert.deepEqual(sent.at(-1), {
-    message: '<skill name="code-review" location="Claude Code">\n<command-name>/code-review</command-name>\nExpanded /code-review low\n</skill>',
-    options: undefined,
-  });
+  const reviews = fakeReviewer(t, "[]");
+  const posted = (fakePiInstance as any).posted as Array<{ message: any; options?: unknown }>;
+  await commands.get("code-review").handler("low", { ...ctx, thinkingLevel: "high" });
+  assert.equal(sent.length, 0);
+  assert.deepEqual(reviews.map(({ signal: _signal, ...call }) => call), [
+    { prompt: "<command-name>/code-review</command-name>\nExpanded /code-review low", cwd: fake.cwd, model: "claude-code/claude-opus-5-5", effort: "high" },
+  ]);
+  assert.deepEqual(posted, [
+    {
+      message: { customType: "code-review", content: "Result of /code-review low:\n\nFormatted: []", display: true, details: { args: "low" } },
+      options: { triggerTurn: false },
+    },
+  ]);
+  // A subagent that fails, or ends without an answer, is reported, and nothing is posted.
+  setReviewSubagentRunner(async () => ({ report: "Subagent failed (exit 1): no model", exitCode: 1 }));
+  await commands.get("code-review").handler("", ctx);
+  assert.equal(posted.length, 1);
+  assert.deepEqual(notes.at(-1), ["/code-review's subagent failed: Subagent failed (exit 1): no model", "error"]);
+  setReviewSubagentRunner(async () => ({ report: "(no output)", exitCode: 0 }));
+  await commands.get("code-review").handler("", ctx);
+  assert.equal(posted.length, 1);
+  assert.deepEqual(notes.at(-1), ["/code-review's subagent finished without an answer", "error"]);
+  setReviewSubagentRunner();
 
   idle = false;
   await commands.get("simplify").handler("", ctx);
@@ -392,6 +460,12 @@ test("the Skill tool loads Claude Code's built-in commands", async (t) => {
     /^Error: <tool_use_error>\/code-review doesn't take "--output=\/tmp\/x"/u,
   );
   await assert.rejects(claudeSkillTool.execute("4", { skill: "init", args: "now" }, undefined, undefined, ctx), /<tool_use_error>\/init takes no arguments/u);
-  await claudeSkillTool.execute("5", { skill: "code-review", args: "low 12" }, undefined, undefined, ctx);
-  assert.match(sent.at(-1).m.content, /Expanded \/code-review low 12$/u);
+  // code-review runs in a subagent, and Claude gets its answer as Claude Code hands back a forked skill's.
+  const steered = sent.length;
+  const reviews = fakeReviewer(t, '[{"file":"a.ts"}]');
+  const review = await claudeSkillTool.execute("5", { skill: "code-review", args: "low 12" }, undefined, undefined, ctx);
+  assert.equal((review.content[0] as { text: string }).text, 'Skill "code-review" completed (forked execution).\n\nResult:\n[{"file":"a.ts"}]');
+  assert.equal(sent.length, steered, "no instructions are steered into the conversation");
+  assert.equal(reviews[0]!.prompt, "<command-name>/code-review</command-name>\nExpanded /code-review low 12");
+  assert.equal(reviews[0]!.model, "claude-code/claude-opus-5-5");
 });

@@ -249,8 +249,23 @@ and for code-review the level and flags, so nothing is bundled:
   Claude Code sends an unknown command as the typed text, which counts as a
   failure. When one of a command's `!` lines fails (security-review's
   `git log origin/HEAD...` without an origin), the error names that line.
-- Code-review runs as a subagent inside Claude Code, with a generic agent
-  system prompt; in Pi the expanded prompt goes to the main conversation.
+- Code-review runs as a subagent inside Claude Code, and so it does here
+  (`src/claude-code-review.ts`): `runReviewSubagent` gives the expanded prompt
+  to a Pi subagent (`runPiSubagent`, as the `Agent` tool uses) on the session's
+  model and thinking level. Claude Code doesn't show the subagent's answer
+  as it is: its own code turns a findings array into a numbered list, `[]` into
+  "Code review found no issues.", and leaves other text (a `--fix` summary)
+  alone, with no further model call. Only its stream-json result carries
+  that format; the plain json result keeps the raw text. `formatCodeReview`
+  therefore replays the command through `replayClaudeCodeRequest`: the
+  recorder answers the review request with the subagent's text (streamed or
+  not, as asked) and every other request with 400, and the result event is
+  what the user sees. If that fails, the raw text is shown. The typed command
+  posts it as a `code-review` custom message without starting a turn (in
+  print mode it also writes it to stdout, since Pi prints only an assistant
+  reply there). Through the `Skill` tool, Claude Code hands the main session
+  `Skill "code-review" completed (forked execution).\n\nResult:\n` and the raw
+  answer, and `forkedSkillResult` returns the same.
 - The command sends the text as a user message inside a `<skill>` block, which
   Pi shows collapsed, as it does for `/skill:name`. The `Skill` tool delivers
   it as a skill-instructions message, as for other skills. Claude chooses the

@@ -1,5 +1,7 @@
+import { writeSync } from "node:fs";
 import { BorderedLoader, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { workerSettings } from "./claude-cli.ts";
+import { formatCodeReview, runReviewSubagent } from "./claude-code-review.ts";
 import { captureClaudeCodeRequest, claudeCodeModelId, type CaptureInput } from "./claude-prompt.ts";
 import { CLAUDE_CODE_TOOL_NAMES } from "./claude-tools/names.ts";
 import { activePrimaryCwd } from "./claude-tools/state.ts";
@@ -171,6 +173,14 @@ export function commandCaptureInput(ctx: { model?: { id: string }; cwd: string; 
   return { ...(model ? { model } : {}), cwd: ctx.cwd, env: claudeCodeEnv(), signal: ctx.signal };
 }
 
+/** The custom message type a finished /code-review is posted as. */
+export const CODE_REVIEW_MESSAGE = "code-review";
+
+/** A finished review as the conversation keeps it, so Claude can act on it later. */
+export function codeReviewMessage(args: string | undefined, result: string): string {
+  return `Result of /code-review${args?.trim() ? ` ${args.trim()}` : ""}:\n\n${result.trim()}`;
+}
+
 /**
  * The command as a user message. Pi shows a `<skill>` block collapsed, as it does
  * for `/skill:name`, instead of the whole prompt.
@@ -243,7 +253,10 @@ function sameSession(ctx: ExtensionCommandContext, id: string): boolean {
 
 /**
  * Register `/code-review`, `/simplify`, `/security-review` and `/init`. They need
- * Claude Code mode, since Claude Code's prompts call its tools by name.
+ * Claude Code mode, since Claude Code's prompts call its tools by name. code-review
+ * runs as in Claude Code: a subagent reviews, and the findings, as Claude Code
+ * formats them, are posted to the conversation without starting a turn. The others
+ * go to Claude as a user message.
  */
 export function registerClaudeCodeCommands(pi: ExtensionAPI, modeOn: (ctx: ExtensionCommandContext) => boolean): void {
   for (const [name, description] of Object.entries(CLAUDE_CODE_COMMANDS) as Array<[ClaudeCodeCommandName, string]>) {
@@ -259,9 +272,16 @@ export function registerClaudeCodeCommands(pi: ExtensionAPI, modeOn: (ctx: Exten
         // The command isn't part of the running turn, so stopping that turn doesn't drop it.
         // It runs where Claude's tools do: in the worktree, after EnterWorktree.
         const input = commandCaptureInput({ model: ctx.model, cwd: activePrimaryCwd(ctx) });
+        const review = name === "code-review";
+        const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
         let body: string | undefined;
         try {
-          body = await withLoader(ctx, `Claude Code is expanding /${name}…`, (signal) => captureClaudeCodeCommand({ ...input, signal, name, args }));
+          body = await withLoader(ctx, review ? "Reviewing your changes with Claude Code's /code-review…" : `Claude Code is expanding /${name}…`, async (signal) => {
+            const expanded = await captureClaudeCodeCommand({ ...input, signal, name, args });
+            if (!review) return expanded;
+            const report = await runReviewSubagent({ prompt: expanded, cwd: input.cwd, model, effort: ctx.thinkingLevel, signal });
+            return formatCodeReview({ ...input, signal, args, report });
+          });
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           ctx.ui.notify(detail, "error");
@@ -271,14 +291,21 @@ export function registerClaudeCodeCommands(pi: ExtensionAPI, modeOn: (ctx: Exten
           ctx.ui.notify(`/${name} cancelled.`, "info");
           return;
         }
-        // Expanding can take minutes. The user may have moved to another session meanwhile
-        // (Pi's old ctx then throws), or left Claude Code mode.
+        // Expanding (and reviewing) can take minutes. The user may have moved to another
+        // session meanwhile (Pi's old ctx then throws), or left Claude Code mode.
         if (!sameSession(ctx, session)) {
           try {
-            ctx.ui.notify(`/${name} wasn't sent: the session changed while Claude Code expanded it.`, "warning");
+            ctx.ui.notify(`/${name} wasn't sent: the session changed while ${review ? "it ran" : "Claude Code expanded it"}.`, "warning");
           } catch {
             // The old session's UI is gone.
           }
+          return;
+        }
+        if (review) {
+          // As in Claude Code, the findings are the command's output; Claude sees them from the next turn on.
+          pi.sendMessage({ customType: CODE_REVIEW_MESSAGE, content: codeReviewMessage(args, body), display: true, details: { args: args.trim() } }, { triggerTurn: false });
+          // `pi -p` prints only an assistant reply, and Pi sends other stdout writes to stderr.
+          if (ctx.mode === "print") writeSync(1, `${body.trim()}\n`);
           return;
         }
         if (!modeOn(ctx)) {
