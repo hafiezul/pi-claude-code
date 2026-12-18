@@ -18,7 +18,8 @@ This fork adds four things:
 3. **[Prompt cache fixes](#prompt-cache-fixes)**: earlier thinking and tools
    added mid-session no longer break the cache.
 4. **[Claude Code's commands](#claude-codes-commands)**: `/code-review`,
-   `/simplify`, `/security-review` and `/init`, run by Pi.
+   `/simplify`, `/security-review`, `/init`, `/loop`, `/verify`, `/batch`
+   and `/debug` (plus Claude Code's other built-in skills via `Skill`), run by Pi.
 
 ## Install
 
@@ -35,7 +36,7 @@ thinking-level fix is always on for models that support it.
 
 **Check that it works:** run `/claude-code-status` with a Claude model
 selected. It checks that Claude Code is installed and logged in, its version
-against the one this fork was tested with (2.1.348; a newer or older version
+against the one this fork was tested with (2.1.352; a newer or older version
 passes when the prompt capture below reads all its tool definitions), your
 `PI_CLAUDE_CODE_*` settings, that Claude Code mode is on with its tools
 active, that Claude Code's prompt can be read for the current model and
@@ -114,7 +115,7 @@ and tool definitions, without sending that request anywhere (Claude Code talks
 only to a local recorder), and puts them into Pi's requests. Until then, Pi
 refuses the turn and says why.
 
-- **Tools.** Claude gets every built-in tool Claude Code 2.1.348 declares,
+- **Tools.** Claude gets every built-in tool Claude Code 2.1.352 declares,
   with Claude Code's own names, descriptions and schemas, and the same result
   wording. Pi runs every call, so approvals and history work as before.
   `Read`, `Edit`, `Write`, `Bash`, `Glob` and `Grep` replace Pi's `read`,
@@ -123,12 +124,16 @@ refuses the turn and says why.
   deny every call. See [Tools](#tools) for the full list.
 - **System prompt.** Claude Code's own system prompt and environment note come
   first, followed by Pi's.
-- **Instruction files.** On top of Pi's `CLAUDE.md` files: Claude Code's
-  managed policy, `~/.claude/CLAUDE.md`, `~/.claude/rules/`,
-  `.claude/CLAUDE.md`, `.claude/rules/` and `CLAUDE.local.md`, with `@path`
-  imports. When Claude first reads, edits or writes a file in a subfolder,
-  that subfolder's `CLAUDE.md` arrives as a `<system-reminder>`, as it does in
-  Claude Code.
+- **Instruction files, rules & git snapshot.** On top of Pi's `CLAUDE.md` files:
+  Claude Code's managed policy, `~/.claude/CLAUDE.md`, `~/.claude/rules/`,
+  `.claude/CLAUDE.md`, `.claude/rules/`, and `CLAUDE.local.md` (with `@path`
+  imports), plus a one-time, email-free `# gitStatus` snapshot at session start
+  (`PI_CLAUDE_CODE_GIT_STATUS=0` turns it off). When Claude first reads, edits
+  or writes a file in a subfolder, that subfolder's `CLAUDE.md` / `.claude/`
+  instructions and any matching path-scoped `rules/` (`paths:` frontmatter)
+  arrive as a `<system-reminder>`, as they do in Claude Code. Auto-memory
+  (`~/.claude/projects/<slug>/memory/MEMORY.md` and `# Memory` guidance) is
+  **off by default** and loads only when `PI_CLAUDE_CODE_AUTO_MEMORY=1`.
 - **Skills.** Pi's skills list stays. Claude loads a skill with the `Skill`
   tool (Pi's skills and `.claude/skills`), or reads its file with `Read`.
 - **`ultrathink`.** A prompt containing it runs at `xhigh` effort for that
@@ -155,16 +160,17 @@ Pi's tools.
 | Tasks | `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Tasks are saved in the session. `TaskStop` also stops background shells, monitors, agents and workflows. |
 | Scheduling | `CronCreate`, `CronList`, `CronDelete`, `ScheduleWakeup` | Session-only, as in Claude Code. A job fires only while Pi is idle. |
 | Worktrees | `EnterWorktree`, `ExitWorktree` | Worktrees go in `.claude/worktrees/`. |
-| Agents | `Agent`, `ListAgents`, `SendMessage`, `Workflow` | `Agent` runs a Pi subagent (`pi --mode json -p`), with `.claude/agents/*.md` definitions and `isolation: "worktree"`. |
+| Agents | `Agent`, `ListAgents`, `SendMessage`, `Workflow` | `Agent` runs a Pi subagent (`pi --mode json -p`), with built-in `Explore`, `Plan`, `claude-code-guide`, `statusline-setup` and `web-fetch` types, `.claude/agents/*.md` frontmatter (`model`, `effort`, `tools`, `disallowedTools`, `isolation`, `background`) and `isolation: "worktree"`. |
 | Other | `Skill`, `ReportFindings`, `PushNotification` | |
 | Unavailable | `DesignSync` | Declared, but needs claude.ai/design sign-in, so every call returns an error. |
 
 Differences from Claude Code:
 
 - `Agent` with `isolation: "remote"` needs Anthropic's cloud and fails with an
-  error. `SendMessage` continues an agent by running it again with its
-  conversation so far. `Workflow` runs its script in the background but does
-  not orchestrate like Claude Code's workflows.
+  error. Each subagent persists a temporary Pi session file, so `SendMessage`
+  resumes its real structured conversation and `subagent_type: "fork"` forks
+  the parent session's active branch. `Workflow` runs its script in the
+  background but does not orchestrate like Claude Code's workflows.
 - `PushNotification` shows a notice in Pi; it cannot reach your phone.
 - On this extension's provider, Claude Code leaves `Monitor`,
   `PushNotification`, `DesignSync` and `Workflow` out of its request (its
@@ -173,20 +179,30 @@ Differences from Claude Code:
 
 ## Claude Code's commands
 
-With Claude Code mode on, four of Claude Code's built-in commands work in Pi:
+With Claude Code mode on, Claude Code's built-in commands work in Pi:
 
 | Command | What Claude does |
 | - | - |
-| `/code-review [level] [target] [--fix] [--comment]` | Reviews your changes for bugs. `level` is `low`, `medium`, `high`, `xhigh` or `max`; without one, Claude Code picks. `--fix` applies the findings; `--comment` posts them on the pull request. |
+| `/code-review [level] [target] [--fix] [--comment] [--stack] [--include-nits] [--include-pre-existing]` | Reviews your changes for bugs. `level` is `low`, `medium`, `high`, `xhigh` or `max`; without one, Claude Code picks. `--fix` applies the findings; `--comment` posts them on the pull request. |
 | `/simplify [target]` | Reviews your changed code for reuse, simplification and efficiency, then applies the fixes. |
 | `/security-review` | Reviews your branch's changes for security problems. |
 | `/init` | Writes a `CLAUDE.md` for the project. |
+| `/loop [interval] [prompt]` | Runs a prompt or command on a recurring interval (or self-paced with `ScheduleWakeup`). |
+| `/verify` | Exercises your code change end-to-end and reports whether it works. |
+| `/batch <instruction>` | Plans a large change and runs parallel worktree agents. |
+| `/debug [issue]` | Investigates and diagnoses an issue. |
+| `/fast [on\|off]` | Toggles Claude Code fast mode (`speed: "fast"` + `fast-mode-2026-02-01` beta) on supported models. |
+| `/advisor [fable\|opus\|sonnet\|off]` | Enables Anthropic's server-side `advisor_20260301` tool so Claude can consult a stronger model mid-turn. |
+| `/output-style [style]` | Lists or switches output styles (`default`, `Concise`, `Explanatory`, `Learning`, `Proactive`, and `.claude/output-styles/*.md`). |
 
-Claude can also start them itself through the `Skill` tool, for example when
-you ask it to review your changes. It can pass code-review a level, `--fix`,
-`--max-findings` and a target (a PR number, branch or path), and nothing to the
-other three. `--comment` and `ultra` (a review in Anthropic's cloud) are yours
-to type.
+Claude can also start them (plus Claude Code's other built-in skills advertised
+in its environment note, such as `claude-api`, `dataviz`, `run`,
+`run-skill-generator`, `eval-builder`, `claude-approvals` and `doctor`, and
+aliases `review` / `proactive`) through the `Skill` tool. It can pass
+code-review a level, `--fix`, `--max-findings`, `--include-nits`,
+`--include-pre-existing`, `--stack` and a target; `simplify` a target; and
+prompt-taking skills their text. `--comment`, `--post`, `--no-post` and
+`ultra` (a review in Anthropic's cloud) are yours to type.
 
 The prompts are Claude Code's own, so they change with your Claude Code
 version (and with code-review's level and flags). The extension doesn't ship
@@ -224,7 +240,13 @@ Claude Code mode:
 | Variable | Effect |
 | - | - |
 | `PI_CLAUDE_CODE_TOOLS=0` | Turn Claude Code mode off. |
-| `PI_CLAUDE_CODE_CLAUDE_MD=0` | Skip the extra instruction files. |
+| `PI_CLAUDE_CODE_CLAUDE_MD=0` | Skip the extra instruction files and path-scoped rules. |
+| `PI_CLAUDE_CODE_AUTO_MEMORY=1` | Opt in to loading Claude Code's per-project `MEMORY.md` auto-memory index and `# Memory` instructions (off by default). |
+| `PI_CLAUDE_CODE_GIT_STATUS=0` | Skip the one-time session-start `# gitStatus` snapshot. |
+| `PI_CLAUDE_CODE_HOOKS=1` | Opt in to running `PreToolUse` / `PostToolUse` command hooks from `~/.claude/settings.json`, `.claude/settings.json`, and `.claude/settings.local.json`. |
+| `PI_CLAUDE_CODE_FAST_MODE=1` | Start sessions with `/fast` enabled. |
+| `PI_CLAUDE_CODE_ADVISOR` | Start sessions with `/advisor` set (`fable`, `opus`, or `sonnet`). |
+| `PI_CLAUDE_CODE_OUTPUT_STYLE` | Start sessions with `/output-style` set (e.g. `Concise`). |
 | `PI_CLAUDE_CODE_SYSTEM_PROMPT=pi` | Send only Pi's system prompt. |
 | `PI_CLAUDE_CODE_DEFER_TOOLS=0` | Keep all 29 tools active even with codemode or `tool_search`. |
 | `PI_CLAUDE_CODE_EFFORT_TOOL=1` | Add a `change_reasoning` tool so Claude can change its own effort (only on models with per-message effort). |

@@ -133,6 +133,20 @@ test("lets Claude start code-review with its level, flags and a target, and the 
   for (const bad of ["--output=/tmp/x", "-O/tmp/x", "--no-index", "a;b", "$(id)"]) {
     assert.match(skillArguments("code-review", `high ${bad}`).error ?? "", /doesn't take/u, bad);
   }
+  // Claude Code 2.1.352 code-review flags and user-only ultra flags.
+  assert.deepEqual(
+    skillArguments("code-review", "high --include-nits --include-pre-existing --stack main"),
+    { args: "high --include-nits --include-pre-existing --stack main" },
+  );
+  assert.match(skillArguments("code-review", "high --post").error ?? "", /only you can have the findings posted/u);
+  assert.match(skillArguments("code-review", "high --no-post").error ?? "", /only applies to user-started/u);
+  // /simplify accepts an optional target path/branch, rejecting option flags.
+  assert.deepEqual(skillArguments("simplify", "src/claude-mode.ts"), { args: "src/claude-mode.ts" });
+  assert.match(skillArguments("simplify", "--force").error ?? "", /doesn't take/u);
+  // Free-text skills (/loop, /batch, /debug) accept prompts and reject shell-expansion syntax.
+  assert.deepEqual(skillArguments("loop", "5m   check CI"), { args: "5m check CI" });
+  assert.match(skillArguments("loop", "5m !`id`").error ?? "", /shell-expansion/u);
+  assert.match(skillArguments("claude-api", "extra").error ?? "", /takes no arguments/u);
 });
 
 async function fakeClaude(
@@ -432,7 +446,14 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
   assert.deepEqual(complete("high --f").map((item: any) => item.value), ["high --fix"]);
   assert.equal(complete("zzz"), null);
   // One level, and a number after --max-findings.
-  assert.deepEqual(complete("high ").map((item: any) => item.value), ["high --fix", "high --comment", "high --max-findings"]);
+  assert.deepEqual(complete("high ").map((item: any) => item.value), [
+    "high --fix",
+    "high --comment",
+    "high --max-findings",
+    "high --include-nits",
+    "high --include-pre-existing",
+    "high --stack",
+  ]);
   assert.equal(complete("--max-findings "), null);
   assert.equal(commands.get("init").getArgumentCompletions, undefined);
 });
@@ -453,7 +474,13 @@ test("the Skill tool loads Claude Code's built-in commands", async (t) => {
   assert.equal((result.content[0] as { text: string }).text, "Launching skill: security-review");
   assert.equal(sent[0].m.customType, SKILL_INSTRUCTIONS_MESSAGE);
   assert.equal(sent[0].m.content, "<command-name>/security-review</command-name>\nExpanded /security-review");
-  await assert.rejects(claudeSkillTool.execute("2", { skill: "doctor" }, undefined, undefined, ctx), /Unknown skill/u);
+  await assert.rejects(claudeSkillTool.execute("2", { skill: "nonexistent-builtin" }, undefined, undefined, ctx), /Unknown skill/u);
+  // Built-in skills advertised by Claude Code (loop, claude-api, doctor, ...) and aliases expand too.
+  const loopRes = await claudeSkillTool.execute("2b", { skill: "proactive", args: "5m check tests" }, undefined, undefined, ctx);
+  assert.equal((loopRes.content[0] as { text: string }).text, "Launching skill: loop");
+  assert.equal(sent.at(-1).m.content, "<command-name>/loop</command-name>\nExpanded /loop 5m check tests");
+  const apiRes = await claudeSkillTool.execute("2c", { skill: "claude-api" }, undefined, undefined, ctx);
+  assert.equal((apiRes.content[0] as { text: string }).text, "Launching skill: claude-api");
   // Claude's arguments are checked before they reach Claude Code.
   await assert.rejects(
     claudeSkillTool.execute("3", { skill: "/code-review", args: "high --output=/tmp/x" }, undefined, undefined, ctx),

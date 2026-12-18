@@ -14,6 +14,7 @@ export interface DiscoveredClaudeModel {
   supportsEffort?: boolean;
   supportedEffortLevels?: Array<"low" | "medium" | "high" | "xhigh" | "max">;
   supportsAdaptiveThinking?: boolean;
+  supportsThinkingOff?: boolean;
   supportsFastMode?: boolean;
   supportsAutoMode?: boolean;
 }
@@ -27,6 +28,8 @@ const NATIVE_TOOL_CHANGES_BY_ID = new Map<string, boolean>();
 const EFFORT_MESSAGES_BY_ID = new Map<string, boolean>();
 const ADAPTIVE_THINKING_BY_ID = new Map<string, boolean>();
 const DISABLED_THINKING_BY_ID = new Map<string, boolean>();
+const FAST_MODE_BY_ID = new Map<string, boolean>();
+const ADVISOR_MODEL_BY_ALIAS = new Map<string, string>();
 
 const FALLBACK_DISCOVERY: DiscoveredClaudeModel[] = [
   {
@@ -99,7 +102,10 @@ function canonicalModelId(info: DiscoveredClaudeModel): string {
 function fallbackModel(info: DiscoveredClaudeModel, id: string): ClaudeCodeModel {
   const supported = info.supportedEffortLevels;
   const thinkingLevelMap = supported?.length
-    ? (Object.fromEntries(supported.map((level) => [level, level])) as ClaudeCodeModel["thinkingLevelMap"])
+    ? ({
+        ...(info.supportsThinkingOff === false ? { off: null, minimal: null } : {}),
+        ...Object.fromEntries(supported.map((level) => [level, level])),
+      } as ClaudeCodeModel["thinkingLevelMap"])
     : undefined;
   return {
     id,
@@ -135,7 +141,7 @@ function fromBuiltin(info: DiscoveredClaudeModel, id: string, builtin: Model<"an
 }
 
 /** Convert a Claude Code catalog row into Pi's built-in Anthropic naming and pricing. */
-export function modelFromDiscovery(info: DiscoveredClaudeModel): ClaudeCodeModel {
+export function modelFromDiscovery(info: DiscoveredClaudeModel, options: { live?: boolean } = {}): ClaudeCodeModel {
   const id = canonicalModelId(info);
   const builtinId = id === "default" ? withoutContextSuffix(info.resolvedModel || "") : id;
   const builtin = BUILTIN_ANTHROPIC_MODELS[builtinId];
@@ -143,16 +149,28 @@ export function modelFromDiscovery(info: DiscoveredClaudeModel): ClaudeCodeModel
   NATIVE_TOOL_CHANGES_BY_ID.set(id, builtin?.compat?.supportsMidConvoToolChanges === true);
   EFFORT_MESSAGES_BY_ID.set(id, builtin?.compat?.supportsMidConvoEffort === true);
   ADAPTIVE_THINKING_BY_ID.set(id, info.supportsAdaptiveThinking === true);
+  FAST_MODE_BY_ID.set(id, info.supportsFastMode === true);
+  if (options.live) {
+    const aliasKey = withoutContextSuffix(info.value).toLowerCase();
+    if ((aliasKey === "fable" || aliasKey === "opus" || aliasKey === "sonnet") && id !== "default") {
+      ADVISOR_MODEL_BY_ALIAS.set(aliasKey, id);
+    }
+  }
   DISABLED_THINKING_BY_ID.set(
     id,
-    // Pi marks models that reject `thinking.type: disabled` with `off: null`. Unknown
-    // adaptive models are assumed to be newer and therefore unable to disable thinking.
-    builtin ? builtin.thinkingLevelMap?.off !== null : info.supportsAdaptiveThinking !== true,
+    // Honor Claude Code's explicit `supportsThinkingOff` when reported (2.1.352+).
+    // Otherwise Pi marks models that reject `thinking.type: disabled` with `off: null`,
+    // and unknown adaptive models are assumed unable to disable thinking.
+    typeof info.supportsThinkingOff === "boolean"
+      ? info.supportsThinkingOff
+      : builtin
+        ? builtin.thinkingLevelMap?.off !== null
+        : info.supportsAdaptiveThinking !== true,
   );
   return builtin ? fromBuiltin(info, id, builtin) : fallbackModel(info, id);
 }
 
-export const CLAUDE_CODE_MODELS: ClaudeCodeModel[] = FALLBACK_DISCOVERY.map(modelFromDiscovery);
+export const CLAUDE_CODE_MODELS: ClaudeCodeModel[] = FALLBACK_DISCOVERY.map((info) => modelFromDiscovery(info));
 
 export function nativeModel(model: string): string {
   const direct = NATIVE_ROUTE_BY_ID.get(model);
@@ -200,6 +218,23 @@ export function supportsEffortMessages(model: string): boolean {
     EFFORT_MESSAGES_BY_ID.get(canonical) ??
     BUILTIN_ANTHROPIC_MODELS[canonical]?.compat?.supportsMidConvoEffort === true
   );
+}
+
+/** Whether Claude Code reports fast mode (`speed: "fast"`) support for this model. */
+export function supportsFastMode(model: string): boolean {
+  const canonical = canonicalRoute(model);
+  return FAST_MODE_BY_ID.get(model) ?? FAST_MODE_BY_ID.get(canonical) ?? false;
+}
+
+const DEFAULT_ADVISOR_MODELS: Record<"fable" | "opus" | "sonnet", string> = {
+  fable: "claude-fable-5-2",
+  opus: "claude-opus-5-5",
+  sonnet: "claude-sonnet-5-5",
+};
+
+/** Resolve an advisor alias (`fable`, `opus`, `sonnet`) to a concrete Claude model id. */
+export function resolveAdvisorModelId(alias: "fable" | "opus" | "sonnet"): string {
+  return ADVISOR_MODEL_BY_ALIAS.get(alias) ?? DEFAULT_ADVISOR_MODELS[alias];
 }
 
 export function modelForDiscoveredRoute(route: string, label?: string): ClaudeCodeModel | undefined {

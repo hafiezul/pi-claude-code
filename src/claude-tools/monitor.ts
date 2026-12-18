@@ -202,12 +202,15 @@ export const claudeMonitorTool = defineTool({
           queueEvent(placeholder);
         }
       });
+      let wsErrored = false;
       ws.addEventListener("error", () => {
+        wsErrored = true;
         outStream.write("[websocket error]\n");
       });
       ws.addEventListener("close", (event: CloseEvent) => {
+        const abnormal = wsErrored || (event.code !== 1000 && event.code !== 1005);
         endMonitor(
-          "completed",
+          abnormal ? "failed" : "completed",
           `Monitor "${params.description}" stream ended (close code ${event.code})`,
           true,
         );

@@ -26,6 +26,7 @@ const reportFindingsParameters = Type.Object(
           failure_scenario: Type.String({ description: "Concrete inputs/state → wrong output/crash" }),
           category: Type.Optional(Type.String({ maxLength: 40 })),
           severity: Type.Optional(Type.Union([Type.Literal("important"), Type.Literal("pre_existing"), Type.Literal("nit")])),
+          branch: Type.Optional(Type.String({ description: "Set ONLY when the review instructions ask for it" })),
           verdict: Type.Optional(Type.Union([Type.Literal("CONFIRMED"), Type.Literal("PLAUSIBLE")])),
           outcome: Type.Optional(Type.Union([Type.Literal("fixed"), Type.Literal("skipped"), Type.Literal("no_change_needed")])),
         },

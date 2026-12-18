@@ -97,7 +97,7 @@ export function createClaudeCodeProvider() {
     },
     models: CLAUDE_CODE_MODELS,
     async fetchModels({ signal }) {
-      const models = (await discoverClaudeModels(claudeCodeEnv(), signal)).map(modelFromDiscovery);
+      const models = (await discoverClaudeModels(claudeCodeEnv(), signal)).map((info) => modelFromDiscovery(info, { live: true }));
       discoveredIds = new Set(models.map((model) => model.id));
       return models;
     },

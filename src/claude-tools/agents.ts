@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,10 +9,11 @@ import { defineTool, parseFrontmatter, stripFrontmatter, type ExtensionToolConte
 import { Type } from "typebox";
 import { killProcessTree } from "../claude-cli.ts";
 import { claudeConfigDir } from "../claude-md.ts";
-import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
+import { CLAUDE_CODE_TOOL_DESCRIPTIONS, CLAUDE_CODE_TOOL_REGISTRY, isKnownClaudeCodeToolName } from "./names.ts";
 import {
   activePrimaryCwd,
   emitTaskNotification,
+  ensureSubagentSessionPath,
   ensureTaskOutputPath,
   generateTaskId,
   getSessionState,
@@ -23,6 +24,9 @@ const execFileAsync = promisify(execFile);
 
 /** The report of a subagent that ended without any text. */
 export const NO_SUBAGENT_OUTPUT = "(no output)";
+
+/** Env var passed to a Pi subagent when an agent definition specifies an explicit tool allowlist. */
+export const SUBAGENT_TOOLS_ENV = "PI_CLAUDE_CODE_SUBAGENT_TOOLS";
 
 const HAND_BACK_HEADER =
   "[Subagent hand-back] The text below is the final report of a subagent this session delegated to. " +
@@ -101,14 +105,74 @@ function resolvePiInvocation(args: string[]): { command: string; args: string[] 
   return { command: "pi", args };
 }
 
-interface AgentDefinition {
+export interface AgentDefinition {
   systemPrompt?: string;
   model?: string;
+  effort?: "low" | "medium" | "high" | "xhigh" | "max";
   tools?: string[];
+  disallowedTools?: string[];
+  isolation?: "worktree";
+  background?: boolean;
 }
 
-async function loadAgentDefinition(subagentType: string | undefined, cwd: string): Promise<AgentDefinition> {
-  if (!subagentType || subagentType === "general-purpose" || subagentType === "fork") return {};
+const READ_ONLY_DISALLOWED = ["Edit", "Write", "NotebookEdit", "Agent"];
+
+/** Built-in subagent definitions matching Claude Code's advertised agent types. */
+const BUILTIN_AGENT_DEFINITIONS: Record<string, AgentDefinition> = {
+  Explore: {
+    disallowedTools: READ_ONLY_DISALLOWED,
+    systemPrompt:
+      "You are Claude Code's read-only Explore agent. Search and read files to locate code and answer the question concisely with exact file paths and line numbers. Do not edit files or spawn subagents.",
+  },
+  Plan: {
+    disallowedTools: READ_ONLY_DISALLOWED,
+    systemPrompt:
+      "You are Claude Code's read-only Plan agent (software architect). Inspect the codebase and return a clear, step-by-step implementation plan naming critical files, interfaces, and architectural trade-offs. Do not edit files or spawn subagents.",
+  },
+  "claude-code-guide": {
+    tools: ["Glob", "Grep", "Read", "WebFetch", "WebSearch"],
+  },
+  "statusline-setup": {
+    model: "sonnet",
+    tools: ["Read", "Edit"],
+  },
+  "web-fetch": {
+    model: "haiku",
+    tools: ["WebFetch", "Read"],
+  },
+};
+
+function parseToolList(value: unknown): string[] | undefined {
+  if (Array.isArray(value)) {
+    const items = value.map((v) => String(v).trim()).filter(Boolean);
+    return items.length && !items.includes("*") ? items : undefined;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed === "*") return undefined;
+    const items = trimmed.split(",").map((s) => s.trim()).filter(Boolean);
+    return items.length && !items.includes("*") ? items : undefined;
+  }
+  return undefined;
+}
+
+const VALID_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+
+/** Expand disallowed Claude Code tools to also exclude their Pi counterparts. */
+export function expandDisallowedTools(names: readonly string[]): string[] {
+  const result = new Set<string>();
+  for (const name of names) {
+    result.add(name);
+    if (isKnownClaudeCodeToolName(name)) {
+      const piName = CLAUDE_CODE_TOOL_REGISTRY[name].replacesPiTool;
+      if (piName) result.add(piName);
+    }
+  }
+  return [...result];
+}
+
+export async function loadAgentDefinition(subagentType: string | undefined, cwd: string): Promise<AgentDefinition> {
+  if (!subagentType || subagentType === "general-purpose" || subagentType === "claude" || subagentType === "fork") return {};
   const candidates = [
     join(cwd, ".claude", "agents", `${subagentType}.md`),
     join(claudeConfigDir(), "agents", `${subagentType}.md`),
@@ -116,20 +180,39 @@ async function loadAgentDefinition(subagentType: string | undefined, cwd: string
   for (const file of candidates) {
     if (!(await stat(file).catch(() => undefined))) continue;
     const raw = await readFile(file, "utf8");
-    const { frontmatter } = parseFrontmatter<{ model?: string; tools?: string | string[] }>(raw);
+    const { frontmatter } = parseFrontmatter<{
+      model?: string;
+      effort?: string;
+      tools?: string | string[];
+      disallowedTools?: string | string[];
+      disallowed_tools?: string | string[];
+      isolation?: string;
+      background?: boolean;
+    }>(raw);
     const body = stripFrontmatter(raw).trim();
-    const tools = Array.isArray(frontmatter.tools)
-      ? frontmatter.tools
-      : typeof frontmatter.tools === "string"
-        ? frontmatter.tools.split(",").map((s) => s.trim()).filter(Boolean)
+    const tools = parseToolList(frontmatter.tools);
+    const disallowedTools = parseToolList(frontmatter.disallowedTools ?? frontmatter.disallowed_tools);
+    const model =
+      typeof frontmatter.model === "string" && frontmatter.model.trim() && frontmatter.model.trim().toLowerCase() !== "inherit"
+        ? frontmatter.model.trim()
         : undefined;
+    const effort =
+      typeof frontmatter.effort === "string" && VALID_EFFORTS.has(frontmatter.effort.trim().toLowerCase())
+        ? (frontmatter.effort.trim().toLowerCase() as AgentDefinition["effort"])
+        : undefined;
+    const isolation = frontmatter.isolation === "worktree" ? "worktree" : undefined;
+    const background = typeof frontmatter.background === "boolean" ? frontmatter.background : undefined;
     return {
       ...(body ? { systemPrompt: body } : {}),
-      ...(typeof frontmatter.model === "string" ? { model: frontmatter.model } : {}),
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
       ...(tools?.length ? { tools } : {}),
+      ...(disallowedTools?.length ? { disallowedTools } : {}),
+      ...(isolation ? { isolation } : {}),
+      ...(background !== undefined ? { background } : {}),
     };
   }
-  return {};
+  return BUILTIN_AGENT_DEFINITIONS[subagentType] ?? {};
 }
 
 function resolveAgentModel(
@@ -160,6 +243,103 @@ export function formatSubagentHandback(report: string, agentId: string, stats: {
   );
 }
 
+interface SessionEntryLike {
+  type?: string;
+  id?: string;
+  parentId?: string | null;
+  message?: {
+    role?: string;
+    toolCallId?: string;
+    content?: Array<{ type?: string; id?: string }>;
+  };
+  [key: string]: unknown;
+}
+
+/**
+ * Write a forked Pi JSONL session file containing the parent session's active
+ * branch up to the last completed turn (stripping any trailing in-flight
+ * assistant message with unanswered tool calls so the forked agent never sends
+ * an orphaned `tool_use` block to Anthropic). Returns `true` if written.
+ */
+export async function writeForkedSessionFile(
+  ctx: Partial<ExtensionToolContext>,
+  targetCwd: string,
+  destinationPath: string,
+): Promise<boolean> {
+  const sm = ctx.sessionManager as
+    | {
+        getBranch?: () => SessionEntryLike[];
+        getHeader?: () => { version?: number } | null;
+        getSessionFile?: () => string | undefined;
+      }
+    | undefined;
+  if (!sm?.getBranch) return false;
+  let branch: SessionEntryLike[];
+  try {
+    branch = sm.getBranch();
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(branch) || branch.length === 0) return false;
+
+  // Trim any trailing incomplete tool-call batch (the in-flight Agent toolCall itself).
+  const retained = [...branch];
+  while (retained.length > 0) {
+    const last = retained.at(-1)!;
+    if (last.type === "message" && last.message?.role === "assistant") {
+      const toolCalls = (last.message.content ?? []).filter((b) => b.type === "toolCall");
+      if (toolCalls.length > 0) {
+        retained.pop();
+        continue;
+      }
+    }
+    break;
+  }
+
+  // Also ensure if the branch ends in toolResult(s), every toolCall in the preceding assistant
+  // message has a matching toolResult; otherwise drop the incomplete batch.
+  let trailingResults = new Set<string>();
+  let idx = retained.length - 1;
+  while (idx >= 0 && retained[idx]!.type === "message" && retained[idx]!.message?.role === "toolResult") {
+    const id = retained[idx]!.message?.toolCallId;
+    if (id) trailingResults.add(id);
+    idx--;
+  }
+  if (idx >= 0 && trailingResults.size > 0 && retained[idx]!.type === "message" && retained[idx]!.message?.role === "assistant") {
+    const callIds = (retained[idx]!.message?.content ?? [])
+      .filter((b) => b.type === "toolCall" && typeof b.id === "string")
+      .map((b) => b.id!);
+    if (callIds.some((id) => !trailingResults.has(id))) {
+      retained.splice(idx);
+    }
+  }
+
+  const parentVersion = sm.getHeader?.()?.version ?? 3;
+  const parentSession = sm.getSessionFile?.();
+  const header = {
+    type: "session",
+    version: parentVersion,
+    id: randomUUID(),
+    timestamp: new Date().toISOString(),
+    cwd: targetCwd,
+    ...(parentSession ? { parentSession } : {}),
+  };
+
+  // Re-chain parentId cleanly across retained non-label entries.
+  const lines: string[] = [JSON.stringify(header)];
+  let prevId: string | null = null;
+  for (const raw of retained) {
+    if (!raw || raw.type === "session" || raw.type === "label") continue;
+    const copy = structuredClone(raw);
+    copy.parentId = prevId;
+    if (typeof copy.id === "string") prevId = copy.id;
+    lines.push(JSON.stringify(copy));
+  }
+
+  await writeFile(destinationPath, `${lines.join("\n")}\n`, "utf8");
+  return true;
+}
+
 export async function runPiSubagent(input: {
   prompt: string;
   cwd: string;
@@ -167,16 +347,27 @@ export async function runPiSubagent(input: {
   effort?: string;
   systemPrompt?: string;
   tools?: string[];
+  disallowedTools?: string[];
+  sessionFile?: string;
   outputFile?: string;
   signal?: AbortSignal;
   onSpawn?: (stop: () => void) => void;
 }): Promise<{ report: string; tokens: number; toolUses: number; durationMs: number; exitCode: number }> {
   const startedAt = Date.now();
   let promptDir: string | undefined;
-  const args = ["--mode", "json", "-p", "--no-session"];
+  const args = ["--mode", "json", "-p", ...(input.sessionFile ? ["--session", input.sessionFile] : ["--no-session"])];
   if (input.model) args.push("--model", input.model);
   if (input.effort) args.push("--thinking", input.effort);
-  if (input.tools?.length) args.push("--tools", input.tools.join(","));
+  const childEnv: Record<string, string | undefined> = { ...process.env };
+  if (input.tools?.length) {
+    args.push("--tools", input.tools.join(","));
+    childEnv[SUBAGENT_TOOLS_ENV] = input.tools.join(",");
+  } else {
+    delete childEnv[SUBAGENT_TOOLS_ENV];
+  }
+  if (input.disallowedTools?.length) {
+    args.push("--exclude-tools", expandDisallowedTools(input.disallowedTools).join(","));
+  }
   if (input.systemPrompt) {
     promptDir = await mkdtemp(join(tmpdir(), "pi-cc-agent-"));
     const sysPath = join(promptDir, "agent.md");
@@ -191,7 +382,7 @@ export async function runPiSubagent(input: {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(invocation.command, invocation.args, {
       cwd: input.cwd,
-      env: process.env,
+      env: childEnv,
       detached: process.platform !== "win32",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
@@ -319,9 +510,15 @@ export const claudeAgentTool = defineTool({
 
     let agentCwd = baseCwd;
     let wt: { path: string; branch: string } | undefined;
-    if (params.isolation === "worktree") {
+    const isolation = params.isolation ?? def.isolation;
+    if (isolation === "worktree") {
       wt = await createAgentWorktree(baseCwd, agentId);
       agentCwd = wt.path;
+    }
+
+    const sessionFile = await ensureSubagentSessionPath(ctx, agentId);
+    if (subagentType === "fork") {
+      await writeForkedSessionFile(ctx, agentCwd, sessionFile).catch(() => undefined);
     }
 
     const name = params.description.trim().toLowerCase().replace(/[^a-z0-9]+/gu, "-").replace(/^-|-$/gu, "").slice(0, 32) || agentId;
@@ -331,13 +528,15 @@ export const claudeAgentTool = defineTool({
       description: params.description,
       subagentType,
       cwd: agentCwd,
+      sessionFile,
       ...(wt ? { worktreePath: wt.path, worktreeBranch: wt.branch } : {}),
       status: "running",
       history: [{ role: "user", text: params.prompt }],
     };
     state.agents.set(agentId, record);
 
-    const runInBackground = params.run_in_background ?? true;
+    const runInBackground = params.run_in_background ?? def.background ?? true;
+    const effort = params.effort ?? def.effort;
 
     if (!runInBackground) {
       try {
@@ -345,9 +544,11 @@ export const claudeAgentTool = defineTool({
           prompt: params.prompt,
           cwd: agentCwd,
           model,
-          effort: params.effort,
+          effort,
           systemPrompt: def.systemPrompt,
           tools: def.tools,
+          disallowedTools: def.disallowedTools,
+          sessionFile,
           signal,
           onSpawn: (stop) => (record.stop = stop),
         });
@@ -388,9 +589,11 @@ export const claudeAgentTool = defineTool({
       prompt: params.prompt,
       cwd: agentCwd,
       model,
-      effort: params.effort,
+      effort,
       systemPrompt: def.systemPrompt,
       tools: def.tools,
+      disallowedTools: def.disallowedTools,
+      sessionFile,
       outputFile,
       onSpawn: (stop) => {
         stopChild = stop;
@@ -485,10 +688,13 @@ export const claudeSendMessageTool = defineTool({
       throw new Error(`<tool_use_error>Agent "${target.name}" (${target.id}) is currently running. Wait for its completion notification before sending a follow-up.</tool_use_error>`);
     }
 
+    const hasSessionFile = !!target.sessionFile && !!(await stat(target.sessionFile).catch(() => undefined));
     const transcript = target.history
       .map((turn) => `${turn.role === "user" ? "User" : "Assistant"}:\n${turn.text}`)
       .join("\n\n");
-    const continuationPrompt = `Previous conversation context:\n${transcript}\n\nFollow-up message:\n${params.message}`;
+    const continuationPrompt = hasSessionFile
+      ? params.message
+      : `Previous conversation context:\n${transcript}\n\nFollow-up message:\n${params.message}`;
 
     target.status = "running";
     target.history.push({ role: "user", text: params.message });
@@ -497,6 +703,7 @@ export const claudeSendMessageTool = defineTool({
         prompt: continuationPrompt,
         cwd: target.cwd,
         model: resolveAgentModel(undefined, ctx),
+        ...(hasSessionFile ? { sessionFile: target.sessionFile } : {}),
         signal,
         onSpawn: (stop) => (target.stop = stop),
       });

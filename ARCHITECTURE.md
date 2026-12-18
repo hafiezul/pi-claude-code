@@ -217,11 +217,39 @@ When the current tools include them, the provider:
 The model's call comes back to Pi exactly like a call to one of Pi's MCP tools,
 and nothing is renamed in the relay.
 
+### Session toggles, hooks, instructions & subagents
+
+- `src/claude-session-options.ts` registers `/fast`, `/advisor` and
+  `/output-style`, persisted per session branch (`claude-code-options` entry)
+  and re-hydrated on `session_start` / `session_tree`. Fast mode sets
+  `speed: "fast"` + `fast-mode-2026-02-01`; advisor adds Anthropic's
+  server-side `advisor_20260301` tool + `advisor-tool-2026-03-01` (with
+  `AnthropicCapture` handling `server_tool_use` / `advisor_tool_result` SSE
+  blocks for replay); output styles load custom `.claude/output-styles/*.md`
+  files or capture built-in style blocks on demand from the local `claude`.
+- `src/claude-md.ts` loads launch instruction files, subfolder `CLAUDE.md` /
+  `.claude/` rules, lazy path-scoped `rules/` (`paths:` YAML frontmatter),
+  a one-time email-free `# gitStatus` snapshot (`PI_CLAUDE_CODE_GIT_STATUS=0`
+  disables it), and strictly opt-in auto-memory (`MEMORY.md` + `# Memory`,
+  off unless `PI_CLAUDE_CODE_AUTO_MEMORY=1`).
+- `src/claude-hooks.ts` implements an opt-in (`PI_CLAUDE_CODE_HOOKS=1`)
+  bridge for `PreToolUse` / `PostToolUse` command hooks in
+  `~/.claude/settings.json`, `.claude/settings.json` and
+  `.claude/settings.local.json` using Claude Code's JSON stdin/stdout protocol.
+- `src/claude-tools/agents.ts` includes Claude Code's built-in agent types
+  (`Explore`, `Plan`, `claude-code-guide`, `statusline-setup`, `web-fetch`),
+  enforces `tools:` / `disallowedTools:` frontmatter via `--tools` /
+  `--exclude-tools`, persists each subagent in a temporary Pi session JSONL
+  file so `SendMessage` resumes structured history, and forks the parent
+  branch (stripping any in-flight unanswered `toolCall`) for
+  `subagent_type: "fork"`.
+
 ### Claude Code's commands
 
 `src/claude-commands.ts` registers `/code-review`, `/simplify`,
-`/security-review` and `/init`, and the `Skill` tool falls back to the same
-list. Their prompts are Claude Code's and depend on its version, the model,
+`/security-review`, `/init`, `/loop`, `/verify`, `/batch` and `/debug`,
+and the `Skill` tool also resolves Claude Code's other built-in skills
+advertised in `# Environment` (plus aliases `review` and `proactive`). Their prompts are Claude Code's and depend on its version, the model,
 and for code-review the level and flags, so nothing is bundled:
 
 - `captureClaudeCodeCommand` runs `claude -p "/code-review high --fix"`

@@ -72,6 +72,7 @@ export interface SubagentRecord {
   description: string;
   subagentType: string;
   cwd: string;
+  sessionFile?: string;
   worktreePath?: string;
   worktreeBranch?: string;
   status: "running" | "completed" | "failed" | "stopped";
@@ -180,14 +181,24 @@ export function generateTaskId(prefix = "b"): string {
   return id;
 }
 
-export async function ensureTaskOutputPath(ctx: Partial<ExtensionContext>, taskId: string): Promise<string> {
+export async function ensureTaskDir(ctx: Partial<ExtensionContext>): Promise<string> {
   const state = getSessionState(ctx);
   if (!state.taskDir) {
     const key = sessionKey(ctx).replace(/[^a-zA-Z0-9_-]/gu, "_").slice(0, 48);
     state.taskDir = join(tmpdir(), "pi-claude-code-tasks", key);
   }
   await mkdir(state.taskDir, { recursive: true });
-  return join(state.taskDir, `${taskId}.output`);
+  return state.taskDir;
+}
+
+export async function ensureTaskOutputPath(ctx: Partial<ExtensionContext>, taskId: string): Promise<string> {
+  const dir = await ensureTaskDir(ctx);
+  return join(dir, `${taskId}.output`);
+}
+
+export async function ensureSubagentSessionPath(ctx: Partial<ExtensionContext>, agentId: string): Promise<string> {
+  const dir = await ensureTaskDir(ctx);
+  return join(dir, `${agentId}.session.jsonl`);
 }
 
 export function formatTaskNotification(input: {

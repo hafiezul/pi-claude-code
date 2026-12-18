@@ -4,6 +4,7 @@ import {
   CLAUDE_CODE_MODELS,
   modelFromDiscovery,
   nativeModel,
+  supportsDisabledThinking,
   supportsNativeToolChanges,
 } from "../src/model-catalog.ts";
 
@@ -59,4 +60,29 @@ test("maps discovered aliases to stable canonical Pi model ids", () => {
   });
   assert.equal(future.id, "claude-future-1");
   assert.equal(future.cost.input, 0);
+
+  // Explicit supportsThinkingOff from Claude Code 2.1.352+ overrides the adaptive-thinking heuristic.
+  const adaptiveWithOff = modelFromDiscovery({
+    value: "claude-future-off",
+    resolvedModel: "claude-future-off",
+    displayName: "Future Off",
+    description: "Adaptive model that still accepts thinking disabled",
+    supportsAdaptiveThinking: true,
+    supportsThinkingOff: true,
+    supportedEffortLevels: ["low", "medium", "high"],
+  });
+  assert.equal(supportsDisabledThinking(adaptiveWithOff.id), true);
+  assert.equal(adaptiveWithOff.thinkingLevelMap?.off, undefined);
+
+  const adaptiveNoOff = modelFromDiscovery({
+    value: "claude-future-no-off",
+    resolvedModel: "claude-future-no-off",
+    displayName: "Future No Off",
+    description: "Adaptive model that rejects thinking disabled",
+    supportsAdaptiveThinking: true,
+    supportsThinkingOff: false,
+    supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+  });
+  assert.equal(supportsDisabledThinking(adaptiveNoOff.id), false);
+  assert.equal(adaptiveNoOff.thinkingLevelMap?.off, null);
 });

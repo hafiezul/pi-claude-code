@@ -19,50 +19,138 @@ import { claudeCodeEnv } from "./provider.ts";
  * tool call. Nothing reaches Anthropic.
  */
 export const CLAUDE_CODE_COMMANDS = {
-  "code-review": "Review your changes for bugs with Claude Code's /code-review (optional level, target, --fix)",
-  simplify: "Clean up your changed code with Claude Code's /simplify",
+  "code-review":
+    "Review your changes for bugs with Claude Code's /code-review (optional level, target, --fix, --stack, --include-nits, --include-pre-existing)",
+  simplify: "Clean up your changed code with Claude Code's /simplify (optional target)",
   "security-review": "Review your branch's changes for security problems with Claude Code's /security-review",
   init: "Write a CLAUDE.md for this project with Claude Code's /init",
+  loop: "Run a prompt or command on a recurring interval with Claude Code's /loop (e.g. /loop 5m check CI)",
+  verify: "Verify your code change end-to-end with Claude Code's /verify",
+  batch: "Plan and run a large-scale change across parallel worktree agents with Claude Code's /batch",
+  debug: "Investigate and diagnose an issue with Claude Code's /debug",
 } as const;
 
 export type ClaudeCodeCommandName = keyof typeof CLAUDE_CODE_COMMANDS;
+
+/**
+ * Additional built-in Claude Code skills advertised in Claude Code's environment
+ * note. They are callable through the Skill tool without crowding Pi's slash
+ * command menu.
+ */
+export const CLAUDE_CODE_EXTRA_SKILLS = [
+  "dataviz",
+  "claude-api",
+  "run",
+  "run-skill-generator",
+  "eval-builder",
+  "claude-approvals",
+  "doctor",
+  "fewer-permission-prompts",
+  "update-config",
+  "plugin-authoring",
+  "schedule",
+] as const;
+
+export type ClaudeCodeSkillName = ClaudeCodeCommandName | (typeof CLAUDE_CODE_EXTRA_SKILLS)[number];
+
+/** Built-in aliases Claude Code accepts for its commands/skills. */
+const SKILL_ALIASES: Record<string, ClaudeCodeSkillName> = {
+  review: "code-review",
+  proactive: "loop",
+};
+
+const EXTRA_SKILL_SET = new Set<string>(CLAUDE_CODE_EXTRA_SKILLS);
 
 export function isClaudeCodeCommandName(name: string): name is ClaudeCodeCommandName {
   return Object.hasOwn(CLAUDE_CODE_COMMANDS, name);
 }
 
+/** Resolve a Claude Code built-in command, skill, or alias name. */
+export function resolveClaudeCodeSkillName(name: string): ClaudeCodeSkillName | undefined {
+  const clean = name.trim().replace(/^\//u, "");
+  const canonical = SKILL_ALIASES[clean] ?? clean;
+  if (isClaudeCodeCommandName(canonical) || EXTRA_SKILL_SET.has(canonical)) {
+    return canonical as ClaudeCodeSkillName;
+  }
+  return undefined;
+}
+
 const CODE_REVIEW_LEVELS = ["low", "medium", "high", "xhigh", "max"];
-const CODE_REVIEW_FLAGS = ["--fix", "--comment", "--max-findings"];
+const CODE_REVIEW_FLAGS = [
+  "--fix",
+  "--comment",
+  "--max-findings",
+  "--include-nits",
+  "--include-pre-existing",
+  "--stack",
+];
 /**
  * What Claude can't ask for on its own, only the user: `ultra` starts a review in
- * Anthropic's cloud, and `--comment` posts on the pull request as the user.
+ * Anthropic's cloud, and `--comment` / `--post` post on the pull request as the user.
  */
 const USER_ONLY_ARGUMENTS: Record<string, string> = {
   ultra: "Claude can't start a cloud review",
   "--comment": "only you can have the findings posted on the pull request; type /code-review --comment",
+  "--post": "only you can have the findings posted on the pull request; type /code-review ultra --post",
+  "--no-post": "only applies to user-started /code-review ultra runs",
 };
+
+/** Built-in skills that accept a free-text prompt/question argument. */
+const FREE_TEXT_ARG_SKILLS = new Set<ClaudeCodeSkillName>([
+  "loop",
+  "batch",
+  "debug",
+  "eval-builder",
+  "claude-approvals",
+  "doctor",
+]);
+
+const TARGET_TOKEN = /^[\w#][\w#./@+-]*$/u;
 
 /**
  * The arguments Claude may pass when it starts a command with the Skill tool.
  * Claude chooses them, and they go into Claude Code's command line, where a
- * command's `!` lines may use them, so only code-review's level, flags and a
- * plain target (a PR number, branch or path that can't read as an option) pass.
+ * command's `!` lines may use them, so code-review and simplify only pass
+ * safe levels, flags and plain targets, prompt skills reject shell-expansion
+ * patterns, and no-argument skills accept nothing.
  * Returns an error message, or the arguments.
  */
-export function skillArguments(name: ClaudeCodeCommandName, args: string | undefined): { args?: string; error?: string } {
-  const words = (args ?? "").trim().split(/\s+/u).filter(Boolean);
-  if (!words.length) return {};
-  if (name !== "code-review") return { error: `/${name} takes no arguments` };
-  for (const [index, word] of words.entries()) {
-    const userOnly = USER_ONLY_ARGUMENTS[word.toLowerCase()];
-    if (userOnly) return { error: `/code-review doesn't take "${word}" here: ${userOnly}` };
-    if (word === "--max-findings" && !/^(?:\d+|all|default)$/u.test(words[index + 1] ?? "")) {
-      return { error: "/code-review's --max-findings needs a number, all or default after it" };
+export function skillArguments(name: ClaudeCodeSkillName, args: string | undefined): { args?: string; error?: string } {
+  const trimmed = (args ?? "").trim();
+  if (!trimmed) return {};
+  if (name === "code-review") {
+    const words = trimmed.split(/\s+/u).filter(Boolean);
+    for (const [index, word] of words.entries()) {
+      const userOnly = USER_ONLY_ARGUMENTS[word.toLowerCase()];
+      if (userOnly) return { error: `/code-review doesn't take "${word}" here: ${userOnly}` };
+      if (word === "--max-findings" && !/^(?:\d+|all|default)$/u.test(words[index + 1] ?? "")) {
+        return { error: "/code-review's --max-findings needs a number, all or default after it" };
+      }
+      const ok = CODE_REVIEW_LEVELS.includes(word) || CODE_REVIEW_FLAGS.includes(word) || TARGET_TOKEN.test(word);
+      if (!ok) {
+        return {
+          error: `/code-review doesn't take "${word}" here: use a level (${CODE_REVIEW_LEVELS.join(", ")}), --fix, --max-findings, --include-nits, --include-pre-existing, --stack or a PR number, branch or path`,
+        };
+      }
     }
-    const ok = CODE_REVIEW_LEVELS.includes(word) || CODE_REVIEW_FLAGS.includes(word) || /^[\w#][\w#./@+-]*$/u.test(word);
-    if (!ok) return { error: `/code-review doesn't take "${word}" here: use a level (${CODE_REVIEW_LEVELS.join(", ")}), --fix, --max-findings or a PR number, branch or path` };
+    return { args: words.join(" ") };
   }
-  return { args: words.join(" ") };
+  if (name === "simplify") {
+    const words = trimmed.split(/\s+/u).filter(Boolean);
+    for (const word of words) {
+      if (!TARGET_TOKEN.test(word)) {
+        return { error: `/simplify doesn't take "${word}" here: pass a plain path, branch, or target` };
+      }
+    }
+    return { args: words.join(" ") };
+  }
+  if (FREE_TEXT_ARG_SKILLS.has(name)) {
+    if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(trimmed) || trimmed.includes("!`")) {
+      return { error: `/${name} arguments cannot contain control characters or shell-expansion syntax` };
+    }
+    return { args: trimmed.replace(/\s+/gu, " ") };
+  }
+  return { error: `/${name} takes no arguments` };
 }
 
 const OPEN_REMINDER = "<system-reminder>";
@@ -137,7 +225,7 @@ export function commandSettings(): Record<string, unknown> {
 }
 
 /** Ask the local Claude Code to expand `/name args`, without sending anything to Anthropic. */
-export async function captureClaudeCodeCommand(input: CaptureInput & { name: ClaudeCodeCommandName; args?: string }): Promise<string> {
+export async function captureClaudeCodeCommand(input: CaptureInput & { name: ClaudeCodeSkillName; args?: string }): Promise<string> {
   const { name, args, ...capture } = input;
   const typed = `/${name}${args?.trim() ? ` ${args.trim()}` : ""}`;
   try {
@@ -160,7 +248,7 @@ export async function captureClaudeCodeCommand(input: CaptureInput & { name: Cla
  * in a repository without an origin, say), an error that names it, ahead of
  * the warnings Claude Code prints first.
  */
-function shellLineFailure(name: ClaudeCodeCommandName, error: unknown): Error | undefined {
+function shellLineFailure(name: ClaudeCodeSkillName, error: unknown): Error | undefined {
   const message = error instanceof Error ? error.message : String(error);
   const failed = /Shell command failed for pattern "!`([^`]+)`":\s*(?:\[stderr\]\s*)?([^\n]*)/u.exec(message);
   if (!failed) return undefined;
@@ -185,7 +273,7 @@ export function codeReviewMessage(args: string | undefined, result: string): str
  * The command as a user message. Pi shows a `<skill>` block collapsed, as it does
  * for `/skill:name`, instead of the whole prompt.
  */
-export function commandMessage(name: ClaudeCodeCommandName, body: string): string {
+export function commandMessage(name: ClaudeCodeSkillName, body: string): string {
   // A diff may hold `</skill>`, which would end the block early and show it whole.
   const safe = body.replaceAll("</skill>", "<\\/skill>");
   return `<skill name="${name}" location="Claude Code">\n${safe}\n</skill>`;

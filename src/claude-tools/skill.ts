@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { defineTool, stripFrontmatter, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { forkedSkillResult, runReviewSubagent } from "../claude-code-review.ts";
-import { captureClaudeCodeCommand, commandCaptureInput, isClaudeCodeCommandName, skillArguments } from "../claude-commands.ts";
+import { captureClaudeCodeCommand, commandCaptureInput, resolveClaudeCodeSkillName, skillArguments } from "../claude-commands.ts";
 import { claudeConfigDir } from "../claude-md.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { activePrimaryCwd, emitSteerMessage, getSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "./state.ts";
@@ -76,9 +76,9 @@ export const claudeSkillTool = defineTool({
     const cwd = activePrimaryCwd(ctx);
     const resolved = await resolveSkillFile(params.skill, cwd, state.skills);
     if (!resolved) {
-      // Claude Code's built-in ones (code-review, simplify, ...) come from the local Claude Code.
-      const name = params.skill.trim().replace(/^\//u, "");
-      if (!isClaudeCodeCommandName(name)) {
+      // Claude Code's built-in commands and skills (code-review, simplify, loop, claude-api, ...) come from the local Claude Code.
+      const name = resolveClaudeCodeSkillName(params.skill);
+      if (!name) {
         throw new Error(`<tool_use_error>Unknown skill: ${params.skill}</tool_use_error>`);
       }
       const { args, error } = skillArguments(name, params.args);
