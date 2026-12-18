@@ -216,3 +216,36 @@ When the current tools include them, the provider:
 
 The model's call comes back to Pi exactly like a call to one of Pi's MCP tools,
 and nothing is renamed in the relay.
+
+### Claude Code's commands
+
+`src/claude-commands.ts` registers `/code-review`, `/simplify`,
+`/security-review` and `/init`, and the `Skill` tool falls back to the same
+list. Their prompts are Claude Code's and depend on its version, the model,
+and for code-review the level and flags, so nothing is bundled:
+
+- `captureClaudeCodeCommand` runs `claude -p "/code-review high --fix"`
+  through `captureClaudeCodeRequest`, the recorder that
+  `captureClaudeCodePrompt` also uses (local server, deny rules, answers 400).
+  Claude Code expands the command, running its `!` shell lines (security-review
+  runs `git status`, `git diff` and `git log`), and records the request.
+  `commandSettings` allows those three git commands under `dontAsk` and drops
+  the deny-everything hook and the deny rules on Bash, Read, Glob and Grep,
+  which Claude Code also applies to the files a git command reads. Other tools
+  stay denied, and since the recorder never answers, Claude Code calls none.
+- `parseCapturedCommand` takes the first user message's text without its
+  `<system-reminder>` blocks (account e-mail, session details). It skips
+  requests without tools (Claude Code's side requests) and, for every command
+  but code-review, requests without that command's `<command-name>` tag.
+  Claude Code sends an unknown command as the typed text, which counts as a
+  failure.
+- Code-review runs as a subagent inside Claude Code, with a generic agent
+  system prompt; in Pi the expanded prompt goes to the main conversation.
+- The command sends the text as a user message inside a `<skill>` block, which
+  Pi shows collapsed, as it does for `/skill:name`. The `Skill` tool delivers
+  it as a skill-instructions message, as for other skills. Claude chooses the
+  `Skill` tool's arguments and a command's `!` lines may use them, so
+  `skillArguments` lets through only code-review's level, flags and a target
+  that can't read as an option. Commands refuse outside Claude Code mode,
+  since the prompts call Claude Code's tools by name. A typed command doesn't
+  use the running turn's abort signal, so stopping that turn doesn't drop it.

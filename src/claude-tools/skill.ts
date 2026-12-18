@@ -2,6 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { defineTool, stripFrontmatter, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { captureClaudeCodeCommand, commandCaptureInput, isClaudeCodeCommandName, skillArguments } from "../claude-commands.ts";
 import { claudeConfigDir } from "../claude-md.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { activePrimaryCwd, emitSteerMessage, getSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "./state.ts";
@@ -69,12 +70,30 @@ export const claudeSkillTool = defineTool({
   description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Skill,
   parameters: skillParameters,
   defaultActive: false,
-  async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+  async execute(_toolCallId, params, signal, _onUpdate, ctx) {
     const state = getSessionState(ctx);
     const cwd = activePrimaryCwd(ctx);
     const resolved = await resolveSkillFile(params.skill, cwd, state.skills);
     if (!resolved) {
-      throw new Error(`<tool_use_error>Unknown skill: ${params.skill}</tool_use_error>`);
+      // Claude Code's built-in ones (code-review, simplify, ...) come from the local Claude Code.
+      const name = params.skill.trim().replace(/^\//u, "");
+      if (!isClaudeCodeCommandName(name)) {
+        throw new Error(`<tool_use_error>Unknown skill: ${params.skill}</tool_use_error>`);
+      }
+      const { args, error } = skillArguments(name, params.args);
+      if (error) throw new Error(`<tool_use_error>${error}</tool_use_error>`);
+      let body: string;
+      try {
+        body = await captureClaudeCodeCommand({ ...commandCaptureInput({ model: ctx.model, cwd, signal }), name, args });
+      } catch (failure) {
+        const detail = failure instanceof Error ? failure.message : String(failure);
+        throw new Error(`<tool_use_error>${detail.length > 600 ? `${detail.slice(0, 600)}…` : detail}</tool_use_error>`);
+      }
+      emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, body);
+      return {
+        content: [{ type: "text", text: `Launching skill: ${name}` }],
+        details: { skill: name, baseDir: "Claude Code" },
+      };
     }
     const raw = await readFile(resolved.filePath, "utf8");
     const expanded = expandSkillBody(raw, params.args);

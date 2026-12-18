@@ -128,39 +128,51 @@ const CAPTURE_REJECTION = Buffer.from(
   }),
 );
 
-/**
- * Run Claude Code once against a local server that records its first request, and
- * read its prompt and tools from it. Needs Claude Code installed and logged in.
- */
-export async function captureClaudeCodePrompt(input: {
-  model: string;
+export interface CaptureInput {
+  /** Claude Code model id; Claude Code's default model when left out. */
+  model?: string;
   cwd: string;
   env?: Record<string, string | undefined>;
   signal?: AbortSignal;
   timeoutMs?: number;
-}): Promise<ClaudeCodePrompt> {
+}
+
+/**
+ * Run Claude Code once with `prompt` against a local server that records its
+ * requests and answers each with an error, and return what `parse` reads from
+ * the first request it accepts (Claude Code may retry in another shape). Nothing
+ * reaches Anthropic. `what` names the result in error messages.
+ */
+export async function captureClaudeCodeRequest<T>(
+  input: CaptureInput & {
+    what: string;
+    prompt: string;
+    parse: (payload: unknown) => T;
+    /** Extra arguments; `root` is a private temporary folder for files they name. */
+    args?: (root: string) => Promise<string[]>;
+    /** Claude Code settings; by default every Claude Code tool call is denied. */
+    settings?: Record<string, unknown>;
+  },
+): Promise<T> {
   const command = await readyClaudeCommand({ ...process.env, ...input.env }, input.signal);
-  const marker = `PI_CLAUDE_CODE_PROMPT_END_${randomBytes(12).toString("hex")}`;
   const prefix = `/capture/${randomBytes(24).toString("base64url")}`;
   const root = await mkdtemp(join(tmpdir(), "pi-claude-code-prompt-"));
   let server: http.Server | undefined;
   let child: ChildProcess | undefined;
-  let stderr = "";
+  let output = "";
   let timer: NodeJS.Timeout | undefined;
   let onAbort: (() => void) | undefined;
 
   try {
-    const appendPath = join(root, "append.md");
     const settingsPath = join(root, "settings.json");
-    await Promise.all([
-      writeFile(appendPath, marker, "utf8"),
-      // Claude Code gets no answer, so it never calls a tool; the deny rules hold anyway.
-      writeFile(settingsPath, JSON.stringify(workerSettings({}, [...CLAUDE_CODE_TOOL_NAMES])), "utf8"),
-    ]);
+    // Claude Code gets no answer, so it never calls a tool; the deny rules hold anyway.
+    const settings = input.settings ?? workerSettings({}, [...CLAUDE_CODE_TOOL_NAMES]);
+    await writeFile(settingsPath, JSON.stringify(settings), "utf8");
+    const extraArgs = (await input.args?.(root)) ?? [];
 
-    let resolvePrompt!: (prompt: ClaudeCodePrompt) => void;
+    let resolveCapture!: (value: T) => void;
     let lastError: unknown;
-    const captured = new Promise<ClaudeCodePrompt>((resolve) => (resolvePrompt = resolve));
+    const captured = new Promise<T>((resolve) => (resolveCapture = resolve));
     server = http.createServer((request, response) => {
       const url = new URL(request.url ?? "/", "http://127.0.0.1");
       if (request.method !== "POST" || url.pathname !== `${prefix}/v1/messages` || request.headers.origin) {
@@ -175,7 +187,7 @@ export async function captureClaudeCodePrompt(input: {
           .end(CAPTURE_REJECTION);
         // Claude Code may retry in another shape after the error; the first full request wins.
         try {
-          resolvePrompt(parseCapturedRequest(JSON.parse(Buffer.concat(chunks).toString("utf8")), marker));
+          resolveCapture(input.parse(JSON.parse(Buffer.concat(chunks).toString("utf8"))));
         } catch (error) {
           lastError = error;
         }
@@ -190,12 +202,10 @@ export async function captureClaudeCodePrompt(input: {
     const env = { ...captureEnvironment(input.env), ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}${prefix}` };
     const args = [
       "-p",
-      "--model",
-      input.model,
+      ...(input.model ? ["--model", input.model] : []),
       "--tools",
       CLAUDE_CODE_TOOL_NAMES.join(","),
-      "--append-system-prompt-file",
-      appendPath,
+      ...extraArgs,
       "--settings",
       settingsPath,
       "--setting-sources",
@@ -206,7 +216,7 @@ export async function captureClaudeCodePrompt(input: {
       "--permission-mode",
       "dontAsk",
       "--no-session-persistence",
-      "Reply with OK.",
+      input.prompt,
     ];
     child = spawnCommand(command, args, {
       // Claude Code's environment note names its working directory.
@@ -214,15 +224,19 @@ export async function captureClaudeCodePrompt(input: {
       env,
       detached: process.platform !== "win32",
       windowsHide: true,
-      stdio: ["ignore", "ignore", "pipe"],
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => (stderr = (stderr + chunk).slice(-4_000)));
+    // Claude Code prints why it stopped without a request (a failed `!` command, an
+    // unknown command) on stdout, and other problems on stderr.
+    for (const stream of [child.stdout, child.stderr]) {
+      stream?.setEncoding("utf8");
+      stream?.on("data", (chunk: string) => (output = (output + chunk).slice(-4_000)));
+    }
 
-    const failure = (what: string) => {
+    const failure = (why: string) => {
       const reason = lastError instanceof Error ? ` ${lastError.message}.` : "";
-      const output = stderr.trim() ? ` Claude Code said: ${stderr.trim()}` : "";
-      return new Error(`Couldn't read Claude Code's system prompt: ${what}.${reason}${output}`);
+      const said = output.trim() ? ` Claude Code said: ${output.trim()}` : "";
+      return new Error(`Couldn't read ${input.what}: ${why}.${reason}${said}`);
     };
     const exited = new Promise<never>((_, reject) => {
       child!.once("error", reject);
@@ -244,6 +258,25 @@ export async function captureClaudeCodePrompt(input: {
     }
     await rm(root, { recursive: true, force: true });
   }
+}
+
+/**
+ * Run Claude Code once against a local server that records its first request, and
+ * read its prompt and tools from it. Needs Claude Code installed and logged in.
+ */
+export async function captureClaudeCodePrompt(input: CaptureInput & { model: string }): Promise<ClaudeCodePrompt> {
+  const marker = `PI_CLAUDE_CODE_PROMPT_END_${randomBytes(12).toString("hex")}`;
+  return captureClaudeCodeRequest({
+    ...input,
+    what: "Claude Code's system prompt",
+    prompt: "Reply with OK.",
+    parse: (payload) => parseCapturedRequest(payload, marker),
+    args: async (root) => {
+      const appendPath = join(root, "append.md");
+      await writeFile(appendPath, marker, "utf8");
+      return ["--append-system-prompt-file", appendPath];
+    },
+  });
 }
 
 /** A tool definition with Claude Code's description and schema, when it is one of this extension's tools. */
