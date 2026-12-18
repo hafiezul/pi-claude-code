@@ -197,6 +197,16 @@ prompt to Claude and runs every tool call itself, with your approvals and
 history. Each command takes a few extra seconds while Claude Code starts;
 Escape cancels that. They work in print mode too (`pi -p "/code-review low"`).
 
+`/code-review` runs as it does in Claude Code: a subagent with a fresh context
+does the review while Pi shows a loader (Escape stops it), and the findings
+appear in the conversation the way Claude Code shows them (`2 findings (1 nit):`
+and a numbered list, or "Code review found no issues."). The extension asks
+your local `claude` to format them, again against the local recorder, so the
+format follows your Claude Code version. No turn starts; Claude sees the
+findings from your next message on, so you can ask it to fix one. When Claude
+starts a review through the `Skill` tool, it gets the subagent's answer as it
+is, as in Claude Code.
+
 Notes:
 
 - `/security-review` and `/simplify` can start subagents (Claude Code's prompt
