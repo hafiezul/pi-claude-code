@@ -181,8 +181,10 @@ With Claude Code mode on, four of Claude Code's built-in commands work in Pi:
 | `/init` | Writes a `CLAUDE.md` for the project. |
 
 Claude can also start them itself through the `Skill` tool, for example when
-you ask it to review your changes. It can pass code-review a level, its flags
-and a target (a PR number, branch or path), and nothing to the other three.
+you ask it to review your changes. It can pass code-review a level, `--fix`,
+`--max-findings` and a target (a PR number, branch or path), and nothing to the
+other three. `--comment` and `ultra` (a review in Anthropic's cloud) are yours
+to type.
 
 The prompts are Claude Code's own, so they change with your Claude Code
 version (and with code-review's level and flags). The extension doesn't ship
@@ -190,12 +192,14 @@ them: when you run a command, it asks your local `claude` to expand it,
 against the same local recorder that reads Claude Code's system prompt, so
 nothing reaches Anthropic and no usage is spent. Pi then sends the expanded
 prompt to Claude and runs every tool call itself, with your approvals and
-history. Each command takes a few extra seconds while Claude Code starts.
+history. Each command takes a few extra seconds while Claude Code starts;
+Escape cancels that. They work in print mode too (`pi -p "/code-review low"`).
 
 Notes:
 
-- `/code-review` at `medium` and above, and `/simplify`, start subagents, which
-  run as Pi subagents and use your plan like any other turn.
+- `/security-review` and `/simplify` can start subagents (Claude Code's prompt
+  decides; a small change may be handled inline). They run as Pi subagents and
+  use your plan like any other turn.
 - `/security-review` runs a few read-only `git` commands while Claude Code
   builds its prompt, and needs a repository whose `origin` has a default
   branch (`git remote set-head origin --auto`).
