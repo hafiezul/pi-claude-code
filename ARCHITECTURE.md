@@ -124,7 +124,10 @@ id.
 - `state.ts` keeps per-session state, keyed by session id: which files were
   read (path, mtime, size) for the Read-before-Edit rule, the shell's working
   directory, background tasks and their output files under
-  `$TMPDIR/pi-claude-code-tasks/<session>`, cron jobs, the wakeup timer,
+  `$TMPDIR/pi-claude-code-tasks-<uid>/<session>` (no `-<uid>` on Windows; on
+  other systems private to the user: mode 0700. If that folder is a symlink,
+  someone else's, or open to others, a fresh `mkdtemp` folder is used instead,
+  so another account can't block or read it), cron jobs, the wakeup timer,
   subagents and the WebFetch cache. Session start and shutdown dispose it and
   kill its children. Background work reports back as Claude Code's
   `<task-notification>` text in a steering message that starts a turn.
@@ -225,7 +228,21 @@ and nothing is renamed in the relay.
   `speed: "fast"` + `fast-mode-2026-02-01`; advisor adds Anthropic's
   server-side `advisor_20260301` tool + `advisor-tool-2026-03-01` (with
   `AnthropicCapture` handling `server_tool_use` / `advisor_tool_result` SSE
-  blocks for replay). The advisor shows as Claude Code shows it: "Advising using
+  blocks for replay). The tool is deferred, as Claude Code sends it, so the relay
+  loads it as Claude Code does: a `tool_addition` reference at the end of the
+  first system message, carrying that message's cache marker
+  (`referenceDeferredAdvisor`). A deferred tool without one never reaches the
+  model. Turned on or off mid-session, it is added or removed (`tool_addition` /
+  `tool_removal`) in the system message for that turn instead
+  (`advisorTimeline`, `prepareNativeTranscript`), so the cached prefix before it
+  holds; once it has been on, it stays declared so the removal can name it.
+  Anthropic rejects a request whose tools are all deferred, so a request with no
+  loaded tool, such as Pi's compaction summary, goes without the advisor
+  (`advisorForRequest`). The advisor runs only with this extension's provider
+  (`advisorSupported`): Claude models on other providers reach whatever endpoint
+  the provider uses, and one without the advisor tool rejects the whole request,
+  so there the tool, beta and guidance stay out and the user is told once per
+  session. The advisor shows as Claude Code shows it: "Advising using
   Opus 5.5" while it runs, then "⎿  ✔ Advisor has reviewed the conversation and
   will apply the feedback" (or "⎿  Advisor unavailable (code)"), as a text block
   marked `advisor: true`; replay sends the native blocks instead, and subagent
@@ -292,10 +309,18 @@ and for code-review the level and flags, so nothing is bundled:
   therefore replays the command through `replayClaudeCodeRequest`: the
   recorder answers the review request with the subagent's text (streamed or
   not, as asked) and every other request with 400, and the result event is
-  what the user sees. If that fails, the raw text is shown. The typed command
-  posts it as a `code-review` custom message without starting a turn (in
-  print mode it also writes it to stdout, since Pi prints only an assistant
-  reply there). Through the `Skill` tool, Claude Code hands the main session
+  what the user sees. If that fails, the raw text is shown. Hosts show a
+  custom message as a notice (Pi's terminal boxed, T3 Code collapsed), so on
+  this extension's provider the typed command sends a hidden `code-review`
+  message holding `<command-name>/code-review</command-name>` and the
+  arguments, which starts a turn (after a running one), and
+  `src/command-reply.ts` answers that turn with the findings as a normal
+  assistant reply, without calling Claude. The prompt must not start with `/`:
+  replayed into a Claude Code worker later, such a message isn't kept as text
+  and the request stops matching Pi's history. On other providers, and in print
+  or json mode, it posts a visible `code-review` custom message without a turn
+  (print mode also writes it to stdout, since Pi prints only an assistant reply
+  there). Through the `Skill` tool, Claude Code hands the main session
   `Skill "code-review" completed (forked execution).\n\nResult:\n` and the raw
   answer, and `forkedSkillResult` returns the same.
 - The command sends the text as a user message inside a `<skill>` block, which

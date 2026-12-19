@@ -19,6 +19,7 @@ import {
 import { describeUsageCreditsRejection } from "./billing.ts";
 import { hasCapturedDefinition, isClaudeCodeTool } from "./claude-tools/names.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
+import { takeCommandReply } from "./command-reply.ts";
 import { settingOn } from "./env.ts";
 import {
   ADVISOR_TOOL_BETA,
@@ -39,6 +40,7 @@ import {
   prepareFrames,
   THINKING_BINDING_BETA,
   prepareMessages,
+  advisorTimeline,
   prepareNativeTranscript,
   prepareTools,
   TOOL_PREFIX,
@@ -74,6 +76,21 @@ interface IndexedText {
  * advisor_tool_result instead (see transcript.ts), so the model never sees this text.
  */
 export const ADVISOR_REVIEWED = "✔ Advisor has reviewed the conversation and will apply the feedback";
+
+/**
+ * The advisor for a request whose tool list Pi sets (`tools`; undefined when Claude
+ * Code's own list stands). The advisor is declared deferred, and Anthropic rejects a
+ * request whose tools are all deferred ("At least one tool must have
+ * defer_loading=false"), so it needs a loaded tool beside it. A request with no tools of
+ * its own, such as Pi's compaction summary, goes without it.
+ */
+export function advisorForRequest<T>(advisor: T | undefined, tools: unknown): T | undefined {
+  if (!Array.isArray(tools)) return advisor;
+  const loaded = tools.some(
+    (tool) => !!tool && typeof tool === "object" && (tool as { defer_loading?: unknown }).defer_loading !== true,
+  );
+  return loaded ? advisor : undefined;
+}
 
 /** "Opus 5.5" for `claude-opus-5-5`, as Claude Code names the advisor model. */
 export function advisorModelName(modelId: string | undefined): string | undefined {
@@ -463,6 +480,19 @@ export function streamClaudeCode(
 
   void (async () => {
     try {
+      // A command's output answers its own turn without a request (see command-reply.ts).
+      const commandReply = takeCommandReply(options?.sessionId, sourceContext.messages);
+      if (commandReply !== undefined) {
+        stream.push({ type: "start", partial: output });
+        output.content.push({ type: "text", text: commandReply });
+        stream.push({ type: "text_start", contentIndex: 0, partial: output });
+        stream.push({ type: "text_delta", contentIndex: 0, delta: commandReply, partial: output });
+        stream.push({ type: "text_end", contentIndex: 0, content: commandReply, partial: output });
+        output.stopReason = "stop";
+        stream.push({ type: "done", reason: "stop", message: output });
+        stream.end();
+        return;
+      }
       const context = { ...sourceContext, messages: prepareMessages(sourceContext.messages, model) };
       // Claude Code mode: Claude Code's own tools (Read, Bash, ...) keep their real names.
       // When Pi's tools carry the definitions captured from Claude Code, Pi's full tool
@@ -472,11 +502,17 @@ export function streamClaudeCode(
       const claudeToolEntries = getCurrentTools(context.messages).filter(isClaudeCodeTool);
       const claudeTools = claudeToolEntries.map((tool) => tool.name);
       const declaredClaudeTools = getDeclaredTools(context.messages).filter(isClaudeCodeTool);
+      const sessionOpts = getSessionOptions(options?.sessionId);
+      // In Pi's own tool list the advisor stays declared once it has been on, so the
+      // system message that later turns it off can remove it, and the prefix holds.
+      const advisorHistory = advisorTimeline(context.messages);
+      const nativeAdvisor = sessionOpts.advisorModel ?? (advisorHistory.ever ? sessionOpts.lastAdvisorModel : undefined);
       const nativeTranscript = declaredClaudeTools.every(hasCapturedDefinition)
         ? prepareNativeTranscript(
             context.messages,
             supportsNativeToolChanges(model.id),
             new Set(declaredClaudeTools.map((tool) => tool.name)),
+            !!nativeAdvisor,
           )
         : undefined;
       const claudeToolDefinitions = nativeTranscript
@@ -501,15 +537,17 @@ export function streamClaudeCode(
       const frames = prepareFrames(transcript.messages, replayNames, keepThinking);
       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
       const preparedTools = prepareTools(tools.filter((tool) => !isClaudeCodeTool(tool)));
-      const sessionOpts = getSessionOptions(options?.sessionId);
       const fastMode = sessionOpts.fastMode && supportsFastMode(model.id);
-      const advisorModel = sessionOpts.advisorModel;
       const effortPlan = planEffortMessages(model, transcript.messages, options);
       const extraBody = buildExtraBody(
         model.id,
         nativeTranscript?.requestTools ?? (claudeTools.length ? undefined : preparedTools.nativeTools),
         options,
         effortPlan,
+      );
+      const advisorModel = advisorForRequest(
+        nativeTranscript ? nativeAdvisor : sessionOpts.advisorModel,
+        extraBody.tools,
       );
       if (fastMode) extraBody.speed = "fast";
       const injectAdvisorInExtraBody = !!advisorModel && Array.isArray(extraBody.tools);
@@ -519,6 +557,12 @@ export function streamClaudeCode(
         );
         if (!hasAdvisor) extraBody.tools = [...(extraBody.tools as unknown[]), buildAdvisorServerTool(advisorModel)];
       }
+      // Where the request loads the deferred advisor from its first system message: when
+      // it was on from the first turn (later changes are placed by prepareNativeTranscript),
+      // or always when the transcript's system messages are collapsed into one.
+      const advisorAtStart =
+        injectAdvisorInExtraBody &&
+        (!nativeTranscript || advisorHistory.fromStart || (!!sessionOpts.advisorModel && !advisorHistory.ever));
       const betas = [
         ...(nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : []),
         ...(effortPlan ? [EFFORT_MESSAGES_BETA, THINKING_BINDING_BETA] : []),
@@ -553,6 +597,7 @@ export function streamClaudeCode(
         // When extraBody.tools carries advisor_20260301 directly, leave advisorModel out of
         // workerSettings so Claude Code doesn't duplicate the # Advisor Tool section Pi adds.
         ...(advisorModel && !injectAdvisorInExtraBody ? { advisorModel } : {}),
+        advisorAtStart,
         keepThinking,
         sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
         onEvent: (event) => translator.event(event),

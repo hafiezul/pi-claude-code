@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, Skill } from "@earendil-works/pi-coding-agent";
@@ -181,13 +181,43 @@ export function generateTaskId(prefix = "b"): string {
   return id;
 }
 
+let fallbackTaskRoot: Promise<string> | undefined;
+
+/**
+ * The current user's parent folder for task output. It holds background command
+ * output and subagent transcripts, so it must stay private: on a shared Linux host
+ * `$TMPDIR` is usually the world-writable `/tmp`. The usual per-user folder is used
+ * only when it is a real folder (not a symlink) owned by this user, with group and
+ * other access off. Its name is predictable, so another account can create it first,
+ * and one that was ever open to others may hold entries planted then. In either case
+ * a fresh private folder from `mkdtemp` is used instead, once per process.
+ * Windows has no uid; its temp folder is per user already.
+ */
+async function privateTaskRoot(): Promise<string> {
+  const uid = process.getuid?.();
+  const root = join(tmpdir(), uid === undefined ? "pi-claude-code-tasks" : `pi-claude-code-tasks-${uid}`);
+  if (uid === undefined) {
+    await mkdir(root, { recursive: true });
+    return root;
+  }
+  try {
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    const info = await lstat(root);
+    if (info.isDirectory() && info.uid === uid && (info.mode & 0o077) === 0) return root;
+  } catch {
+    // Something other than a folder holds the name (a file, say).
+  }
+  fallbackTaskRoot ??= mkdtemp(`${root}-`);
+  return fallbackTaskRoot;
+}
+
 export async function ensureTaskDir(ctx: Partial<ExtensionContext>): Promise<string> {
   const state = getSessionState(ctx);
   if (!state.taskDir) {
     const key = sessionKey(ctx).replace(/[^a-zA-Z0-9_-]/gu, "_").slice(0, 48);
-    state.taskDir = join(tmpdir(), "pi-claude-code-tasks", key);
+    state.taskDir = join(await privateTaskRoot(), key);
   }
-  await mkdir(state.taskDir, { recursive: true });
+  await mkdir(state.taskDir, { recursive: true, mode: 0o700 });
   return state.taskDir;
 }
 

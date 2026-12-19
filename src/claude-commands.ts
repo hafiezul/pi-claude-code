@@ -5,6 +5,8 @@ import { formatCodeReview, runReviewSubagent } from "./claude-code-review.ts";
 import { captureClaudeCodeRequest, claudeCodeModelId, type CaptureInput } from "./claude-prompt.ts";
 import { CLAUDE_CODE_TOOL_NAMES } from "./claude-tools/names.ts";
 import { activePrimaryCwd } from "./claude-tools/state.ts";
+import { queueCommandReply } from "./command-reply.ts";
+import { PROVIDER_ID } from "./model-catalog.ts";
 import { claudeCodeEnv } from "./provider.ts";
 
 /**
@@ -270,6 +272,15 @@ export function codeReviewMessage(args: string | undefined, result: string): str
 }
 
 /**
+ * The typed command, which the conversation keeps before the review that answers it.
+ * It must not start with `/`: replayed into a Claude Code worker on a later turn, such a
+ * user message is not kept as text, and the request no longer matches Pi's history.
+ */
+export function codeReviewPrompt(args: string | undefined): string {
+  return `<command-name>/code-review</command-name>\n<command-args>${args?.trim() ?? ""}</command-args>`;
+}
+
+/**
  * The command as a user message. Pi shows a `<skill>` block collapsed, as it does
  * for `/skill:name`, instead of the whole prompt.
  */
@@ -391,6 +402,18 @@ export function registerClaudeCodeCommands(pi: ExtensionAPI, modeOn: (ctx: Exten
         }
         if (review) {
           // As in Claude Code, the findings are the command's output; Claude sees them from the next turn on.
+          // Hosts show a custom message as a notice, so on this extension's own provider the
+          // findings come back as the reply to a turn that the provider answers without
+          // calling Claude (command-reply.ts). A running turn finishes first.
+          if (ctx.mode !== "print" && ctx.mode !== "json" && ctx.model?.provider === PROVIDER_ID) {
+            const prompt = codeReviewPrompt(args);
+            queueCommandReply(session, prompt, body.trim());
+            pi.sendMessage(
+              { customType: CODE_REVIEW_MESSAGE, content: prompt, display: false, details: { args: args.trim() } },
+              ctx.isIdle() ? { triggerTurn: true } : { deliverAs: "followUp", triggerTurn: true },
+            );
+            return;
+          }
           pi.sendMessage({ customType: CODE_REVIEW_MESSAGE, content: codeReviewMessage(args, body), display: true, details: { args: args.trim() } }, { triggerTurn: false });
           // `pi -p` prints only an assistant reply, and Pi sends other stdout writes to stderr.
           if (ctx.mode === "print") writeSync(1, `${body.trim()}\n`);

@@ -16,6 +16,8 @@ import {
   ADVISOR_PROMPT_SECTION,
   ADVISOR_TOOL_BETA,
   appendAnthropicBetas,
+  ADVISOR_UNSUPPORTED_NOTE,
+  advisorSupported,
   buildAdvisorServerTool,
   clearSessionOptions,
   FAST_MODE_BETA,
@@ -29,7 +31,7 @@ import {
 import { writeForkedSessionFile } from "../src/claude-tools/agents.ts";
 import { bindToolRuntime, disposeSessionState } from "../src/claude-tools/state.ts";
 import claudeCodeExtension from "../src/index.ts";
-import { supportsFastMode } from "../src/model-catalog.ts";
+import { PROVIDER_ID, resolveAdvisorModelId, supportsFastMode } from "../src/model-catalog.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -200,7 +202,10 @@ test("/fast and /advisor relay speed, advisor_20260301, beta headers, and server
   const sid = "opt-persist-test";
   t.after(() => clearSessionOptions(sid));
   updateSessionOptions(sid, { fastMode: true, advisorModel: "opus", outputStyle: "Concise" });
-  assert.deepEqual(getSessionOptions(sid), { fastMode: true, advisorModel: "opus", outputStyle: "Concise" });
+  assert.deepEqual(getSessionOptions(sid), { fastMode: true, advisorModel: "opus", lastAdvisorModel: "opus", outputStyle: "Concise" });
+  // Turning the advisor off keeps the last model, which stays declared in later requests.
+  updateSessionOptions(sid, { advisorModel: undefined });
+  assert.deepEqual(getSessionOptions(sid), { fastMode: true, advisorModel: undefined, lastAdvisorModel: "opus", outputStyle: "Concise" });
   const hydrated = hydrateSessionOptions({
     sessionManager: {
       getSessionId: () => sid,
@@ -209,11 +214,21 @@ test("/fast and /advisor relay speed, advisor_20260301, beta headers, and server
       ],
     },
   } as any);
-  assert.deepEqual(hydrated, { fastMode: false, advisorModel: "fable", outputStyle: "Learning" });
+  assert.deepEqual(hydrated, { fastMode: false, advisorModel: "fable", lastAdvisorModel: "fable", outputStyle: "Learning" });
+  const hydratedOff = hydrateSessionOptions({
+    sessionManager: {
+      getSessionId: () => sid,
+      getBranch: () => [
+        { type: "custom", customType: SESSION_OPTIONS_ENTRY_TYPE, data: { fastMode: false, lastAdvisorModel: "sonnet", outputStyle: "default" } },
+      ],
+    },
+  } as any);
+  assert.deepEqual(hydratedOff, { fastMode: false, advisorModel: undefined, lastAdvisorModel: "sonnet", outputStyle: "default" });
   // Querying another session must never leak the active session's toggles.
   assert.deepEqual(getSessionOptions("isolated-other-session"), {
     fastMode: false,
     advisorModel: undefined,
+    lastAdvisorModel: undefined,
     outputStyle: "default",
   });
   clearSessionOptions("isolated-other-session");
@@ -318,7 +333,7 @@ test("/fast and /advisor relay speed, advisor_20260301, beta headers, and server
   const notes: string[] = [];
   const directCtx = {
     cwd: root,
-    model: { provider: "github-copilot", api: "anthropic-messages", id: "claude-sonnet-5.5" },
+    model: { provider: "example-gateway", api: "anthropic-messages", id: "claude-sonnet-5.5" },
     sessionManager: { getSessionId: () => "direct-fast-adv", getBranch: () => [] },
     hasUI: true,
     ui: { notify: (msg: string) => notes.push(msg) },
@@ -331,13 +346,41 @@ test("/fast and /advisor relay speed, advisor_20260301, beta headers, and server
   await fake.commands.get("fast").handler("on", directCtx);
   await fake.commands.get("advisor").handler("opus", directCtx);
 
-  const reqHeaders: Record<string, string> = {};
-  await emit(fake, "before_provider_headers", { headers: reqHeaders }, directCtx);
-  assert.equal(reqHeaders["anthropic-beta"], `${FAST_MODE_BETA},${ADVISOR_TOOL_BETA}`);
+  // The advisor runs only with this extension's provider: a Claude model on another
+  // provider gets no advisor beta and no guidance, and /advisor says why.
+  assert.equal(notes.at(-1), `Advisor set to opus (${resolveAdvisorModelId("opus")}) for this session. ${ADVISOR_UNSUPPORTED_NOTE}`);
+  const directHeaders: Record<string, string> = {};
+  await emit(fake, "before_provider_headers", { headers: directHeaders }, directCtx);
+  assert.equal(directHeaders["anthropic-beta"], FAST_MODE_BETA);
+  const directOpts = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
+  const notesBefore = notes.length;
+  await emit(fake, "before_agent_start", { systemPromptOptions: directOpts }, directCtx);
+  assert.equal(directOpts.sections.claude_advisor, undefined);
+  // /advisor already said why, so the next turn doesn't say it again.
+  assert.deepEqual(notes.slice(notesBefore).filter((note) => note === ADVISOR_UNSUPPORTED_NOTE), []);
 
+  // A setting from PI_CLAUDE_CODE_ADVISOR is explained once per session, not every turn.
+  withEnv(t, { PI_CLAUDE_CODE_ADVISOR: "fable" });
+  const envCtx = { ...directCtx, sessionManager: { getSessionId: () => "direct-env-adv", getBranch: () => [] } };
+  t.after(() => {
+    disposeSessionState(envCtx as any);
+    clearSessionOptions(envCtx as any);
+  });
+  await emit(fake, "session_start", {}, envCtx);
+  const envNotesBefore = notes.length;
+  await emit(fake, "before_agent_start", { systemPromptOptions: { skills: [], sections: {}, contextFiles: [] } }, envCtx);
+  await emit(fake, "before_agent_start", { systemPromptOptions: { skills: [], sections: {}, contextFiles: [] } }, envCtx);
+  assert.deepEqual(notes.slice(envNotesBefore).filter((note) => note === ADVISOR_UNSUPPORTED_NOTE), [ADVISOR_UNSUPPORTED_NOTE]);
+
+  // On this extension's provider the guidance goes in (the tool travels in the request body, above).
+  const ownCtx = { ...directCtx, model: { provider: PROVIDER_ID, api: "claude-code-stream-json", id: "claude-sonnet-5-5" } };
   const sysOpts = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
-  await emit(fake, "before_agent_start", { systemPromptOptions: sysOpts }, directCtx);
+  await emit(fake, "before_agent_start", { systemPromptOptions: sysOpts }, ownCtx);
   assert.equal(sysOpts.sections.claude_advisor, ADVISOR_PROMPT_SECTION);
+
+  assert.equal(advisorSupported({ provider: PROVIDER_ID }), true);
+  assert.equal(advisorSupported({ provider: "example-gateway" }), false);
+  assert.equal(advisorSupported(undefined), false);
 });
 
 // ---------------------------------------------------------------- 4. True context-forking (SessionManager.open verified!)

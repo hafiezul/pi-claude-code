@@ -29,7 +29,7 @@
     ]
   },
   "scripts": {
-    "test": "tsx --test tests/*.test.ts",
+    "test": "tsx --test --import ./tests/setup.ts tests/*.test.ts",
     "check": "tsc --noEmit"
   },
   "peerDependencies": {
