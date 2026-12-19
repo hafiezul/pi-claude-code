@@ -8,7 +8,7 @@ import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
 import { clearSessionOptions, updateSessionOptions } from "../src/claude-session-options.ts";
 import { ADVISOR_REVIEWED, advisorForRequest, advisorModelName, advisorOutcome, streamClaudeCode } from "../src/stream.ts";
 import { prepareFrames } from "../src/transcript.ts";
-import { queueCommandReply } from "../src/command-reply.ts";
+import { queueCommand, queuedCommandCall } from "../src/command-reply.ts";
 
 test("hands Pi a tool call for a tool it never declared", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-claude-code-stream-"));
@@ -208,25 +208,40 @@ test("names the advisor and words its outcome the way Claude Code does", () => {
   assert.equal(advisorOutcome({ content: { type: "advisor_result", text: "advice" } }), ADVISOR_REVIEWED);
 });
 
-test("answers a queued command's turn with its output, without starting Claude Code", async () => {
+test("answers a typed command's turn with its tool call, then its result, without starting Claude Code", async () => {
   const model = CLAUDE_CODE_MODELS.find((candidate) => candidate.id === "claude-opus-5-5")!;
   // A missing executable: the turn would fail if it reached Claude Code.
   const options = { env: { PI_CLAUDE_CODE_COMMAND: "/nonexistent/claude" }, sessionId: "command-reply", timeoutMs: 5_000 } as never;
-  const messages = [
+  const call = { id: "toolu_pi01", name: "Skill", arguments: { skill: "code-review" } };
+  const asked = [
     { role: "system", content: "system", timestamp: 0 },
-    { role: "user", content: [{ type: "text", text: "/code-review" }], timestamp: 1 },
+    { role: "user", content: [{ type: "text", text: "<command-name>/code-review</command-name>" }], timestamp: 1 },
   ];
-  queueCommandReply("command-reply", "/code-review", "Code review found no issues.");
-  const stream = streamClaudeCode(model, { messages } as never, options);
-  const events: string[] = [];
-  for await (const event of stream) events.push(event.type);
-  const message = await stream.result();
-  assert.deepEqual(events, ["start", "text_start", "text_delta", "text_end", "done"]);
-  assert.equal(message.stopReason, "stop");
-  assert.deepEqual(message.content, [{ type: "text", text: "Code review found no issues." }]);
-  assert.equal(message.usage.input + message.usage.output, 0);
+  queueCommand("command-reply", "<command-name>/code-review</command-name>", "", call);
+  const run = async (messages: unknown[]) => {
+    const stream = streamClaudeCode(model, { messages } as never, options);
+    const events: string[] = [];
+    for await (const event of stream) events.push(event.type);
+    return { events, message: await stream.result() };
+  };
 
-  // Handed out once: the same turn again goes to Claude Code (here: fails to start it).
-  const again = await streamClaudeCode(model, { messages } as never, options).result();
-  assert.equal(again.stopReason, "error");
+  const first = await run(asked);
+  assert.deepEqual(first.events, ["start", "toolcall_start", "toolcall_delta", "toolcall_end", "done"]);
+  assert.equal(first.message.stopReason, "toolUse");
+  assert.deepEqual(first.message.content, [{ type: "toolCall", ...call }]);
+
+  queuedCommandCall("toolu_pi01")!.finish("Code review found no issues.");
+  const ran = [
+    ...asked,
+    first.message,
+    { role: "toolResult", toolCallId: "toolu_pi01", toolName: "Skill", content: [{ type: "text", text: "raw" }], isError: false, timestamp: 2 },
+  ];
+  const second = await run(ran);
+  assert.deepEqual(second.events, ["start", "text_start", "text_delta", "text_end", "done"]);
+  assert.equal(second.message.stopReason, "stop");
+  assert.deepEqual(second.message.content, [{ type: "text", text: "Code review found no issues." }]);
+  assert.equal(second.message.usage.input + second.message.usage.output, 0);
+
+  // Handed out once: the same request again goes to Claude Code (here: fails to start it).
+  assert.equal((await run(ran)).message.stopReason, "error");
 });

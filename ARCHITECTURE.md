@@ -242,7 +242,10 @@ and nothing is renamed in the relay.
   (`advisorSupported`): Claude models on other providers reach whatever endpoint
   the provider uses, and one without the advisor tool rejects the whole request,
   so there the tool, beta and guidance stay out and the user is told once per
-  session. The advisor shows as Claude Code shows it: "Advising using
+  session. That includes Pi's own `anthropic` provider, on purpose: the
+  extension used to add the tool there too, but without the reference that loads
+  a deferred tool, so the model never saw it, and the extension keeps no list of
+  providers to vouch for. The advisor shows as Claude Code shows it: "Advising using
   Opus 5.5" while it runs, then "⎿  ✔ Advisor has reviewed the conversation and
   will apply the feedback" (or "⎿  Advisor unavailable (code)"), as a text block
   marked `advisor: true`; replay sends the native blocks instead, and subagent
@@ -309,18 +312,28 @@ and for code-review the level and flags, so nothing is bundled:
   therefore replays the command through `replayClaudeCodeRequest`: the
   recorder answers the review request with the subagent's text (streamed or
   not, as asked) and every other request with 400, and the result event is
-  what the user sees. If that fails, the raw text is shown. Hosts show a
-  custom message as a notice (Pi's terminal boxed, T3 Code collapsed), so on
-  this extension's provider the typed command sends a hidden `code-review`
-  message holding `<command-name>/code-review</command-name>` and the
-  arguments, which starts a turn (after a running one), and
-  `src/command-reply.ts` answers that turn with the findings as a normal
-  assistant reply, without calling Claude. The prompt must not start with `/`:
-  replayed into a Claude Code worker later, such a message isn't kept as text
-  and the request stops matching Pi's history. On other providers, and in print
-  or json mode, it posts a visible `code-review` custom message without a turn
-  (print mode also writes it to stdout, since Pi prints only an assistant reply
-  there). Through the `Skill` tool, Claude Code hands the main session
+  what the user sees. If that fails, the raw text is shown. On this extension's
+  provider, with the `Skill` tool active, the typed command is a turn of its
+  own, so hosts show the review as work and its findings as a normal reply
+  (a custom message shows as a notice: Pi's terminal boxed, T3 Code collapsed;
+  work done before a turn shows nowhere). The command sends a hidden
+  `code-review` message holding `<command-name>/code-review</command-name>`
+  and the arguments, which starts a turn (after a running one), and
+  `src/command-reply.ts` answers that turn without calling Claude: first with
+  a `Skill` call for code-review, which Pi runs as any tool (with its
+  duration, under T3 Code's "Worked for", stopped with the turn), then, given
+  its result, with the findings. The `Skill` tool runs a queued call with the
+  user's own arguments (`queuedCommandCall`; Claude's calls stay limited) and
+  keeps the formatted findings for that reply. Several queued prompts in one
+  turn each get a call. A user message in the same turn leaves the reply to
+  Claude, which sees the review in the tool's output. If another provider gets
+  the turn, the prompt says the review didn't run (Pi's `context` hook) and the
+  user is told. The prompt must not start with `/`: replayed into a Claude Code
+  worker later, such a message isn't kept as text and the request stops
+  matching Pi's history. Without the `Skill` tool, on other providers, and in
+  print or json mode, the command runs the review itself and posts a visible
+  `code-review` custom message without a turn (print mode also writes it to
+  stdout, since Pi prints only an assistant reply there). Through the `Skill` tool, Claude Code hands the main session
   `Skill "code-review" completed (forked execution).\n\nResult:\n` and the raw
   answer, and `forkedSkillResult` returns the same.
 - The command sends the text as a user message inside a `<skill>` block, which

@@ -2,9 +2,10 @@ import { readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { defineTool, stripFrontmatter, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { forkedSkillResult, runReviewSubagent } from "../claude-code-review.ts";
+import { formatCodeReview, forkedSkillResult, runReviewSubagent } from "../claude-code-review.ts";
 import { captureClaudeCodeCommand, commandCaptureInput, resolveClaudeCodeSkillName, skillArguments } from "../claude-commands.ts";
 import { claudeConfigDir } from "../claude-md.ts";
+import { queuedCommandCall } from "../command-reply.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { activePrimaryCwd, emitSteerMessage, getSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "./state.ts";
 
@@ -71,26 +72,32 @@ export const claudeSkillTool = defineTool({
   description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Skill,
   parameters: skillParameters,
   defaultActive: false,
-  async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+  async execute(toolCallId, params, signal, _onUpdate, ctx) {
     const state = getSessionState(ctx);
     const cwd = activePrimaryCwd(ctx);
-    const resolved = await resolveSkillFile(params.skill, cwd, state.skills);
+    // A typed /code-review, which the provider called this for (see command-reply.ts).
+    // Claude chooses the arguments of its own calls, so only those are limited.
+    const typed = params.skill === "code-review" ? queuedCommandCall(toolCallId) : undefined;
+    const resolved = typed ? undefined : await resolveSkillFile(params.skill, cwd, state.skills);
     if (!resolved) {
       // Claude Code's built-in commands and skills (code-review, simplify, loop, claude-api, ...) come from the local Claude Code.
       const name = resolveClaudeCodeSkillName(params.skill);
       if (!name) {
         throw new Error(`<tool_use_error>Unknown skill: ${params.skill}</tool_use_error>`);
       }
-      const { args, error } = skillArguments(name, params.args);
+      const { args, error } = typed ? { args: typed.args.trim() || undefined, error: undefined } : skillArguments(name, params.args);
       if (error) throw new Error(`<tool_use_error>${error}</tool_use_error>`);
       let body: string;
       let report: string | undefined;
       try {
-        body = await captureClaudeCodeCommand({ ...commandCaptureInput({ model: ctx.model, cwd, signal }), name, args });
+        const input = commandCaptureInput({ model: ctx.model, cwd, signal });
+        body = await captureClaudeCodeCommand({ ...input, name, args });
         // Claude Code forks code-review into a subagent and hands Claude its final text.
         if (name === "code-review") {
           const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
           report = await runReviewSubagent({ prompt: body, cwd, model, effort: ctx.thinkingLevel, signal });
+          // Typed, its findings are the command's result, as Claude Code formats them for the user.
+          if (typed) typed.finish(await formatCodeReview({ ...input, args, report }));
         }
       } catch (failure) {
         if (signal?.aborted) throw failure;

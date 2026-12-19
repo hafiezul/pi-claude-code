@@ -936,6 +936,12 @@ test("task output folders are private to the current user", { skip: process.plat
   const elsewhere = join(temp, "elsewhere");
   await mkdir(elsewhere);
   await symlink(elsewhere, join(taskRoot, "taskdir-loose"));
+  if (process.getuid!() !== 0) {
+    // A failure to make the fresh folder isn't kept: once it can be made, it is.
+    await chmod(temp, 0o555);
+    await assert.rejects(ensureTaskDir(context("taskdir-full")), /EACCES/u);
+    await chmod(temp, 0o755);
+  }
   const loose = await ensureTaskDir(context("taskdir-loose"));
   const fallback = dirname(loose);
   assert.ok(fallback.startsWith(`${taskRoot}-`), loose);
