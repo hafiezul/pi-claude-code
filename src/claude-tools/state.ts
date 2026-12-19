@@ -207,7 +207,11 @@ async function privateTaskRoot(): Promise<string> {
   } catch {
     // Something other than a folder holds the name (a file, say).
   }
-  fallbackTaskRoot ??= mkdtemp(`${root}-`);
+  // A failure (a full disk, say) isn't kept: the next session tries again.
+  fallbackTaskRoot ??= mkdtemp(`${root}-`).catch((error: unknown) => {
+    fallbackTaskRoot = undefined;
+    throw error;
+  });
   return fallbackTaskRoot;
 }
 

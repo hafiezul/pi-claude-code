@@ -19,7 +19,7 @@ import {
 import { describeUsageCreditsRejection } from "./billing.ts";
 import { hasCapturedDefinition, isClaudeCodeTool } from "./claude-tools/names.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
-import { takeCommandReply } from "./command-reply.ts";
+import { takeCommandTurn } from "./command-reply.ts";
 import { settingOn } from "./env.ts";
 import {
   ADVISOR_TOOL_BETA,
@@ -41,6 +41,7 @@ import {
   THINKING_BINDING_BETA,
   prepareMessages,
   advisorTimeline,
+  dropAdvisorReferences,
   prepareNativeTranscript,
   prepareTools,
   TOOL_PREFIX,
@@ -480,16 +481,28 @@ export function streamClaudeCode(
 
   void (async () => {
     try {
-      // A command's output answers its own turn without a request (see command-reply.ts).
-      const commandReply = takeCommandReply(options?.sessionId, sourceContext.messages);
-      if (commandReply !== undefined) {
+      // A typed command answers its own turn without a request (see command-reply.ts):
+      // first with the tool call that runs it, then with its result.
+      const commandTurn = takeCommandTurn(options?.sessionId, sourceContext.messages);
+      if (commandTurn) {
         stream.push({ type: "start", partial: output });
-        output.content.push({ type: "text", text: commandReply });
-        stream.push({ type: "text_start", contentIndex: 0, partial: output });
-        stream.push({ type: "text_delta", contentIndex: 0, delta: commandReply, partial: output });
-        stream.push({ type: "text_end", contentIndex: 0, content: commandReply, partial: output });
-        output.stopReason = "stop";
-        stream.push({ type: "done", reason: "stop", message: output });
+        if ("reply" in commandTurn) {
+          output.content.push({ type: "text", text: commandTurn.reply });
+          stream.push({ type: "text_start", contentIndex: 0, partial: output });
+          stream.push({ type: "text_delta", contentIndex: 0, delta: commandTurn.reply, partial: output });
+          stream.push({ type: "text_end", contentIndex: 0, content: commandTurn.reply, partial: output });
+          output.stopReason = "stop";
+        } else {
+          for (const call of commandTurn.toolCalls) {
+            const toolCall: ToolCall = { type: "toolCall", id: call.id, name: call.name, arguments: call.arguments };
+            const contentIndex = output.content.push(toolCall) - 1;
+            stream.push({ type: "toolcall_start", contentIndex, partial: output });
+            stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(call.arguments), partial: output });
+            stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
+          }
+          output.stopReason = "toolUse";
+        }
+        stream.push({ type: "done", reason: output.stopReason, message: output });
         stream.end();
         return;
       }
@@ -549,6 +562,8 @@ export function streamClaudeCode(
         nativeTranscript ? nativeAdvisor : sessionOpts.advisorModel,
         extraBody.tools,
       );
+      // The plan placed the advisor's references for a request that declares it.
+      if (nativeTranscript && nativeAdvisor && !advisorModel) dropAdvisorReferences(nativeTranscript);
       if (fastMode) extraBody.speed = "fast";
       const injectAdvisorInExtraBody = !!advisorModel && Array.isArray(extraBody.tools);
       if (injectAdvisorInExtraBody) {

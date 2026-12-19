@@ -26,6 +26,7 @@ import {
   listOutputStyles,
   resolveOutputStylePrompt,
   SESSION_OPTIONS_ENTRY_TYPE,
+  takeAdvisorNotice,
   updateSessionOptions,
 } from "../src/claude-session-options.ts";
 import { writeForkedSessionFile } from "../src/claude-tools/agents.ts";
@@ -613,4 +614,13 @@ test("captureGitStatusSnapshot captures branch, status, and recent commits witho
   const turn2 = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
   await emit(fake, "before_agent_start", { systemPromptOptions: turn2 }, ctx);
   assert.equal(turn2.sections.claude_git_status, turn1.sections.claude_git_status);
+});
+
+test("a full reset of session options also forgets which advisor notices were shown", () => {
+  const ctx = { sessionManager: { getSessionId: () => "notice-reset" }, model: { provider: "example-gateway" } } as never;
+  assert.equal(takeAdvisorNotice(ctx), true);
+  assert.equal(takeAdvisorNotice(ctx), false, "told once per session and provider");
+  clearSessionOptions();
+  assert.equal(takeAdvisorNotice(ctx), true);
+  clearSessionOptions("notice-reset");
 });

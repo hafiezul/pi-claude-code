@@ -5,7 +5,7 @@ import { formatCodeReview, runReviewSubagent } from "./claude-code-review.ts";
 import { captureClaudeCodeRequest, claudeCodeModelId, type CaptureInput } from "./claude-prompt.ts";
 import { CLAUDE_CODE_TOOL_NAMES } from "./claude-tools/names.ts";
 import { activePrimaryCwd } from "./claude-tools/state.ts";
-import { queueCommandReply } from "./command-reply.ts";
+import { commandToolCallId, queueCommand, withUnrunCommands } from "./command-reply.ts";
 import { PROVIDER_ID } from "./model-catalog.ts";
 import { claudeCodeEnv } from "./provider.ts";
 
@@ -263,6 +263,9 @@ export function commandCaptureInput(ctx: { model?: { id: string }; cwd: string; 
   return { ...(model ? { model } : {}), cwd: ctx.cwd, env: claudeCodeEnv(), signal: ctx.signal };
 }
 
+/** Why a queued /code-review didn't run on the model that got its turn. */
+const CODE_REVIEW_UNRUN = `the model was switched before its turn, and only ${PROVIDER_ID} models run it this way. Run /code-review again.`;
+
 /** The custom message type a finished /code-review is posted as. */
 export const CODE_REVIEW_MESSAGE = "code-review";
 
@@ -354,10 +357,22 @@ function sameSession(ctx: ExtensionCommandContext, id: string): boolean {
  * Register `/code-review`, `/simplify`, `/security-review` and `/init`. They need
  * Claude Code mode, since Claude Code's prompts call its tools by name. code-review
  * runs as in Claude Code: a subagent reviews, and the findings, as Claude Code
- * formats them, are posted to the conversation without starting a turn. The others
- * go to Claude as a user message.
+ * formats them, are the command's result (a turn of its own on this extension's
+ * provider, see command-reply.ts; otherwise a notice). The others go to Claude as a
+ * user message.
  */
 export function registerClaudeCodeCommands(pi: ExtensionAPI, modeOn: (ctx: ExtensionCommandContext) => boolean): void {
+  // A queued /code-review whose turn went to another provider, which can't run it (see
+  // command-reply.ts): that model is told it didn't run, and so is the user.
+  pi.on("context", (event, ctx) => {
+    if (ctx.model?.provider === PROVIDER_ID) return undefined;
+    const unrun = withUnrunCommands(ctx.sessionManager.getSessionId(), event.messages, (args) =>
+      `The user typed /code-review${args.trim() ? ` ${args.trim()}` : ""}, but it didn't run: ${CODE_REVIEW_UNRUN}`,
+    );
+    if (!unrun) return undefined;
+    if (ctx.hasUI) ctx.ui.notify(`/code-review didn't run: ${CODE_REVIEW_UNRUN}`, "warning");
+    return { messages: unrun.messages };
+  });
   for (const [name, description] of Object.entries(CLAUDE_CODE_COMMANDS) as Array<[ClaudeCodeCommandName, string]>) {
     pi.registerCommand(name, {
       description,
@@ -368,10 +383,31 @@ export function registerClaudeCodeCommands(pi: ExtensionAPI, modeOn: (ctx: Exten
           ctx.ui.notify(`/${name} needs Claude Code mode: select a Claude model (and leave PI_CLAUDE_CODE_TOOLS on).`, "warning");
           return;
         }
-        // The command isn't part of the running turn, so stopping that turn doesn't drop it.
-        // It runs where Claude's tools do: in the worktree, after EnterWorktree.
-        const input = commandCaptureInput({ model: ctx.model, cwd: activePrimaryCwd(ctx) });
         const review = name === "code-review";
+        // On this extension's provider, /code-review is a turn of its own: the provider has
+        // the Skill tool run the review, so hosts show it as work with its duration (and
+        // stopping the turn stops it), then answers with the findings as a normal reply
+        // (command-reply.ts). A running turn finishes first.
+        if (
+          review &&
+          ctx.mode !== "print" &&
+          ctx.mode !== "json" &&
+          ctx.model?.provider === PROVIDER_ID &&
+          pi.getActiveTools().includes("Skill")
+        ) {
+          const prompt = codeReviewPrompt(args);
+          const toolArgs: Record<string, string> = { skill: "code-review" };
+          if (args.trim()) toolArgs.args = args.trim();
+          queueCommand(session, prompt, args, { id: commandToolCallId(), name: "Skill", arguments: toolArgs });
+          pi.sendMessage(
+            { customType: CODE_REVIEW_MESSAGE, content: prompt, display: false, details: { args: args.trim() } },
+            ctx.isIdle() ? { triggerTurn: true } : { deliverAs: "followUp", triggerTurn: true },
+          );
+          return;
+        }
+        // Otherwise the command isn't part of the running turn, so stopping that turn doesn't
+        // drop it. It runs where Claude's tools do: in the worktree, after EnterWorktree.
+        const input = commandCaptureInput({ model: ctx.model, cwd: activePrimaryCwd(ctx) });
         const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
         let body: string | undefined;
         try {
@@ -402,18 +438,6 @@ export function registerClaudeCodeCommands(pi: ExtensionAPI, modeOn: (ctx: Exten
         }
         if (review) {
           // As in Claude Code, the findings are the command's output; Claude sees them from the next turn on.
-          // Hosts show a custom message as a notice, so on this extension's own provider the
-          // findings come back as the reply to a turn that the provider answers without
-          // calling Claude (command-reply.ts). A running turn finishes first.
-          if (ctx.mode !== "print" && ctx.mode !== "json" && ctx.model?.provider === PROVIDER_ID) {
-            const prompt = codeReviewPrompt(args);
-            queueCommandReply(session, prompt, body.trim());
-            pi.sendMessage(
-              { customType: CODE_REVIEW_MESSAGE, content: prompt, display: false, details: { args: args.trim() } },
-              ctx.isIdle() ? { triggerTurn: true } : { deliverAs: "followUp", triggerTurn: true },
-            );
-            return;
-          }
           pi.sendMessage({ customType: CODE_REVIEW_MESSAGE, content: codeReviewMessage(args, body), display: true, details: { args: args.trim() } }, { triggerTurn: false });
           // `pi -p` prints only an assistant reply, and Pi sends other stdout writes to stderr.
           if (ctx.mode === "print") writeSync(1, `${body.trim()}\n`);

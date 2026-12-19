@@ -170,6 +170,7 @@ export function hydrateSessionOptions(ctx: Partial<ExtensionContext>): ClaudeSes
 export function clearSessionOptions(ctx?: Partial<ExtensionContext> | string): void {
   if (ctx === undefined) {
     optionsBySession.clear();
+    advisorNotices.clear();
     activeSessionKey = DEFAULT_SESSION_KEY;
     return;
   }
@@ -183,7 +184,9 @@ export function clearSessionOptions(ctx?: Partial<ExtensionContext> | string): v
  * Claude Code reaches Anthropic's API, which runs the advisor tool. Claude models on
  * other providers go through Pi's own Anthropic client to whatever endpoint the
  * provider uses, and an endpoint that doesn't support the tool rejects the whole
- * request, so the advisor stays off for them.
+ * request, so the advisor stays off for them. That includes Pi's own Anthropic
+ * provider, on purpose: the extension keeps no list of providers to vouch for, and
+ * there the tool used to go without the reference that loads it, so it never ran.
  */
 export function advisorSupported(model: { provider?: string } | undefined): boolean {
   return model?.provider === PROVIDER_ID;

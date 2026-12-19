@@ -16,7 +16,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         # The lowest version package.json's engines field allows.
-        node: [22]
+        node: ['22.19.0']
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

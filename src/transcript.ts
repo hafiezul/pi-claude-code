@@ -416,6 +416,20 @@ export function advisorTimeline(messages: Message[]): { fromStart: boolean; ever
 }
 
 /**
+ * Take the advisor's `tool_addition` / `tool_removal` references out of a plan, for a
+ * request that goes without the advisor tool (see advisorForRequest): a reference to a
+ * tool the request doesn't declare would be rejected.
+ */
+export function dropAdvisorReferences(plan: NativeTranscriptPlan): void {
+  const isAdvisorReference = (block: Record<string, unknown>) =>
+    (block.type === "tool_addition" || block.type === "tool_removal") &&
+    (block.tool as { name?: unknown } | undefined)?.name === "advisor";
+  plan.systemInjections = plan.systemInjections
+    .map((injection) => ({ ...injection, content: injection.content.filter((block) => !isAdvisorReference(block)) }))
+    .filter((injection) => injection.content.length > 0);
+}
+
+/**
  * Build Anthropic's cache-preserving native representation of transcript tool changes.
  * The placeholder keeps deferred-tool prompt scaffolding stable from the first request.
  * `claudeTools` names Claude Code's own tools, which keep their real names. With

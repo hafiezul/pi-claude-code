@@ -15,7 +15,7 @@ import {
 } from "../src/claude-commands.ts";
 import { formatCodeReview, setReviewSubagentRunner, type ReviewSubagentInput } from "../src/claude-code-review.ts";
 import { claudeSkillTool } from "../src/claude-tools/skill.ts";
-import { takeCommandReply } from "../src/command-reply.ts";
+import { queueCommand, queuedCommandCall, takeCommandTurn, withUnrunCommands } from "../src/command-reply.ts";
 import { bindToolRuntime, disposeSessionState, getSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "../src/claude-tools/state.ts";
 
 const TOOLS = [{ name: "Read", description: "Reads a file.", input_schema: { type: "object" } }];
@@ -257,12 +257,15 @@ function fakePi() {
   const commands = new Map<string, any>();
   const sent: Array<{ message: string; options?: unknown }> = [];
   const posted: Array<{ message: any; options?: unknown }> = [];
+  const handlers = new Map<string, (event: any, ctx: any) => any>();
   const pi = {
+    on: (event: string, handler: (event: any, ctx: any) => any) => handlers.set(event, handler),
     registerCommand: (name: string, options: any) => commands.set(name, options),
+    getActiveTools: () => ["Read", "Skill"],
     sendUserMessage: (message: string, options?: unknown) => sent.push({ message, options }),
     sendMessage: (message: any, options?: unknown) => posted.push({ message, options }),
   };
-  return { pi, commands, sent, posted };
+  return { pi, commands, sent, posted, handlers };
 }
 
 /** A review subagent that answers `report`, recording what it was asked. */
@@ -315,28 +318,49 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
   assert.equal(sent.length, 0);
   assert.match(notes[0]![0], /needs Claude Code mode/u);
 
-  // code-review runs in a subagent with a fresh context. On this extension's provider its
-  // findings, as Claude Code formats them, come back as the reply to a turn that the
-  // provider answers without calling Claude, so hosts show them as a normal response.
+  // On this extension's provider, /code-review is a turn of its own: the provider answers
+  // it with a Skill call, so the review runs as a tool that hosts show as work, then with
+  // the findings, as Claude Code formats them, as a normal reply.
   modeOn = true;
   const reviews = fakeReviewer(t, "[]");
   const posted = (fakePiInstance as any).posted as Array<{ message: any; options?: unknown }>;
-  await commands.get("code-review").handler("low", { ...ctx, thinkingLevel: "high" });
+  const prompt = "<command-name>/code-review</command-name>\n<command-args>latest commit, then the tests</command-args>";
+  await commands.get("code-review").handler(" latest commit, then the tests ", { ...ctx, thinkingLevel: "high" });
   assert.equal(sent.length, 0);
-  assert.deepEqual(reviews.map(({ signal: _signal, ...call }) => call), [
-    { prompt: "<command-name>/code-review</command-name>\nExpanded /code-review low", cwd: fake.cwd, model: "claude-code/claude-opus-5-5", effort: "high" },
-  ]);
+  assert.equal(reviews.length, 0, "the review waits for its turn");
   assert.deepEqual(posted, [
     {
-      message: { customType: "code-review", content: "<command-name>/code-review</command-name>\n<command-args>low</command-args>", display: false, details: { args: "low" } },
+      message: { customType: "code-review", content: prompt, display: false, details: { args: "latest commit, then the tests" } },
       options: { triggerTurn: true },
     },
   ]);
-  const turn = (text: string) => [{ role: "user", content: [{ type: "text", text }], timestamp: 1 }] as never;
-  const prompt = "<command-name>/code-review</command-name>\n<command-args>low</command-args>";
-  assert.equal(takeCommandReply("typed-commands", turn("something else")), undefined, "another turn goes to Claude");
-  assert.equal(takeCommandReply("typed-commands", turn(prompt)), "Formatted: []");
-  assert.equal(takeCommandReply("typed-commands", turn(prompt)), undefined, "handed out once");
+  const user = (text: string) => ({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+  assert.equal(takeCommandTurn("typed-commands", [user("something else")] as never), undefined, "another turn goes to Claude");
+  const first = takeCommandTurn("typed-commands", [user(prompt)] as never) as { toolCalls: any[] };
+  assert.equal(first.toolCalls.length, 1);
+  const [call] = first.toolCalls;
+  assert.match(call.id, /^toolu_pi[0-9a-f]{24}$/u);
+  assert.deepEqual([call.name, call.arguments], ["Skill", { skill: "code-review", args: "latest commit, then the tests" }]);
+
+  // The Skill tool runs it with the user's own words, which a call from Claude couldn't pass.
+  bindToolRuntime({ sendMessage() {}, appendEntry() {} } as any);
+  const result = await claudeSkillTool.execute(call.id, call.arguments, undefined, undefined, { ...ctx, thinkingLevel: "high" } as any);
+  assert.deepEqual(reviews.map(({ signal: _signal, ...input }) => input), [
+    {
+      prompt: "<command-name>/code-review</command-name>\nExpanded /code-review latest commit, then the tests",
+      cwd: fake.cwd,
+      model: "claude-code/claude-opus-5-5",
+      effort: "high",
+    },
+  ]);
+  await assert.rejects(claudeSkillTool.execute("toolu_claude", call.arguments, undefined, undefined, ctx as any), /doesn't take "commit,"/u);
+  const reply = takeCommandTurn("typed-commands", [
+    user(prompt),
+    { role: "assistant", content: [{ type: "toolCall", ...call }], timestamp: 2 },
+    { role: "toolResult", toolCallId: call.id, toolName: "Skill", content: result.content, isError: false, timestamp: 3 },
+  ] as never);
+  assert.deepEqual(reply, { reply: "Formatted: []" });
+  assert.equal(takeCommandTurn("typed-commands", [user(prompt)] as never), undefined, "handed out once");
 
   // A running turn finishes first.
   idle = false;
@@ -344,7 +368,16 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
   assert.deepEqual(posted.at(-1)?.options, { deliverAs: "followUp", triggerTurn: true });
   idle = true;
   posted.length = 0;
-  takeCommandReply("typed-commands", turn(prompt));
+  takeCommandTurn("typed-commands", [user("<command-name>/code-review</command-name>\n<command-args>low</command-args>")] as never);
+  reviews.length = 0;
+
+  // Without the Skill tool, the review runs in the command and is posted as a notice.
+  fakePiInstance.pi.getActiveTools = () => ["Read"];
+  await commands.get("code-review").handler("low", ctx);
+  assert.equal(reviews.length, 1);
+  assert.equal(posted.at(-1)?.message.display, true);
+  fakePiInstance.pi.getActiveTools = () => ["Read", "Skill"];
+  posted.length = 0;
 
   // Claude models on other providers keep the notice: the extension can't answer their turns.
   const otherCtx = { ...ctx, model: { provider: "example-gateway", api: "anthropic-messages", id: "claude-opus-5-5" } };
@@ -357,11 +390,11 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
   ]);
   // A subagent that fails, or ends without an answer, is reported, and nothing is posted.
   setReviewSubagentRunner(async () => ({ report: "Subagent failed (exit 1): no model", exitCode: 1 }));
-  await commands.get("code-review").handler("", ctx);
+  await commands.get("code-review").handler("", otherCtx);
   assert.equal(posted.length, 1);
   assert.deepEqual(notes.at(-1), ["/code-review's subagent failed: Subagent failed (exit 1): no model", "error"]);
   setReviewSubagentRunner(async () => ({ report: "(no output)", exitCode: 0 }));
-  await commands.get("code-review").handler("", ctx);
+  await commands.get("code-review").handler("", otherCtx);
   assert.equal(posted.length, 1);
   assert.deepEqual(notes.at(-1), ["/code-review's subagent finished without an answer", "error"]);
   setReviewSubagentRunner();
@@ -526,4 +559,46 @@ test("the Skill tool loads Claude Code's built-in commands", async (t) => {
   assert.equal(sent.length, steered, "no instructions are steered into the conversation");
   assert.equal(reviews[0]!.prompt, "<command-name>/code-review</command-name>\nExpanded /code-review low 12");
   assert.equal(reviews[0]!.model, "claude-code/claude-opus-5-5");
+});
+
+test("a typed /code-review answers its turn with its tools' results, or leaves it to Claude", () => {
+  const prompt = (args: string) => `<command-name>/code-review</command-name>\n<command-args>${args}</command-args>`;
+  const custom = (args: string) => ({ role: "custom", customType: "code-review", content: prompt(args), display: false, timestamp: 1 });
+  const call = (id: string, args: string) => ({ id, name: "Skill", arguments: { skill: "code-review", args } });
+  const ran = (calls: any[], results: Array<[string, string, boolean]>) => [
+    { role: "assistant", content: calls.map((c) => ({ type: "toolCall", ...c })), timestamp: 2 },
+    ...results.map(([id, text, isError]) => ({ role: "toolResult", toolCallId: id, toolName: "Skill", content: [{ type: "text", text }], isError, timestamp: 3 })),
+  ];
+
+  // Pi may deliver two queued reviews as one turn: both run, and both results answer it.
+  queueCommand("turns", prompt("low"), "low", call("toolu_pia", "low"));
+  queueCommand("turns", prompt("high"), "high", call("toolu_pib", "high"));
+  const asked = [custom("low"), custom("high")];
+  assert.deepEqual(takeCommandTurn("turns", asked as never), { toolCalls: [call("toolu_pia", "low"), call("toolu_pib", "high")] });
+  queuedCommandCall("toolu_pia")!.finish("Low findings");
+  const calls = [call("toolu_pia", "low"), call("toolu_pib", "high")];
+  assert.deepEqual(
+    takeCommandTurn("turns", [...asked, ...ran(calls, [["toolu_pia", "raw", false], ["toolu_pib", "<tool_use_error>No model</tool_use_error>", true]])] as never),
+    { reply: "Low findings\n\n/code-review didn't finish: No model" },
+  );
+  assert.equal(queuedCommandCall("toolu_pia"), undefined, "handed out once");
+
+  // With the user's own message in the turn, the review still runs, and Claude answers both.
+  queueCommand("turns", prompt("low"), "low", call("toolu_pic", "low"));
+  const mixed = [custom("low"), { role: "user", content: "and fix it", timestamp: 1 }];
+  assert.deepEqual(takeCommandTurn("turns", mixed as never), { toolCalls: [call("toolu_pic", "low")] });
+  queuedCommandCall("toolu_pic")!.finish("Findings");
+  assert.equal(takeCommandTurn("turns", [...mixed, ...ran([call("toolu_pic", "low")], [["toolu_pic", "raw", false]])] as never), undefined);
+  assert.equal(queuedCommandCall("toolu_pic"), undefined);
+
+  // Claude's own tool calls are left alone.
+  queueCommand("turns", prompt("low"), "low", call("toolu_pid", "low"));
+  assert.equal(takeCommandTurn("turns", [custom("low"), ...ran([call("toolu_claude", "low")], [["toolu_claude", "raw", false]])] as never), undefined);
+  assert.ok(queuedCommandCall("toolu_pid"));
+
+  // Another provider got the turn: it can't run the review, so it's told, and the command is dropped.
+  const unrun = withUnrunCommands("turns", [custom("low")], (args) => `didn't run: ${args}`);
+  assert.deepEqual(unrun, { messages: [{ ...custom("low"), content: "didn't run: low" }], args: ["low"] });
+  assert.equal(queuedCommandCall("toolu_pid"), undefined);
+  assert.equal(withUnrunCommands("turns", [custom("low")], () => ""), undefined);
 });

@@ -4,6 +4,7 @@ import type { AssistantMessage, Message, Model, Tool } from "@earendil-works/pi-
 import {
   ADVISOR_SECTION,
   advisorTimeline,
+  dropAdvisorReferences,
   buildExtraBody,
   getInitialSystemMessages,
   makeReplayDiagnostic,
@@ -396,6 +397,12 @@ test("adds and removes the advisor where its prompt section changes", () => {
   // Without the advisor declared in the request, its references stay out.
   const without = prepareNativeTranscript(messages, true, new Set(), false)!;
   assert.deepEqual(without.systemInjections.flatMap((injection) => injection.content.filter((block) => block.type !== "text")), []);
+  // A request that leaves the advisor out after all drops them from the plan, and an
+  // injection that held only a reference goes too.
+  const dropped = structuredClone(plan);
+  dropped.systemInjections.push({ beforeAssistant: null, content: [reference("tool_addition")] });
+  dropAdvisorReferences(dropped);
+  assert.deepEqual(dropped.systemInjections, without.systemInjections);
 
   // On from the first turn: the first system message loads it (referenceDeferredAdvisor), and a
   // patch that leaves the section as it was adds nothing.

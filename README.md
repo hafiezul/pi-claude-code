@@ -192,7 +192,7 @@ With Claude Code mode on, Claude Code's built-in commands work in Pi:
 | `/batch <instruction>` | Plans a large change and runs parallel worktree agents. |
 | `/debug [issue]` | Investigates and diagnoses an issue. |
 | `/fast [on\|off]` | Toggles Claude Code fast mode (`speed: "fast"` + `fast-mode-2026-02-01` beta) on supported models. |
-| `/advisor [fable\|opus\|sonnet\|off]` | Enables Anthropic's server-side `advisor_20260301` tool so Claude can consult a stronger model mid-turn. |
+| `/advisor [fable\|opus\|sonnet\|off]` | Enables Anthropic's server-side `advisor_20260301` tool so Claude can consult a stronger model mid-turn. Only with `claude-code` models. |
 | `/output-style [style]` | Lists or switches output styles (`default`, `Concise`, `Explanatory`, `Learning`, `Proactive`, and `.claude/output-styles/*.md`). |
 
 Claude can also start them (plus Claude Code's other built-in skills advertised
