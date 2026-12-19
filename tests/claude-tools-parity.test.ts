@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import claudeCodeExtension from "../src/index.ts";
@@ -19,6 +19,7 @@ import { expandSkillBody } from "../src/claude-tools/skill.ts";
 import {
   bindToolRuntime,
   disposeSessionState,
+  ensureTaskDir,
   ENVIRONMENT_UPDATE_MESSAGE,
   FINDINGS_ENTRY_TYPE,
   getSessionState,
@@ -902,4 +903,56 @@ test("Agent built-in definitions (Explore, Plan, ...) and .claude/agents/*.md fr
   assert.equal(custom.isolation, "worktree");
   assert.equal(custom.background, false);
   assert.equal(custom.systemPrompt, "Review carefully.");
+});
+
+test("task output folders are private to the current user", { skip: process.platform === "win32" ? "POSIX permissions" : false }, async (t) => {
+  const temp = await mkdtemp(join(tmpdir(), "pi-cc-taskdir-"));
+  const previousTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = temp;
+  const contexts: Array<{ sessionManager: { getSessionId: () => string } }> = [];
+  const context = (id: string) => {
+    const ctx = { sessionManager: { getSessionId: () => id } };
+    contexts.push(ctx);
+    return ctx as never;
+  };
+  t.after(async () => {
+    for (const ctx of contexts) disposeSessionState(ctx as never);
+    if (previousTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previousTmpdir;
+    await rm(temp, { recursive: true, force: true });
+  });
+  const taskRoot = join(temp, `pi-claude-code-tasks-${process.getuid!()}`);
+
+  // A new parent and session folder are created without group or other access.
+  const dir = await ensureTaskDir(context("taskdir-new"));
+  assert.equal(dir, join(taskRoot, "taskdir-new"));
+  assert.equal((await stat(taskRoot)).mode & 0o777, 0o700);
+  assert.equal((await stat(dir)).mode & 0o777, 0o700);
+
+  // A parent that is open to others may hold entries planted meanwhile (here a session
+  // folder that is a symlink to someone else's folder): it is left alone, and task
+  // output goes to a fresh private folder instead.
+  await chmod(taskRoot, 0o777);
+  const elsewhere = join(temp, "elsewhere");
+  await mkdir(elsewhere);
+  await symlink(elsewhere, join(taskRoot, "taskdir-loose"));
+  const loose = await ensureTaskDir(context("taskdir-loose"));
+  const fallback = dirname(loose);
+  assert.ok(fallback.startsWith(`${taskRoot}-`), loose);
+  assert.equal((await lstat(fallback)).mode & 0o777, 0o700);
+  assert.equal((await lstat(loose)).isDirectory(), true);
+  assert.equal((await stat(taskRoot)).mode & 0o777, 0o777, "the open folder is not touched");
+
+  // So is a symlink in the parent's place, as another account could make one first.
+  await rm(taskRoot, { recursive: true, force: true });
+  await symlink(elsewhere, taskRoot);
+  const linked = await ensureTaskDir(context("taskdir-symlink"));
+  assert.equal(dirname(linked), fallback);
+  assert.equal((await lstat(taskRoot)).isSymbolicLink(), true);
+  assert.deepEqual(await readdir(elsewhere), [], "nothing was written into the other folder");
+
+  // And a file in its place.
+  await rm(taskRoot, { force: true });
+  await writeFile(taskRoot, "", { mode: 0o600 });
+  assert.equal(dirname(await ensureTaskDir(context("taskdir-file"))), fallback);
 });

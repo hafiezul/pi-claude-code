@@ -6,8 +6,9 @@ import test from "node:test";
 import { closeClaudeProcesses } from "../src/claude-cli.ts";
 import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
 import { clearSessionOptions, updateSessionOptions } from "../src/claude-session-options.ts";
-import { ADVISOR_REVIEWED, advisorModelName, advisorOutcome, streamClaudeCode } from "../src/stream.ts";
+import { ADVISOR_REVIEWED, advisorForRequest, advisorModelName, advisorOutcome, streamClaudeCode } from "../src/stream.ts";
 import { prepareFrames } from "../src/transcript.ts";
+import { queueCommandReply } from "../src/command-reply.ts";
 
 test("hands Pi a tool call for a tool it never declared", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-claude-code-stream-"));
@@ -125,8 +126,15 @@ for await (const line of input) {
       model,
       {
         systemPrompt: "system",
-        messages: [{ role: "user", content: [{ type: "text", text: "check my plan" }], timestamp: 0 }],
-        tools: [],
+        messages: [
+          {
+            role: "system",
+            content: "system",
+            toolsAdded: [{ name: "lookup", description: "Look something up", parameters: { type: "object" } }],
+            timestamp: 0,
+          },
+          { role: "user", content: [{ type: "text", text: "check my plan" }], timestamp: 0 },
+        ],
       } as never,
       {
         env: { PI_CLAUDE_CODE_COMMAND: executable },
@@ -179,6 +187,15 @@ for await (const line of input) {
   }
 });
 
+test("leaves the advisor out of a request with no loaded tool, such as Pi's compaction summary", () => {
+  // Anthropic rejects a request whose tools are all deferred, and the advisor is deferred.
+  assert.equal(advisorForRequest("opus", []), undefined, "no tools at all");
+  assert.equal(advisorForRequest("opus", [{ name: "later", defer_loading: true }]), undefined, "only deferred tools");
+  assert.equal(advisorForRequest("opus", [{ name: "lookup" }]), "opus");
+  assert.equal(advisorForRequest("opus", undefined), "opus", "Claude Code's own tool list stands");
+  assert.equal(advisorForRequest(undefined, [{ name: "lookup" }]), undefined);
+});
+
 test("names the advisor and words its outcome the way Claude Code does", () => {
   assert.equal(advisorModelName("claude-opus-5-5"), "Opus 5.5");
   assert.equal(advisorModelName("claude-fable-5-2"), "Fable 5.2");
@@ -189,4 +206,27 @@ test("names the advisor and words its outcome the way Claude Code does", () => {
     "Advisor unavailable (overloaded)",
   );
   assert.equal(advisorOutcome({ content: { type: "advisor_result", text: "advice" } }), ADVISOR_REVIEWED);
+});
+
+test("answers a queued command's turn with its output, without starting Claude Code", async () => {
+  const model = CLAUDE_CODE_MODELS.find((candidate) => candidate.id === "claude-opus-5-5")!;
+  // A missing executable: the turn would fail if it reached Claude Code.
+  const options = { env: { PI_CLAUDE_CODE_COMMAND: "/nonexistent/claude" }, sessionId: "command-reply", timeoutMs: 5_000 } as never;
+  const messages = [
+    { role: "system", content: "system", timestamp: 0 },
+    { role: "user", content: [{ type: "text", text: "/code-review" }], timestamp: 1 },
+  ];
+  queueCommandReply("command-reply", "/code-review", "Code review found no issues.");
+  const stream = streamClaudeCode(model, { messages } as never, options);
+  const events: string[] = [];
+  for await (const event of stream) events.push(event.type);
+  const message = await stream.result();
+  assert.deepEqual(events, ["start", "text_start", "text_delta", "text_end", "done"]);
+  assert.equal(message.stopReason, "stop");
+  assert.deepEqual(message.content, [{ type: "text", text: "Code review found no issues." }]);
+  assert.equal(message.usage.input + message.usage.output, 0);
+
+  // Handed out once: the same turn again goes to Claude Code (here: fails to start it).
+  const again = await streamClaudeCode(model, { messages } as never, options).result();
+  assert.equal(again.stopReason, "error");
 });

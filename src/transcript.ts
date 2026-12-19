@@ -397,15 +397,36 @@ function nativeSystemBlocks(message: SystemMessage, claudeTools: ReadonlySet<str
   return blocks;
 }
 
+/** The prompt section that carries the advisor guidance while the advisor is on. */
+export const ADVISOR_SECTION = "claude_advisor";
+
+function advisorSectionOn(message: Message | undefined): boolean | undefined {
+  if (message?.role !== "system" || !message.sections || !(ADVISOR_SECTION in message.sections)) return undefined;
+  return typeof message.sections[ADVISOR_SECTION] === "string";
+}
+
+/**
+ * When the advisor was on in this transcript. Pi records a section that changes
+ * mid-session as a system message patching just that section, at that point, so the
+ * advisor's own tool reference can go there and keep the cached prefix before it.
+ */
+export function advisorTimeline(messages: Message[]): { fromStart: boolean; ever: boolean } {
+  const fromStart = advisorSectionOn(getInitialSystemMessage(messages)) === true;
+  return { fromStart, ever: fromStart || messages.some((message) => advisorSectionOn(message) === true) };
+}
+
 /**
  * Build Anthropic's cache-preserving native representation of transcript tool changes.
  * The placeholder keeps deferred-tool prompt scaffolding stable from the first request.
- * `claudeTools` names Claude Code's own tools, which keep their real names.
+ * `claudeTools` names Claude Code's own tools, which keep their real names. With
+ * `advisor` (the request declares the deferred advisor tool), the system message that
+ * turns the advisor section on or off also adds or removes the advisor there.
  */
 export function prepareNativeTranscript(
   messages: Message[],
   supported: boolean,
   claudeTools: ReadonlySet<string> = new Set(),
+  advisor = false,
 ): NativeTranscriptPlan | undefined {
   const initial = getInitialSystemMessage(messages);
   const initialTools = initial?.toolsAdded ?? [];
@@ -434,10 +455,16 @@ export function prepareNativeTranscript(
     pending = [];
   };
 
+  let advisorOn = advisorSectionOn(initial) === true;
   for (let index = 1; index < messages.length; index++) {
     const message = messages[index]!;
     if (message.role === "system") {
       const blocks = nativeSystemBlocks(message, claudeTools);
+      const on = advisorSectionOn(message);
+      if (on !== undefined && on !== advisorOn) {
+        if (advisor) blocks.push({ type: on ? "tool_addition" : "tool_removal", tool: { type: "tool_reference", name: "advisor" } });
+        advisorOn = on;
+      }
       if (blocks.length) pending.push(blocks);
     } else if (message.role === "assistant" && assistantContent(message).length > 0) {
       flush(assistantOrdinal);

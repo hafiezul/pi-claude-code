@@ -15,6 +15,7 @@ import {
 } from "../src/claude-commands.ts";
 import { formatCodeReview, setReviewSubagentRunner, type ReviewSubagentInput } from "../src/claude-code-review.ts";
 import { claudeSkillTool } from "../src/claude-tools/skill.ts";
+import { takeCommandReply } from "../src/command-reply.ts";
 import { bindToolRuntime, disposeSessionState, getSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "../src/claude-tools/state.ts";
 
 const TOOLS = [{ name: "Read", description: "Reads a file.", input_schema: { type: "object" } }];
@@ -152,20 +153,23 @@ test("lets Claude start code-review with its level, flags and a target, and the 
 async function fakeClaude(
   t: test.TestContext,
   reply: "expand" | "unknown" | "shell-fail" | "format-error" = "expand",
-): Promise<{ executable: string; cwd: string; log: string }> {
+): Promise<{ executable: string; cwd: string; log: string; hold: string }> {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-commands-test-")));
   t.after(() => rm(root, { recursive: true, force: true }));
   const log = join(root, "log.json");
+  // While this file exists, the fake waits before expanding, so a test can cancel it in time.
+  const hold = join(root, "hold");
   const script = join(root, "fake-claude.mjs");
   await writeFile(
     script,
     `#!/usr/bin/env node
-import {writeFileSync} from "node:fs";
+import {existsSync, writeFileSync} from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "auth") {
   console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai"}));
   process.exit(0);
 }
+while (existsSync(${JSON.stringify(hold)})) await new Promise((resolve) => setTimeout(resolve, 10));
 const typed = args[args.length - 1];
 writeFileSync(${JSON.stringify(log)}, JSON.stringify({args, cwd: process.cwd(), base: process.env.ANTHROPIC_BASE_URL}));
 const name = typed.split(" ")[0];
@@ -205,7 +209,7 @@ process.exit(0);
   const executable = process.platform === "win32" ? join(root, "fake-claude.cmd") : script;
   if (executable !== script) await writeFile(executable, `@ECHO off\r\n"${process.execPath}" "${script}" %*\r\n`, "utf8");
   await chmod(executable, 0o755);
-  return { executable, cwd: root, log };
+  return { executable, cwd: root, log, hold };
 }
 
 function useFakeClaude(t: test.TestContext, executable: string): void {
@@ -311,8 +315,9 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
   assert.equal(sent.length, 0);
   assert.match(notes[0]![0], /needs Claude Code mode/u);
 
-  // code-review runs in a subagent with a fresh context; its findings, as Claude Code
-  // formats them, are posted without starting a turn.
+  // code-review runs in a subagent with a fresh context. On this extension's provider its
+  // findings, as Claude Code formats them, come back as the reply to a turn that the
+  // provider answers without calling Claude, so hosts show them as a normal response.
   modeOn = true;
   const reviews = fakeReviewer(t, "[]");
   const posted = (fakePiInstance as any).posted as Array<{ message: any; options?: unknown }>;
@@ -321,6 +326,29 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
   assert.deepEqual(reviews.map(({ signal: _signal, ...call }) => call), [
     { prompt: "<command-name>/code-review</command-name>\nExpanded /code-review low", cwd: fake.cwd, model: "claude-code/claude-opus-5-5", effort: "high" },
   ]);
+  assert.deepEqual(posted, [
+    {
+      message: { customType: "code-review", content: "<command-name>/code-review</command-name>\n<command-args>low</command-args>", display: false, details: { args: "low" } },
+      options: { triggerTurn: true },
+    },
+  ]);
+  const turn = (text: string) => [{ role: "user", content: [{ type: "text", text }], timestamp: 1 }] as never;
+  const prompt = "<command-name>/code-review</command-name>\n<command-args>low</command-args>";
+  assert.equal(takeCommandReply("typed-commands", turn("something else")), undefined, "another turn goes to Claude");
+  assert.equal(takeCommandReply("typed-commands", turn(prompt)), "Formatted: []");
+  assert.equal(takeCommandReply("typed-commands", turn(prompt)), undefined, "handed out once");
+
+  // A running turn finishes first.
+  idle = false;
+  await commands.get("code-review").handler("low", ctx);
+  assert.deepEqual(posted.at(-1)?.options, { deliverAs: "followUp", triggerTurn: true });
+  idle = true;
+  posted.length = 0;
+  takeCommandReply("typed-commands", turn(prompt));
+
+  // Claude models on other providers keep the notice: the extension can't answer their turns.
+  const otherCtx = { ...ctx, model: { provider: "example-gateway", api: "anthropic-messages", id: "claude-opus-5-5" } };
+  await commands.get("code-review").handler("low", otherCtx);
   assert.deepEqual(posted, [
     {
       message: { customType: "code-review", content: "Result of /code-review low:\n\nFormatted: []", display: true, details: { args: "low" } },
@@ -427,11 +455,14 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
         }),
     },
   };
+  // The fake holds its expansion until Escape is in, so it can't finish first.
+  await writeFile(fake.hold, "");
   const loaded = commands.get("init").handler("", tuiCtx);
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.ok(shown, "no loader shown");
   shown.handleInput("\u001b");
   await loaded;
+  await rm(fake.hold);
   shown.dispose?.();
   assert.deepEqual(tuiNotes, ["/init cancelled."]);
   assert.equal(sent.length, before);

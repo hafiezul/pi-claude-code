@@ -17,9 +17,10 @@ import {
 } from "./claude-md.ts";
 import {
   ADVISOR_PROMPT_SECTION,
-  ADVISOR_TOOL_BETA,
+  ADVISOR_UNSUPPORTED_NOTE,
+  advisorSupported,
+  takeAdvisorNotice,
   appendAnthropicBetas,
-  buildAdvisorServerTool,
   clearSessionOptions,
   FAST_MODE_BETA,
   getSessionOptions,
@@ -418,23 +419,15 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     const updated = applyClaudeCodePrompt(request, prompt, { system: !replacesSystemPrompt(process.env) });
     const sessionOpts = getSessionOptions(ctx);
     if (sessionOpts.fastMode) updated.speed = "fast";
-    if (sessionOpts.advisorModel && Array.isArray(updated.tools)) {
-      const hasAdvisor = updated.tools.some((t) => t && typeof t === "object" && (t as { name?: unknown }).name === "advisor");
-      if (!hasAdvisor) updated.tools = [...updated.tools, buildAdvisorServerTool(sessionOpts.advisorModel)];
-    }
+    // No advisor here: it runs only with this extension's provider (see advisorSupported).
     return updated;
   });
 
-  // Add Anthropic beta headers for /fast and /advisor on direct Anthropic Messages Claude models.
+  // Add the /fast beta header on direct Anthropic Messages Claude models.
   pi.on("before_provider_headers", (event, ctx) => {
     const model = ctx.model;
     if (!state.on || !isDirectClaudeModel(model) || model.api !== "anthropic-messages") return;
-    const sessionOpts = getSessionOptions(ctx);
-    const betas = [
-      ...(sessionOpts.fastMode ? [FAST_MODE_BETA] : []),
-      ...(sessionOpts.advisorModel ? [ADVISOR_TOOL_BETA] : []),
-    ];
-    appendAnthropicBetas(event.headers, betas);
+    if (getSessionOptions(ctx).fastMode) appendAnthropicBetas(event.headers, [FAST_MODE_BETA]);
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
@@ -459,10 +452,14 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
       if (stylePrompt) options.sections.claude_output_style = stylePrompt;
     }
 
-    // Advisor guidance (on claude-code provider with captured tools, Pi owns the tool list
-    // and system prompt so toggling /advisor mid-session works without breaking turn 1's prefix).
-    if (sessionOpts.advisorModel) {
+    // Advisor guidance. Pi records a section that changes mid-session as a system message at
+    // that turn, and with captured tool definitions the advisor tool is added or removed there
+    // too (prepareNativeTranscript), so toggling /advisor keeps the cached prefix before it.
+    if (sessionOpts.advisorModel && advisorSupported(ctx.model)) {
       options.sections.claude_advisor = ADVISOR_PROMPT_SECTION;
+    } else if (sessionOpts.advisorModel && ctx.hasUI && takeAdvisorNotice(ctx)) {
+      // Set from PI_CLAUDE_CODE_ADVISOR or an earlier /advisor: say once why it does nothing here.
+      ctx.ui.notify(ADVISOR_UNSUPPORTED_NOTE, "warning");
     }
 
     // One-time, email-free git status snapshot (cached per session so prompt cache stays warm).

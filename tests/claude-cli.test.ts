@@ -17,6 +17,7 @@ import {
 } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
+import { buildAdvisorServerTool } from "../src/claude-session-options.ts";
 
 type Block = Record<string, unknown>;
 type WireMessage = { role: string; content: unknown };
@@ -851,4 +852,51 @@ test("drops replayed thinking so warm and fresh workers send the same prefix", (
   const redacted = [{ role: "assistant", content: [{ type: "redacted_thinking", data: "x" }, text("hi")] }];
   withoutReplayedThinking(redacted);
   assert.deepEqual(redacted[0]!.content, [text("hi")]);
+});
+
+test("loads the deferred advisor with a tool reference, as Claude Code does", () => {
+  const cache = { type: "ephemeral", ttl: "1h" };
+  const advisorReference = { type: "tool_addition", tool: { type: "tool_reference", name: "advisor" } };
+  const frames: NativeFrame[] = [{ type: "user", message: { role: "user", content: [text("hi")] } }];
+  const send = (messages: unknown[], tools: unknown[], atStart = true) =>
+    JSON.parse(
+      rewriteInitialRequest(Buffer.from(JSON.stringify({ messages, tools })), frames, undefined, undefined, undefined, undefined, false, atStart).toString("utf8"),
+    ) as {
+      messages: Array<{ role: string; content: Block[]; output_config?: unknown }>;
+    };
+  const environment = () => ({
+    role: "system",
+    content: [{ ...text("# Environment"), cache_control: cache }],
+    output_config: { effort: "high" },
+  });
+  const piTool = { name: "mcp__pi__codemode", description: "c", input_schema: { type: "object", properties: {} } };
+
+  // Claude Code 2.1.352 with its advisor on ends its first system message with this
+  // reference and moves that message's cache marker onto it.
+  const loaded = send([{ role: "user", content: [text("hi")] }, environment()], [piTool, buildAdvisorServerTool("fable")]);
+  assert.deepEqual(loaded.messages[1], {
+    role: "system",
+    content: [text("# Environment"), { ...advisorReference, cache_control: cache }],
+    output_config: { effort: "high" },
+  });
+
+  // Turned on after the first turn: referenced where that happened (prepareNativeTranscript),
+  // so the first system message, and the cached prefix through it, stay as they were.
+  const later = send([{ role: "user", content: [text("hi")] }, environment()], [piTool, buildAdvisorServerTool("fable")], false);
+  assert.deepEqual(later.messages[1]!.content, [{ ...text("# Environment"), cache_control: cache }]);
+
+  // No advisor in the request: nothing is referenced.
+  const without = send([{ role: "user", content: [text("hi")] }, environment()], [piTool]);
+  assert.deepEqual(without.messages[1]!.content, [{ ...text("# Environment"), cache_control: cache }]);
+
+  // Claude Code already referenced it (its own advisor setting): no second reference.
+  const own = environment();
+  own.content.push(advisorReference as never);
+  const once = send([{ role: "user", content: [text("hi")] }, own], [piTool, buildAdvisorServerTool("fable")]);
+  const references = once.messages.flatMap((message) => message.content).filter((block) => block.type === "tool_addition");
+  assert.equal(references.length, 1);
+
+  // Without a first system message, the reference gets one of its own.
+  const alone = send([{ role: "user", content: [text("hi")] }], [piTool, buildAdvisorServerTool("fable")]);
+  assert.deepEqual(alone.messages[1], { role: "system", content: [advisorReference] });
 });

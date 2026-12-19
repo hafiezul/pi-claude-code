@@ -33,6 +33,11 @@ export const BUILTIN_OUTPUT_STYLES = ["default", "Concise", "Explanatory", "Lear
 export interface ClaudeSessionOptions {
   fastMode: boolean;
   advisorModel?: AdvisorAlias;
+  /**
+   * The advisor last turned on in this session, kept after `/advisor off`: the tool stays
+   * declared once used, so the reference that removes it and the cached prefix hold.
+   */
+  lastAdvisorModel?: AdvisorAlias;
   outputStyle: string;
 }
 
@@ -72,9 +77,11 @@ function parseAdvisorAlias(value: string | undefined): AdvisorAlias | undefined 
 }
 
 function defaultOptions(env: Record<string, string | undefined> = process.env): ClaudeSessionOptions {
+  const advisorModel = parseAdvisorAlias(env[ADVISOR_ENV]);
   return {
     fastMode: envFlagEnabled(env[FAST_MODE_ENV]),
-    advisorModel: parseAdvisorAlias(env[ADVISOR_ENV]),
+    advisorModel,
+    lastAdvisorModel: advisorModel,
     outputStyle: env[OUTPUT_STYLE_ENV]?.trim() || "default",
   };
 }
@@ -112,9 +119,11 @@ export function updateSessionOptions(
   const key = sessionKey(ctx);
   activeSessionKey = key;
   const current = optionsBySession.get(key) ?? defaultOptions();
+  const advisorModel = "advisorModel" in patch ? patch.advisorModel : current.advisorModel;
   const next: ClaudeSessionOptions = {
     fastMode: patch.fastMode ?? current.fastMode,
-    advisorModel: "advisorModel" in patch ? patch.advisorModel : current.advisorModel,
+    advisorModel,
+    lastAdvisorModel: advisorModel ?? current.lastAdvisorModel,
     outputStyle: patch.outputStyle ?? current.outputStyle,
   };
   optionsBySession.set(key, next);
@@ -137,9 +146,11 @@ export function hydrateSessionOptions(ctx: Partial<ExtensionContext>): ClaudeSes
       for (let i = branch.length - 1; i >= 0; i--) {
         const entry = branch[i] as { type?: string; customType?: string; data?: Partial<ClaudeSessionOptions> };
         if (entry?.type === "custom" && entry.customType === SESSION_OPTIONS_ENTRY_TYPE && entry.data) {
+          const advisorModel = parseAdvisorAlias(entry.data.advisorModel);
           const hydrated: ClaudeSessionOptions = {
             fastMode: typeof entry.data.fastMode === "boolean" ? entry.data.fastMode : base.fastMode,
-            advisorModel: parseAdvisorAlias(entry.data.advisorModel),
+            advisorModel,
+            lastAdvisorModel: advisorModel ?? parseAdvisorAlias(entry.data.lastAdvisorModel),
             outputStyle: typeof entry.data.outputStyle === "string" && entry.data.outputStyle.trim()
               ? entry.data.outputStyle.trim()
               : base.outputStyle,
@@ -162,7 +173,37 @@ export function clearSessionOptions(ctx?: Partial<ExtensionContext> | string): v
     activeSessionKey = DEFAULT_SESSION_KEY;
     return;
   }
-  optionsBySession.delete(sessionKey(ctx));
+  const key = sessionKey(ctx);
+  optionsBySession.delete(key);
+  for (const notice of advisorNotices) if (notice.startsWith(`${key}\n`)) advisorNotices.delete(notice);
+}
+
+/**
+ * Whether the advisor applies to this model. Only this extension's provider sends it:
+ * Claude Code reaches Anthropic's API, which runs the advisor tool. Claude models on
+ * other providers go through Pi's own Anthropic client to whatever endpoint the
+ * provider uses, and an endpoint that doesn't support the tool rejects the whole
+ * request, so the advisor stays off for them.
+ */
+export function advisorSupported(model: { provider?: string } | undefined): boolean {
+  return model?.provider === PROVIDER_ID;
+}
+
+/** Why the advisor stays off for a model, for the user. */
+export const ADVISOR_UNSUPPORTED_NOTE = `The advisor runs only with ${PROVIDER_ID} models, so it stays off while this model is selected.`;
+
+const advisorNotices = new Set<string>();
+
+/**
+ * Whether the user still needs telling, in this session, that the advisor stays off for
+ * this model's provider. Records the telling, so `/advisor` and the turn that follows
+ * don't both say it.
+ */
+export function takeAdvisorNotice(ctx: Partial<ExtensionContext>): boolean {
+  const notice = `${sessionKey(ctx)}\n${ctx.model?.provider ?? ""}`;
+  if (advisorNotices.has(notice)) return false;
+  advisorNotices.add(notice);
+  return true;
 }
 
 /** Build Anthropic's native `advisor_20260301` server tool declaration. */
@@ -403,7 +444,8 @@ export function registerClaudeSessionCommands(
         const status = current.advisorModel
           ? `${current.advisorModel} (${resolveAdvisorModelId(current.advisorModel)})`
           : "off";
-        ctx.ui.notify(`Advisor is currently ${status}. Usage: /advisor [fable|opus|sonnet|off]`, "info");
+        const note = current.advisorModel && !advisorSupported(ctx.model) ? ` ${ADVISOR_UNSUPPORTED_NOTE}` : "";
+        ctx.ui.notify(`Advisor is currently ${status}.${note} Usage: /advisor [fable|opus|sonnet|off]`, "info");
         return;
       }
       if (arg === "off" || arg === "none" || arg === "disable") {
@@ -417,7 +459,12 @@ export function registerClaudeSessionCommands(
         return;
       }
       updateSessionOptions(ctx, { advisorModel: alias }, pi);
-      ctx.ui.notify(`Advisor set to ${alias} (${resolveAdvisorModelId(alias)}) for this session.`, "info");
+      const set = `Advisor set to ${alias} (${resolveAdvisorModelId(alias)}) for this session.`;
+      if (advisorSupported(ctx.model)) ctx.ui.notify(set, "info");
+      else {
+        takeAdvisorNotice(ctx);
+        ctx.ui.notify(`${set} ${ADVISOR_UNSUPPORTED_NOTE}`, "warning");
+      }
     },
   });
 
