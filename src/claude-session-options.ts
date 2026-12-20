@@ -192,6 +192,15 @@ export function advisorSupported(model: { provider?: string } | undefined): bool
   return model?.provider === PROVIDER_ID;
 }
 
+/** Whether fast mode (`speed: "fast"` + Anthropic beta header) applies to this model's API. */
+export function fastModeSupported(model: { provider?: string; api?: string } | undefined): boolean {
+  return !!model && (model.provider === PROVIDER_ID || model.api === "anthropic-messages");
+}
+
+/** Why fast mode cannot run on non-Anthropic-Messages APIs (Bedrock Converse, OpenAI Completions, ...). */
+export const FAST_MODE_UNSUPPORTED_NOTE =
+  "Fast mode is only supported on the claude-code provider and Anthropic Messages API models.";
+
 /** Why the advisor stays off for a model, for the user. */
 export const ADVISOR_UNSUPPORTED_NOTE = `The advisor runs only with ${PROVIDER_ID} models, so it stays off while this model is selected.`;
 
@@ -416,6 +425,10 @@ export function registerClaudeSessionCommands(
         return;
       }
 
+      if (nextFast && !fastModeSupported(ctx.model)) {
+        ctx.ui.notify(FAST_MODE_UNSUPPORTED_NOTE, "warning");
+        return;
+      }
       if (nextFast && ctx.model?.provider === PROVIDER_ID && !supportsFastMode(ctx.model.id)) {
         ctx.ui.notify(
           `Model ${ctx.model.id} does not advertise fast mode (available on Opus 5.5, Fable 5.2, Mythos 5.2).`,

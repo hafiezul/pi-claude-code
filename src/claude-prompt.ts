@@ -25,8 +25,8 @@ import { envFlagEnabled } from "./env.ts";
 
 /**
  * Claude Code's own system prompt and tool definitions, for Claude models that Pi
- * reaches through its own Anthropic client (GitHub Copilot, a company gateway, ...)
- * and for codemode script declarations.
+ * reaches through other providers (Anthropic, Amazon Bedrock, OpenRouter, GitHub
+ * Copilot, a company gateway, ...) and for codemode script declarations.
  *
  * Claude Code only builds them while it makes a request, so the extension runs the
  * user's `claude` once against a local server that records the request and answers
@@ -70,8 +70,10 @@ function withoutTotalTokens(text: string): string {
 
 /**
  * The Claude Code model id for a provider's model id: `claude-haiku-5.5` (GitHub
- * Copilot) and `claude-opus-5-5@20261001` (Vertex) become `claude-haiku-5-5` and
- * `claude-opus-5-5`. Claude Code's prompt depends on the model.
+ * Copilot), `claude-opus-5-5@20261001` (Vertex), `anthropic.claude-haiku-4-5-20251001-v1:0`
+ * (Bedrock), and `anthropic/claude-opus-5.5-batch` (OpenRouter) become `claude-haiku-5-5`,
+ * `claude-opus-5-5`, `claude-haiku-4-5`, and `claude-opus-5-5`. Claude Code's prompt
+ * depends on the model.
  */
 export function claudeCodeModelId(id: string): string {
   let model = id.toLowerCase();
@@ -80,7 +82,7 @@ export function claudeCodeModelId(id: string): string {
   return model
     .replace(/[@:].*$/u, "")
     .replace(/(\d)\.(?=\d)/gu, "$1-")
-    .replace(/-(?:v\d+|\d{8})$/u, "");
+    .replace(/(?:-(?:v\d+|\d{8}|batch|fast))+$/u, "");
 }
 
 /**
@@ -653,4 +655,78 @@ export function applyClaudeCodePrompt(
   }
   if (options.system && payload.system !== undefined) output.system = withClaudeCodeSystem(payload.system, prompt);
   return output;
+}
+
+function sanitizeCapturedParameters(inputSchema: Record<string, unknown>): Record<string, unknown> {
+  const copy = structuredClone(inputSchema);
+  delete copy.$schema;
+  return copy;
+}
+
+/** A Pi transcript tool with Claude Code's description and parameters, when it is one of this extension's tools. */
+function withClaudeCodeTranscriptTool(tool: unknown, prompt: ClaudeCodePrompt): unknown {
+  if (!isRecord(tool) || typeof tool.name !== "string" || typeof tool.description !== "string") return tool;
+  if (!isKnownClaudeCodeToolName(tool.name)) return tool;
+  const captured = prompt.tools[tool.name];
+  if (!captured) return tool;
+  const suffix = stripClaudeCodeDescriptionPrefix(tool.name, tool.description);
+  // Another extension's tool named `Read` keeps its own definition.
+  if (suffix === undefined) return tool;
+  return {
+    ...tool,
+    description: captured.description + suffix,
+    parameters: sanitizeCapturedParameters(captured.input_schema),
+  };
+}
+
+/** Prepend Claude Code's prompt and environment note to a Pi system message's `content`, ahead of Pi's `sections`. */
+function prependSystemContent(content: unknown, prefix: string): unknown {
+  if (!prefix) return content;
+  if (typeof content === "string") {
+    if (content === prefix || content.startsWith(`${prefix}\n\n`)) return content;
+    return content ? `${prefix}\n\n${content}` : prefix;
+  }
+  if (Array.isArray(content)) {
+    const first = content[0];
+    if (isRecord(first) && first.type === "text" && typeof first.text === "string") {
+      if (first.text === prefix || first.text.startsWith(`${prefix}\n\n`)) return content;
+    }
+    return [{ type: "text", text: prefix }, ...content];
+  }
+  return prefix;
+}
+
+/**
+ * Give a Pi transcript (for non-`anthropic-messages` APIs such as Bedrock Converse,
+ * OpenAI Completions on OpenRouter, or Pi Messages) Claude Code's tool definitions on
+ * every system message's `toolsAdded`, and, with `system`, Claude Code's system prompt
+ * and environment note ahead of Pi's structured prompt sections.
+ */
+export function applyClaudeCodeTranscript<T>(
+  messages: readonly T[],
+  prompt: ClaudeCodePrompt,
+  options: { system: boolean },
+): T[] {
+  const prefix = [...prompt.system, ...(prompt.environment ? [prompt.environment] : [])].join("\n\n");
+  let sawLeadingSystem = false;
+  return messages.map((raw) => {
+    if (!isRecord(raw) || raw.role !== "system") return raw;
+    const isLeading = !sawLeadingSystem;
+    sawLeadingSystem = true;
+    let next: Record<string, unknown> | undefined;
+    if (isLeading && options.system && prefix) {
+      const updatedContent = prependSystemContent(raw.content, prefix);
+      if (updatedContent !== raw.content) next = { ...raw, content: updatedContent };
+    }
+    if (Array.isArray(raw.toolsAdded)) {
+      let toolsChanged = false;
+      const toolsAdded = raw.toolsAdded.map((tool) => {
+        const updated = withClaudeCodeTranscriptTool(tool, prompt);
+        if (updated !== tool) toolsChanged = true;
+        return updated;
+      });
+      if (toolsChanged) next = { ...(next ?? raw), toolsAdded };
+    }
+    return (next ?? raw) as T;
+  });
 }

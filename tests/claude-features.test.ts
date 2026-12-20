@@ -21,6 +21,8 @@ import {
   buildAdvisorServerTool,
   clearSessionOptions,
   FAST_MODE_BETA,
+  FAST_MODE_UNSUPPORTED_NOTE,
+  fastModeSupported,
   getSessionOptions,
   hydrateSessionOptions,
   listOutputStyles,
@@ -29,7 +31,7 @@ import {
   takeAdvisorNotice,
   updateSessionOptions,
 } from "../src/claude-session-options.ts";
-import { writeForkedSessionFile } from "../src/claude-tools/agents.ts";
+import { resolveAgentModel, writeForkedSessionFile } from "../src/claude-tools/agents.ts";
 import { bindToolRuntime, disposeSessionState } from "../src/claude-tools/state.ts";
 import claudeCodeExtension from "../src/index.ts";
 import { PROVIDER_ID, resolveAdvisorModelId, supportsFastMode } from "../src/model-catalog.ts";
@@ -623,4 +625,44 @@ test("a full reset of session options also forgets which advisor notices were sh
   clearSessionOptions();
   assert.equal(takeAdvisorNotice(ctx), true);
   clearSessionOptions("notice-reset");
+});
+
+test("/fast rejects non-Anthropic-Messages Claude models (Bedrock, OpenRouter OpenAI Completions)", async (t) => {
+  withEnv(t, { PI_CLAUDE_CODE_TOOLS: undefined, [GIT_STATUS_ENV]: "0" });
+  const fake = makeFakePi();
+  claudeCodeExtension(fake.pi);
+  const notes: string[] = [];
+  const bedrockCtx = {
+    cwd: process.cwd(),
+    model: { provider: "amazon-bedrock", api: "bedrock-converse-stream", id: "us.anthropic.claude-opus-5-5" },
+    sessionManager: { getSessionId: () => "bedrock-fast", getBranch: () => [] },
+    hasUI: true,
+    ui: { notify: (msg: string) => notes.push(msg) },
+  };
+  t.after(() => {
+    disposeSessionState(bedrockCtx as any);
+    clearSessionOptions(bedrockCtx as any);
+  });
+  await emit(fake, "session_start", {}, bedrockCtx);
+  await fake.commands.get("fast").handler("on", bedrockCtx);
+  assert.equal(notes.at(-1), FAST_MODE_UNSUPPORTED_NOTE);
+  assert.equal(getSessionOptions(bedrockCtx as any).fastMode, false);
+
+  assert.equal(fastModeSupported({ provider: PROVIDER_ID, api: "claude-code-stream-json" }), true);
+  assert.equal(fastModeSupported({ provider: "anthropic", api: "anthropic-messages" }), true);
+  assert.equal(fastModeSupported({ provider: "amazon-bedrock", api: "bedrock-converse-stream" }), false);
+  assert.equal(fastModeSupported({ provider: "openrouter", api: "openai-completions" }), false);
+});
+
+test("resolveAgentModel preserves Bedrock regional prefixes on the same provider", () => {
+  const available = [
+    { provider: "amazon-bedrock", id: "anthropic.claude-sonnet-5-5" },
+    { provider: "amazon-bedrock", id: "eu.anthropic.claude-sonnet-5-5" },
+    { provider: "amazon-bedrock", id: "us.anthropic.claude-sonnet-5-5" },
+  ];
+  const ctx = {
+    model: { provider: "amazon-bedrock", id: "us.anthropic.claude-opus-5-5" },
+    modelRegistry: { getAvailable: () => available },
+  } as any;
+  assert.equal(resolveAgentModel("sonnet", ctx), "amazon-bedrock/us.anthropic.claude-sonnet-5-5");
 });

@@ -222,7 +222,12 @@ export async function loadAgentDefinition(subagentType: string | undefined, cwd:
   return BUILTIN_AGENT_DEFINITIONS[subagentType] ?? {};
 }
 
-function resolveAgentModel(
+/** Leading Bedrock regional/profile prefix before `anthropic.` (e.g. `us.`, `eu.`, `global.`), if any. */
+function bedrockPrefix(modelId: string | undefined): string | undefined {
+  return modelId?.match(/^([^.]+\.)anthropic\./iu)?.[1]?.toLowerCase();
+}
+
+export function resolveAgentModel(
   alias: string | undefined,
   ctx: Partial<ExtensionToolContext>,
 ): string | undefined {
@@ -232,7 +237,11 @@ function resolveAgentModel(
   const available = ctx.modelRegistry?.getAvailable?.() ?? [];
   const lower = alias.toLowerCase();
   const sameProvider = ctx.model?.provider;
+  const region = bedrockPrefix(ctx.model?.id);
   const preferred =
+    (region
+      ? available.find((m) => m.provider === sameProvider && m.id.toLowerCase().startsWith(region) && m.id.toLowerCase().includes(lower))
+      : undefined) ??
     available.find((m) => m.provider === sameProvider && m.id.toLowerCase().includes(lower)) ??
     available.find((m) => m.id.toLowerCase().includes(lower));
   if (preferred) return `${preferred.provider}/${preferred.id}`;
