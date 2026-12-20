@@ -21,6 +21,7 @@ import {
   activePrimaryCwd,
   activeShellCwd,
   emitTaskNotification,
+  ensureTaskDir,
   ensureTaskOutputPath,
   generateTaskId,
   getSessionState,
@@ -627,11 +628,12 @@ export const claudeBashTool = defineTool({
     const runCwd = activeShellCwd(ctx);
     const timeoutSeconds = bashTimeoutSeconds(params.timeout);
 
-    // Track persistent `cd` on POSIX shells without altering the command's exit code.
+    // Track persistent `cd` on POSIX shells inside the private 0700 session folder without altering exit code.
     let pwdFile: string | undefined;
     let wrappedCommand = params.command;
     if (process.platform !== "win32") {
-      pwdFile = join(tmpdir(), `pi-cc-pwd-${generateTaskId("p")}`);
+      const taskDir = await ensureTaskDir(ctx).catch(() => tmpdir());
+      pwdFile = join(taskDir, `pwd-${generateTaskId("p")}`);
       wrappedCommand = `trap 'pwd -P > ${shellSingleQuote(pwdFile)} 2>/dev/null || true' EXIT\n${params.command}`;
     }
 

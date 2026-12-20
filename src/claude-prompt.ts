@@ -1,19 +1,27 @@
 import http from "node:http";
-import { randomBytes } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { homedir, release as osRelease, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import type { AddressInfo } from "node:net";
-import { captureEnvironment, killProcessTree, readyClaudeCommand, spawnCommand, workerSettings } from "./claude-cli.ts";
 import {
+  captureEnvironment,
+  killProcessTree,
+  readyClaudeCommand,
+  resolveClaudeExecutable,
+  spawnCommand,
+  workerSettings,
+} from "./claude-cli.ts";
+import {
+  CLAUDE_CODE_ACTIVE_TOOL_NAMES,
   CLAUDE_CODE_CORE_TOOL_NAMES,
-  CLAUDE_CODE_TOOL_NAMES,
   isKnownClaudeCodeToolName,
   stripClaudeCodeDescriptionPrefix,
   type ClaudeCodeCoreToolName,
   type ClaudeCodeToolName,
 } from "./claude-tools/names.ts";
+import { envFlagEnabled } from "./env.ts";
 
 /**
  * Claude Code's own system prompt and tool definitions, for Claude models that Pi
@@ -128,6 +136,11 @@ const CAPTURE_REJECTION = Buffer.from(
   }),
 );
 
+/** Set `PI_CLAUDE_CODE_PROMPT_CACHE=0` to disable the on-disk prompt capture cache. */
+export const PROMPT_CACHE_ENV = "PI_CLAUDE_CODE_PROMPT_CACHE";
+
+const PROMPT_CACHE_SCHEMA_VERSION = 1;
+
 export interface CaptureInput {
   /** Claude Code model id; Claude Code's default model when left out. */
   model?: string;
@@ -135,6 +148,10 @@ export interface CaptureInput {
   env?: Record<string, string | undefined>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Skip reading/writing the on-disk prompt cache (e.g. for /claude-code-status). */
+  bypassCache?: boolean;
+  /** Override the cache directory (for tests). */
+  cacheDir?: string;
 }
 
 /** Claude Code's command line for a run against the local recorder. */
@@ -143,7 +160,7 @@ function recorderArgs(input: { model?: string; extraArgs: string[]; settingsPath
     "-p",
     ...(input.model ? ["--model", input.model] : []),
     "--tools",
-    CLAUDE_CODE_TOOL_NAMES.join(","),
+    CLAUDE_CODE_ACTIVE_TOOL_NAMES.join(","),
     ...input.extraArgs,
     "--settings",
     input.settingsPath,
@@ -207,7 +224,7 @@ export async function replayClaudeCodeRequest(
 
   try {
     const settingsPath = join(root, "settings.json");
-    await writeFile(settingsPath, JSON.stringify(input.settings ?? workerSettings({}, [...CLAUDE_CODE_TOOL_NAMES])), "utf8");
+    await writeFile(settingsPath, JSON.stringify(input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES])), "utf8");
 
     let answered = false;
     server = http.createServer((request, response) => {
@@ -338,7 +355,7 @@ export async function captureClaudeCodeRequest<T>(
   try {
     const settingsPath = join(root, "settings.json");
     // Claude Code gets no answer, so it never calls a tool; the deny rules hold anyway.
-    const settings = input.settings ?? workerSettings({}, [...CLAUDE_CODE_TOOL_NAMES]);
+    const settings = input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES]);
     await writeFile(settingsPath, JSON.stringify(settings), "utf8");
     const extraArgs = (await input.args?.(root)) ?? [];
 
@@ -415,13 +432,150 @@ export async function captureClaudeCodeRequest<T>(
   }
 }
 
+function localDateKey(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+/** Detect whether `cwd` is outside git, in a normal checkout, or in a linked worktree (zero subprocesses). */
+async function gitRepoKind(cwd: string): Promise<"none" | "repo" | "worktree"> {
+  let dir = resolve(cwd);
+  for (;;) {
+    try {
+      const info = await lstat(join(dir, ".git"));
+      if (info.isDirectory()) return "repo";
+      if (info.isFile()) return "worktree";
+    } catch {
+      // Walk up.
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return "none";
+    dir = parent;
+  }
+}
+
+function defaultPromptCacheDir(env: Record<string, string | undefined>): string {
+  const xdg = env.XDG_CACHE_HOME?.trim();
+  const base = xdg || join(homedir(), ".cache");
+  return join(base, "pi-claude-code", "prompts");
+}
+
+function promptCacheEnabled(env: Record<string, string | undefined>): boolean {
+  const raw = env[PROMPT_CACHE_ENV];
+  return raw === undefined || raw.trim() === "" ? true : envFlagEnabled(raw);
+}
+
+async function ensurePrivateCacheDir(dir: string): Promise<boolean> {
+  try {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const info = await lstat(dir);
+    if (info.isSymbolicLink() || !info.isDirectory()) return false;
+    if (process.platform !== "win32" && typeof process.getuid === "function") {
+      if (info.uid !== process.getuid()) return false;
+      if ((info.mode & 0o077) !== 0) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isValidCachedPrompt(value: unknown): value is ClaudeCodePrompt {
+  if (!isRecord(value)) return false;
+  if (!Array.isArray(value.system) || value.system.length === 0 || !value.system.every((s) => typeof s === "string")) {
+    return false;
+  }
+  if (value.environment !== undefined && typeof value.environment !== "string") return false;
+  if (!isRecord(value.tools)) return false;
+  for (const name of CLAUDE_CODE_CORE_TOOL_NAMES) {
+    const def = value.tools[name];
+    if (!isRecord(def) || typeof def.description !== "string" || !isRecord(def.input_schema)) return false;
+  }
+  for (const [name, def] of Object.entries(value.tools)) {
+    if (!isKnownClaudeCodeToolName(name) || !isRecord(def) || typeof def.description !== "string" || !isRecord(def.input_schema)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function computePromptCacheFile(
+  input: CaptureInput & { model: string },
+  mergedEnv: Record<string, string | undefined>,
+): Promise<{ dir: string; file: string } | undefined> {
+  if (input.bypassCache || !promptCacheEnabled(mergedEnv)) return undefined;
+  const executable = await resolveClaudeExecutable(mergedEnv);
+  if (!executable) return undefined;
+  try {
+    const realExe = await realpath(executable);
+    const [exeStat, git] = await Promise.all([stat(realExe), gitRepoKind(input.cwd)]);
+    const digest = createHash("sha256")
+      .update(
+        JSON.stringify({
+          schema: PROMPT_CACHE_SCHEMA_VERSION,
+          executable: realExe,
+          mtimeMs: exeStat.mtimeMs,
+          size: exeStat.size,
+          model: input.model,
+          cwd: resolve(input.cwd),
+          date: localDateKey(),
+          git,
+          platform: process.platform,
+          release: osRelease(),
+          shell: mergedEnv.SHELL ?? "",
+          tools: CLAUDE_CODE_ACTIVE_TOOL_NAMES,
+        }),
+      )
+      .digest("hex");
+    const dir = input.cacheDir ?? defaultPromptCacheDir(mergedEnv);
+    return { dir, file: join(dir, `${digest}.json`) };
+  } catch {
+    return undefined;
+  }
+}
+
+async function readCachedPrompt(file: string): Promise<ClaudeCodePrompt | undefined> {
+  try {
+    const raw = await readFile(file, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    return isValidCachedPrompt(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeCachedPrompt(dir: string, file: string, prompt: ClaudeCodePrompt): Promise<void> {
+  if (!(await ensurePrivateCacheDir(dir))) return;
+  const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(prompt), { encoding: "utf8", mode: 0o600 });
+    await rename(tmp, file);
+  } catch {
+    await rm(tmp, { force: true }).catch(() => undefined);
+  }
+}
+
 /**
  * Run Claude Code once against a local server that records its first request, and
  * read its prompt and tools from it. Needs Claude Code installed and logged in.
+ *
+ * Results are cached on disk keyed by Claude Code binary identity, model, cwd,
+ * git/worktree state, OS/shell, and local date so fresh Pi sessions and subagents
+ * skip repeated subprocess captures.
  */
 export async function captureClaudeCodePrompt(input: CaptureInput & { model: string }): Promise<ClaudeCodePrompt> {
+  const mergedEnv = { ...process.env, ...input.env };
+  const cacheTarget = await computePromptCacheFile(input, mergedEnv);
+  if (cacheTarget) {
+    const cached = await readCachedPrompt(cacheTarget.file);
+    if (cached) return cached;
+  }
+
   const marker = `PI_CLAUDE_CODE_PROMPT_END_${randomBytes(12).toString("hex")}`;
-  return captureClaudeCodeRequest({
+  const captured = await captureClaudeCodeRequest({
     ...input,
     what: "Claude Code's system prompt",
     prompt: "Reply with OK.",
@@ -432,6 +586,10 @@ export async function captureClaudeCodePrompt(input: CaptureInput & { model: str
       return ["--append-system-prompt-file", appendPath];
     },
   });
+  if (cacheTarget) {
+    await writeCachedPrompt(cacheTarget.dir, cacheTarget.file, captured);
+  }
+  return captured;
 }
 
 /** A tool definition with Claude Code's description and schema, when it is one of this extension's tools. */

@@ -131,13 +131,16 @@ id.
   subagents and the WebFetch cache. Session start and shutdown dispose it and
   kill its children. Background work reports back as Claude Code's
   `<task-notification>` text in a steering message that starts a turn.
-- `tools.ts` registers all tools. After a capture,
-  `applyCapturedDefinitions` re-registers each with Claude Code's captured
-  description and schema (`$schema` removed), so direct calls, codemode `on`
-  and codemode `only` script declarations all show Claude Code's text.
-  `setDeferredMode` sets the 17 deferred tools' exposure: `deferred` in the
-  `claude_code` namespace while codemode or `tool_search` is active, `direct`
-  otherwise, `hidden` when the mode is off.
+- `tools.ts` registers all tools. Permanently unavailable tools
+  (`DesignSync`) stay `hidden`. After a capture, `applyCapturedDefinitions`
+  re-registers each with Claude Code's captured description and schema
+  (`$schema` removed), so direct calls, codemode `on` and codemode `only`
+  script declarations all show Claude Code's text. `setDeferredMode` sets the
+  20 deferred tools' exposure: `deferred` in the `claude_code` namespace while
+  codemode or `tool_search` is active, `direct` otherwise, `hidden` when the
+  mode is off or under `PI_CLAUDE_CODE_TOOLS=core`, with per-tool direct
+  overrides (`PI_CLAUDE_CODE_DIRECT_TOOLS`, e.g. `ReportFindings` inside
+  `/code-review` subagents).
 
 External programs run with stdin closed (`stdio: ["ignore", ...]`):
 ripgrep with no path argument reads stdin and would otherwise wait forever.
@@ -169,8 +172,11 @@ local `claude`:
   `# Environment` system message and the tool definitions (all 29 names go
   in `--tools`; only `Read`, `Edit`, `Write` and `Bash` are required). The user
   message, whose reminders carry the account's e-mail, is never read.
-- `claude-mode.ts` keeps one capture per model and folder for the session,
-  so the prompt cache holds, and starts it on model selection. An `input`
+- `claude-mode.ts` keeps one capture per model and folder for the session
+  (backed by an on-disk cache under `~/.cache/pi-claude-code/prompts` keyed by
+  Claude Code binary identity, model, cwd, git/worktree state, OS/shell and
+  local date; opt out with `PI_CLAUDE_CODE_PROMPT_CACHE=0`), so fresh sessions
+  and subagents skip repeated captures, and starts it on model selection. An `input`
   handler waits for it and re-registers the tools with its definitions before
   the first request. It refuses the turn if the capture fails (not installed,
   not logged in); a failure is retried on the next turn. On this extension's
@@ -208,9 +214,9 @@ When the current tools include them, the provider:
   tool changes off;
 - replays earlier calls to these tools under their own names, without the
   `mcp__pi__` prefix;
-- writes permission deny rules (`Read(//**)`, `Edit(//**)`, `Write(//**)`,
-  `Glob(//**)`, `Grep(//**)`, `NotebookEdit(//**)`, `Bash(**)`, `Monitor(**)`,
-  `WebFetch(domain:*)`) and a `PreToolUse` hook (matcher `*`) that denies
+- writes permission deny rules (`Read(//**)` — covering `Read` and `Glob` —
+  `Edit(//**)` — covering `Edit`, `Write` and `NotebookEdit` — `Grep(//**)`,
+  `Bash(**)`, `Monitor(**)`, `WebFetch(domain:*)`) and a `PreToolUse` hook (matcher `*`) that denies
   every call into the worker's settings. The scoped rules keep the tools
   declared but deny every call, and they hold even if the hook cannot run,
   which Claude Code treats as non-blocking. Bare or `(*)` rules are avoided:

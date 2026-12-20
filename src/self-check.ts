@@ -4,8 +4,12 @@ import { ALLOW_USAGE_CREDITS_ENV } from "./billing.ts";
 import { captureProcess, claudeEnvironment, getClaudeStatus, resolveClaudeExecutable } from "./claude-cli.ts";
 import { isClaudeModel, MODE_ENV } from "./claude-mode.ts";
 import { captureClaudeCodePrompt, claudeCodeModelId } from "./claude-prompt.ts";
-import { CLAUDE_CODE_TOOL_NAMES, CLAUDE_CODE_UNCAPTURED_TOOL_NAMES } from "./claude-tools/names.ts";
-import { envFlagEnabled, settingOn } from "./env.ts";
+import {
+  CLAUDE_CODE_ACTIVE_TOOL_NAMES,
+  CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS,
+  CLAUDE_CODE_UNCAPTURED_TOOL_NAMES,
+} from "./claude-tools/names.ts";
+import { claudeCodeToolsMode, envFlagEnabled } from "./env.ts";
 import { PROVIDER_ID } from "./model-catalog.ts";
 
 /** The Claude Code release this fork's tool definitions and relay were checked against. */
@@ -15,7 +19,9 @@ export const TESTED_CLAUDE_CODE_VERSION = "2.1.352";
 const REQUIRED_TOOLS = ["Read", "Edit", "Write", "Bash"] as const;
 
 /** The tools Claude Code declares in its own request, so a prompt capture should find all of them. */
-const CAPTURABLE_TOOLS = CLAUDE_CODE_TOOL_NAMES.filter((name) => !CLAUDE_CODE_UNCAPTURED_TOOL_NAMES.has(name));
+const CAPTURABLE_TOOLS = CLAUDE_CODE_ACTIVE_TOOL_NAMES.filter((name) => !CLAUDE_CODE_UNCAPTURED_TOOL_NAMES.has(name));
+
+const CORE_PROFILE_TOOL_COUNT = 6 + CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS.length;
 
 /** `info`: optional, nothing to fix; it doesn't count as a warning. */
 export type CheckStatus = "ok" | "info" | "warn" | "fail" | "skip";
@@ -92,7 +98,8 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
   const platform = input.platform ?? process.platform;
 
   const model = input.model;
-  const modeOn = settingOn(MODE_ENV, true);
+  const toolsMode = claudeCodeToolsMode(process.env, MODE_ENV);
+  const modeOn = toolsMode !== "off";
   const claudeModel = !!model && isClaudeModel(model);
   const modeEnv = input.modeEnv ?? process.env;
   // A Claude model from another provider reaches Claude Code only through the mode,
@@ -170,8 +177,10 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
       detail: `${model.provider}/${model.id} is not a Claude model; the mode turns on when you pick one`,
     });
   } else {
-    const active = CLAUDE_CODE_TOOL_NAMES.filter((name) => input.activeTools.includes(name));
+    const expectedCount = toolsMode === "core" ? CORE_PROFILE_TOOL_COUNT : CLAUDE_CODE_ACTIVE_TOOL_NAMES.length;
+    const active = CLAUDE_CODE_ACTIVE_TOOL_NAMES.filter((name) => input.activeTools.includes(name));
     const missing = REQUIRED_TOOLS.filter((name) => !input.activeTools.includes(name));
+    const profileNote = toolsMode === "core" ? " (core profile)" : "";
     checks.push(
       missing.length
         ? {
@@ -182,7 +191,7 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
         : {
             name: "Claude Code mode",
             status: "ok",
-            detail: `on for ${model.provider}/${model.id}, ${active.length} of ${CLAUDE_CODE_TOOL_NAMES.length} tools active`,
+            detail: `on${profileNote} for ${model.provider}/${model.id}, ${active.length} of ${expectedCount} tools active`,
           },
     );
   }
@@ -198,6 +207,7 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
         cwd: input.cwd,
         env: modeEnv,
         signal: input.signal,
+        bypassCache: true,
         // Shorter than the mode's 60 s so the interactive command answers sooner.
         timeoutMs: input.captureTimeoutMs ?? 30_000,
       });
