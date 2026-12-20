@@ -102,7 +102,9 @@ test("lets a command's read-only git lines run while Claude Code expands it", ()
   assert.deepEqual(settings.permissions.allow, ["Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)"]);
   assert.equal(settings.hooks, undefined, "the deny-everything hook would refuse the git lines");
   const deny: string[] = settings.permissions.deny;
-  assert.ok(deny.some((rule) => rule.startsWith("Edit(")) && deny.some((rule) => rule.startsWith("Write(")));
+  // Edit(//**) covers Edit, Write, and NotebookEdit in Claude Code's permission engine.
+  assert.ok(deny.includes("Edit(//**)") && deny.includes("WebFetch(domain:*)"));
+  assert.ok(!deny.some((rule) => /^(Write|NotebookEdit)\(/u.test(rule)));
   // Claude Code checks the files a git command reads against Read rules.
   assert.ok(!deny.some((rule) => /^(Bash|Read|Glob|Grep)\b/u.test(rule)));
 });
@@ -351,6 +353,7 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
       cwd: fake.cwd,
       model: "claude-code/claude-opus-5-5",
       effort: "high",
+      directTools: ["ReportFindings"],
     },
   ]);
   await assert.rejects(claudeSkillTool.execute("toolu_claude", call.arguments, undefined, undefined, ctx as any), /doesn't take "commit,"/u);

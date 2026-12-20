@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { closeClaudeProcesses, workerSettings } from "../src/claude-cli.ts";
+import { closeClaudeProcesses, replacesSystemPrompt, workerSettings } from "../src/claude-cli.ts";
 import {
   autoMemoryFile,
   claudeProjectSlug,
@@ -21,6 +21,7 @@ import {
 import claudeCodeExtension from "../src/index.ts";
 import { orderContextFiles, planActiveTools, skillsSection, SUBFOLDER_INSTRUCTIONS_MESSAGE, type ModeState } from "../src/claude-mode.ts";
 import {
+  CLAUDE_CODE_ACTIVE_TOOL_NAMES,
   CLAUDE_CODE_DEFERRED_TOOL_NAMES,
   CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
   CLAUDE_CODE_TOOL_DESCRIPTIONS,
@@ -60,7 +61,12 @@ test("worker settings deny every Claude Code tool call twice over", () => {
     hooks: { PreToolUse: Array<{ matcher: string; hooks: Array<{ type: string; command: string }> }> };
   };
   // Scoped rules keep the tools declared to the model but deny every call.
-  assert.deepEqual(settings.permissions.deny, ["Read(//**)", "Edit(//**)", "Write(//**)", "Bash(**)"]);
+  // Claude Code matches Edit, Write and NotebookEdit under Edit(path), so they deduplicate to Edit(//**).
+  assert.deepEqual(settings.permissions.deny, ["Read(//**)", "Edit(//**)", "Bash(**)"]);
+  assert.deepEqual(
+    (workerSettings({}, ["Write", "NotebookEdit"]) as { permissions: { deny: string[] } }).permissions.deny,
+    ["Edit(//**)"],
+  );
   const hook = settings.hooks.PreToolUse[0]!;
   assert.equal(hook.matcher, "*");
   const printed = /^printf '%s' '(.*)'$/u.exec(hook.hooks[0]!.command)?.[1];
@@ -68,7 +74,7 @@ test("worker settings deny every Claude Code tool call twice over", () => {
   assert.equal(JSON.parse(printed!).hookSpecificOutput.permissionDecision, "deny");
   assert.deepEqual(
     (workerSettings({}, ["WebFetch", "Glob", "Grep", "Monitor", "TaskCreate"]) as { permissions: { deny: string[] } }).permissions.deny,
-    ["WebFetch(domain:*)", "Glob(//**)", "Grep(//**)", "Monitor(**)"],
+    ["WebFetch(domain:*)", "Read(//**)", "Grep(//**)", "Monitor(**)"],
   );
   assert.throws(() => workerSettings({}, ["UnknownTool"]), /No deny rule/u);
 });
@@ -257,7 +263,8 @@ test("runs Read, Edit and Bash with Claude Code's parameters", async (t) => {
 test("swaps Pi's core tools for Claude Code's and back", () => {
   const state: ModeState = { on: false, removed: [] };
   const on = planActiveTools(["read", "bash", "edit", "write", "grep", "find", "ls", "todo"], state, true, { platform: "linux" });
-  assert.deepEqual(on.sort(), [...CLAUDE_CODE_TOOL_NAMES, "todo"].sort());
+  assert.deepEqual(on.sort(), [...CLAUDE_CODE_ACTIVE_TOOL_NAMES, "todo"].sort());
+  assert.equal(on.includes("DesignSync"), false, "unavailable tools stay out by default");
   const off = planActiveTools(on, state, false, { platform: "linux" });
   assert.deepEqual(off.sort(), ["bash", "edit", "find", "grep", "ls", "read", "todo", "write"].sort());
 
@@ -599,4 +606,62 @@ test("keeps Claude Code mode active when --exclude-tools blocks a subset (e.g. r
   assert.ok(!fake.active.includes("Edit"));
   assert.ok(!fake.active.includes("Write"));
   assert.ok(!fake.active.includes("Agent"));
+});
+
+test("defers ScheduleWakeup, ReportFindings, ListAgents and Workflow, keeping only Skill and Agent as direct extras", () => {
+  assert.deepEqual([...CLAUDE_CODE_DIRECT_EXTRA_TOOLS], ["Skill", "Agent"]);
+  for (const name of ["ScheduleWakeup", "ReportFindings", "ListAgents", "Workflow"] as const) {
+    assert.ok((CLAUDE_CODE_DEFERRED_TOOL_NAMES as readonly string[]).includes(name), `expected ${name} deferred`);
+  }
+  const swapped = planActiveTools(["codemode", "read", "bash", "edit", "write"], { on: false, removed: [] }, true);
+  assert.deepEqual(swapped.sort(), ["Agent", "Bash", "Edit", "Glob", "Grep", "Read", "Skill", "Write", "codemode"]);
+
+  // Direct-tool overrides (e.g. ReportFindings in a /code-review subagent) activate only that tool.
+  const withReview = planActiveTools(["codemode", "read", "bash", "edit", "write"], { on: false, removed: [] }, true, {
+    directTools: ["ReportFindings"],
+  });
+  assert.ok(withReview.includes("ReportFindings"));
+  assert.equal(withReview.includes("ScheduleWakeup"), false);
+});
+
+test("PI_CLAUDE_CODE_TOOLS=core exposes only Core 6 + Skill and hides overlapping tools", async (t) => {
+  const prevTools = process.env.PI_CLAUDE_CODE_TOOLS;
+  const prevDirect = process.env.PI_CLAUDE_CODE_DIRECT_TOOLS;
+  process.env.PI_CLAUDE_CODE_TOOLS = "core";
+  delete process.env.PI_CLAUDE_CODE_DIRECT_TOOLS;
+  t.after(() => {
+    if (prevTools === undefined) delete process.env.PI_CLAUDE_CODE_TOOLS;
+    else process.env.PI_CLAUDE_CODE_TOOLS = prevTools;
+    if (prevDirect === undefined) delete process.env.PI_CLAUDE_CODE_DIRECT_TOOLS;
+    else process.env.PI_CLAUDE_CODE_DIRECT_TOOLS = prevDirect;
+  });
+
+  const registered = new Map<string, any>();
+  const fake = fakePi();
+  fake.pi.registerTool = (def: any) => {
+    registered.set(def.name, def);
+  };
+  claudeCodeExtension(fake.pi);
+  fake.active = ["codemode", "read", "bash", "edit", "write", "grep", "find", "ls"];
+  await emit(fake, "session_start", {}, { model: { provider: "claude-code", id: "claude-opus-5-5" }, cwd: "/", hasUI: false });
+  assert.deepEqual(fake.active.sort(), ["Bash", "Edit", "Glob", "Grep", "Read", "Skill", "Write", "codemode"]);
+  assert.equal(registered.get("DesignSync")?.exposure, "hidden");
+  assert.equal(registered.get("WebSearch")?.exposure, "hidden");
+  assert.equal(registered.get("ScheduleWakeup")?.exposure, "hidden");
+
+  // PI_CLAUDE_CODE_DIRECT_TOOLS still enables ReportFindings for /code-review subagents under core profile.
+  process.env.PI_CLAUDE_CODE_DIRECT_TOOLS = "ReportFindings";
+  await emit(fake, "model_select", {}, { model: { provider: "claude-code", id: "claude-opus-5-5" }, cwd: "/", hasUI: false });
+  assert.ok(fake.active.includes("ReportFindings"));
+  assert.equal(registered.get("ReportFindings")?.exposure, undefined);
+  assert.equal(registered.get("WebSearch")?.exposure, "hidden");
+});
+
+test("replacesSystemPrompt defaults to Pi's prompt when PI_CLAUDE_CODE_TOOLS=0 unless explicitly overridden", () => {
+  assert.equal(replacesSystemPrompt({}), false);
+  assert.equal(replacesSystemPrompt({ PI_CLAUDE_CODE_TOOLS: "core" }), false);
+  assert.equal(replacesSystemPrompt({ PI_CLAUDE_CODE_TOOLS: "0" }), true);
+  assert.equal(replacesSystemPrompt({ PI_CLAUDE_CODE_TOOLS: "off" }), true);
+  assert.equal(replacesSystemPrompt({ PI_CLAUDE_CODE_TOOLS: "0", PI_CLAUDE_CODE_SYSTEM_PROMPT: "claude" }), false);
+  assert.equal(replacesSystemPrompt({ PI_CLAUDE_CODE_TOOLS: "1", PI_CLAUDE_CODE_SYSTEM_PROMPT: "pi" }), true);
 });

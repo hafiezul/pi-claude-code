@@ -130,15 +130,19 @@ function sanitizeCapturedSchema(inputSchema: Record<string, unknown>): Record<st
 function buildRegistration(
   tool: ToolDefinition<any, any, any>,
   deferredMode: DeferredExposureMode,
+  directOverrides: ReadonlySet<string>,
   captured?: CapturedToolOverride,
 ): ToolDefinition<any, any, any> {
   const spec = CLAUDE_CODE_TOOL_REGISTRY[tool.name as ClaudeCodeToolName];
-  const exposure: ToolExposure | undefined = spec.deferred
-    ? deferredMode === "direct"
-      ? undefined
-      : deferredMode
-    : undefined;
-  const namespace = spec.deferred ? CLAUDE_CODE_NAMESPACE : undefined;
+  const forcedDirect = directOverrides.has(tool.name);
+  const exposure: ToolExposure | undefined = spec.unavailable
+    ? "hidden"
+    : spec.deferred
+      ? forcedDirect || deferredMode === "direct"
+        ? undefined
+        : deferredMode
+      : undefined;
+  const namespace = spec.deferred && !forcedDirect ? CLAUDE_CODE_NAMESPACE : undefined;
   return {
     ...tool,
     ...(captured
@@ -152,12 +156,19 @@ function buildRegistration(
   };
 }
 
+function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) if (!b.has(item)) return false;
+  return true;
+}
+
 /**
  * Manages registration of all Claude Code tools for one ExtensionAPI instance,
  * keeping captured Claude Code definitions and deferred tool exposure in sync.
  */
 export class ClaudeCodeToolRegistrar {
   private deferredMode: DeferredExposureMode = "hidden";
+  private directOverrides = new Set<string>();
   private captured = new Map<ClaudeCodeToolName, CapturedToolOverride>();
 
   constructor(private readonly pi: ExtensionAPI) {
@@ -167,17 +178,19 @@ export class ClaudeCodeToolRegistrar {
   registerAll(): void {
     for (const tool of CLAUDE_CODE_TOOLS) {
       const name = tool.name as ClaudeCodeToolName;
-      this.pi.registerTool(buildRegistration(tool, this.deferredMode, this.captured.get(name)));
+      this.pi.registerTool(buildRegistration(tool, this.deferredMode, this.directOverrides, this.captured.get(name)));
     }
   }
 
-  setDeferredMode(mode: DeferredExposureMode): void {
-    if (this.deferredMode === mode) return;
+  setDeferredMode(mode: DeferredExposureMode, directOverrides: readonly string[] = []): void {
+    const nextOverrides = new Set(directOverrides);
+    if (this.deferredMode === mode && sameStringSet(this.directOverrides, nextOverrides)) return;
     this.deferredMode = mode;
+    this.directOverrides = nextOverrides;
     for (const tool of CLAUDE_CODE_TOOLS) {
       const name = tool.name as ClaudeCodeToolName;
       if (!CLAUDE_CODE_TOOL_REGISTRY[name].deferred) continue;
-      this.pi.registerTool(buildRegistration(tool, this.deferredMode, this.captured.get(name)));
+      this.pi.registerTool(buildRegistration(tool, this.deferredMode, this.directOverrides, this.captured.get(name)));
     }
   }
 
@@ -192,7 +205,7 @@ export class ClaudeCodeToolRegistrar {
         continue;
       }
       this.captured.set(name, def);
-      this.pi.registerTool(buildRegistration(tool, this.deferredMode, def));
+      this.pi.registerTool(buildRegistration(tool, this.deferredMode, this.directOverrides, def));
     }
   }
 }

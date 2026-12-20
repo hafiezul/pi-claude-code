@@ -87,7 +87,7 @@ test("reports a working setup without sending anything upstream", async (t) => {
   assert.deepEqual(checks.Version, { name: "Version", status: "ok", detail: TESTED_CLAUDE_CODE_VERSION });
   assert.equal(checks.Settings.detail, `PI_CLAUDE_CODE_COMMAND=${fake.executable}`);
   assert.equal(checks["Claude Code mode"].status, "ok");
-  assert.match(checks["Claude Code mode"].detail, /6 of 29 tools active/u);
+  assert.match(checks["Claude Code mode"].detail, /6 of 28 tools active/u);
   // Claude Code never sends the uncaptured tools, so all it does send counts as complete.
   assert.equal(checks["Prompt capture"].status, "ok");
   assert.match(checks["Prompt capture"].detail, new RegExp(`all ${CAPTURABLE.length} tool definitions`, "u"));
@@ -224,6 +224,24 @@ test("keeps the untested-version warning when the capture read another Claude Co
   assert.equal(checks["Prompt capture"].status, "ok");
   assert.equal(checks.Version.status, "warn");
   assert.match(checks.Version.detail, /^9\.0\.0, newer than/u);
+});
+
+test("reports the core profile count when PI_CLAUDE_CODE_TOOLS=core", async (t) => {
+  withModeSetting(t, "core");
+  const fake = await fakeClaude(t, { loggedIn: true, version: TESTED_CLAUDE_CODE_VERSION });
+  const env = { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable };
+  const checks = byName(
+    await runSelfCheck({
+      env,
+      modeEnv: env,
+      cwd: fake.cwd,
+      model,
+      activeTools: ["Read", "Edit", "Write", "Bash", "Glob", "Grep", "Skill"],
+      probe: async () => true,
+    }),
+  );
+  assert.equal(checks["Claude Code mode"].status, "ok");
+  assert.match(checks["Claude Code mode"].detail, /on \(core profile\) for .*, 7 of 7 tools active/u);
 });
 
 test("reports the mode setting's actual value when it is off", async (t) => {

@@ -11,7 +11,7 @@ import {
   parseCapturedRequest,
   type ClaudeCodePrompt,
 } from "../src/claude-prompt.ts";
-import { CLAUDE_CODE_TOOL_DESCRIPTIONS, CLAUDE_CODE_TOOL_NAMES } from "../src/claude-tools/names.ts";
+import { CLAUDE_CODE_ACTIVE_TOOL_NAMES, CLAUDE_CODE_TOOL_DESCRIPTIONS } from "../src/claude-tools/names.ts";
 import claudeCodeExtension from "../src/index.ts";
 
 const MARKER = "PI_MARKER_123";
@@ -184,7 +184,51 @@ test("captures the prompt from a local Claude Code run without sending it anywhe
   assert.equal(run.cwd, fake.cwd);
   assert.match(run.base, /^http:\/\/127\.0\.0\.1:\d+\/capture\//u, "Claude Code talks only to the local recorder");
   assert.equal(run.bedrock, null, "a cloud backend would bypass the recorder");
-  assert.deepEqual(run.args.slice(0, 5), ["-p", "--model", "claude-haiku-5-5", "--tools", CLAUDE_CODE_TOOL_NAMES.join(",")]);
+  assert.deepEqual(run.args.slice(0, 5), ["-p", "--model", "claude-haiku-5-5", "--tools", CLAUDE_CODE_ACTIVE_TOOL_NAMES.join(",")]);
+});
+
+test("caches captured prompts on disk and invalidates on binary change, opt-out, or corruption", async (t) => {
+  const fake = await fakeClaude(t, "capture");
+  const cacheDir = join(fake.cwd, "cache");
+  const env = { PI_CLAUDE_CODE_COMMAND: fake.executable };
+
+  // First run populates the disk cache.
+  const first = await captureClaudeCodePrompt({ model: "claude-haiku-5-5", cwd: fake.cwd, env, cacheDir });
+  assert.equal(first.tools.Read.description, "CC Read");
+  const fs = await import("node:fs/promises");
+  await fs.rm(fake.log);
+
+  // Second run returns the cached prompt without spawning Claude Code.
+  const second = await captureClaudeCodePrompt({ model: "claude-haiku-5-5", cwd: fake.cwd, env, cacheDir });
+  assert.deepEqual(second, first);
+  assert.equal(await fs.stat(fake.log).catch(() => undefined), undefined, "cache hit should not spawn claude");
+
+  // bypassCache and PI_CLAUDE_CODE_PROMPT_CACHE=0 force a live capture.
+  await captureClaudeCodePrompt({ model: "claude-haiku-5-5", cwd: fake.cwd, env, cacheDir, bypassCache: true });
+  assert.ok(await fs.stat(fake.log).catch(() => undefined), "bypassCache should spawn claude");
+  await fs.rm(fake.log);
+  await captureClaudeCodePrompt({
+    model: "claude-haiku-5-5",
+    cwd: fake.cwd,
+    env: { ...env, PI_CLAUDE_CODE_PROMPT_CACHE: "0" },
+    cacheDir,
+  });
+  assert.ok(await fs.stat(fake.log).catch(() => undefined), "PI_CLAUDE_CODE_PROMPT_CACHE=0 should spawn claude");
+  await fs.rm(fake.log);
+
+  // A corrupt cache entry falls back to live capture and rewrites valid JSON.
+  const entries = (await fs.readdir(cacheDir)).filter((f) => f.endsWith(".json"));
+  assert.equal(entries.length, 1);
+  await fs.writeFile(join(cacheDir, entries[0]!), "{not valid json", "utf8");
+  const recovered = await captureClaudeCodePrompt({ model: "claude-haiku-5-5", cwd: fake.cwd, env, cacheDir });
+  assert.deepEqual(recovered, first);
+  assert.ok(await fs.stat(fake.log).catch(() => undefined), "corrupt cache should trigger live recapture");
+  await fs.rm(fake.log);
+
+  // Updating the executable (size/mtime change) invalidates the cache key.
+  await fs.appendFile(fake.executable, "\n// upgraded\n", "utf8");
+  await captureClaudeCodePrompt({ model: "claude-haiku-5-5", cwd: fake.cwd, env, cacheDir });
+  assert.ok(await fs.stat(fake.log).catch(() => undefined), "upgraded binary should invalidate cache");
 });
 
 test("direct Claude models get Claude Code's tools and prompt, and need Claude Code", async (t) => {
@@ -223,7 +267,7 @@ test("direct Claude models get Claude Code's tools and prompt, and need Claude C
   const ctx = { model, cwd: fake.cwd, hasUI: true, ui: { notify: (text: string) => notes.push(text) } };
 
   await emit("session_start", {}, ctx);
-  assert.deepEqual(active.sort(), [...CLAUDE_CODE_TOOL_NAMES].sort());
+  assert.deepEqual(active.sort(), [...CLAUDE_CODE_ACTIVE_TOOL_NAMES].sort());
   assert.deepEqual(await emit("input", { text: "hi" }, ctx), [{ action: "continue" }, { action: "continue" }]);
 
   const request = {
@@ -240,6 +284,22 @@ test("direct Claude models get Claude Code's tools and prompt, and need Claude C
     "Pi's prompt",
   ]);
   assert.equal(rewritten.tools[0].description, "CC Read");
+
+  // A turn that bypasses `input` (e.g. slash command or background steer) still gets captured definitions in before_agent_start.
+  const registeredInHook = new Map<string, any>();
+  const pi2 = {
+    ...pi,
+    registerTool: (def: any) => registeredInHook.set(def.name, def),
+    on: (name: string, handler: (event: any, ctx: any) => unknown) => handlers2.set(name, [...(handlers2.get(name) ?? []), handler]),
+  };
+  const handlers2 = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+  claudeCodeExtension(pi2 as never);
+  const emit2 = async (name: string, event: any, c: any) => {
+    for (const handler of handlers2.get(name) ?? []) await handler(event, c);
+  };
+  await emit2("session_start", {}, ctx);
+  await emit2("before_agent_start", { systemPromptOptions: { skills: [], sections: {}, contextFiles: [] } }, ctx);
+  assert.equal(registeredInHook.get("Read")?.description, "CC Read");
 
   // Compaction and summaries (no tools) keep Pi's own request.
   const summary = { ...request, tools: [] };

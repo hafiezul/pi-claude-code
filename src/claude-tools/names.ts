@@ -46,7 +46,28 @@ export const CLAUDE_CODE_TOOL_NAMES = [
 export type ClaudeCodeToolName = (typeof CLAUDE_CODE_TOOL_NAMES)[number];
 
 /**
- * Tools Claude Code defers behind ToolSearch by default.
+ * Tools that cannot work in local Pi sessions (DesignSync needs claude.ai/design
+ * OAuth and always errors). Kept registered as hidden so historical sessions still
+ * recognise the name, but never declared to the model by default.
+ */
+export const CLAUDE_CODE_UNAVAILABLE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "DesignSync",
+]);
+
+/** Every usable Claude Code tool (excludes permanently unavailable tools like DesignSync). */
+export const CLAUDE_CODE_ACTIVE_TOOL_NAMES: readonly ClaudeCodeToolName[] = CLAUDE_CODE_TOOL_NAMES.filter(
+  (name) => !CLAUDE_CODE_UNAVAILABLE_TOOL_NAMES.has(name),
+);
+
+/**
+ * Tools active under `PI_CLAUDE_CODE_TOOLS=core`: the 6 core file/shell/search
+ * replacements plus `Skill` so Claude Code's slash commands and skills work without
+ * exposing overlapping subagent/web/worktree/cron tools.
+ */
+export const CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS = ["Skill"] as const;
+
+/**
+ * Infrequent tools deferred behind `tool_search` / `codemode` by default.
  * When Pi has `tool_search` or `codemode` active, these use `deferred` exposure
  * under {@link CLAUDE_CODE_NAMESPACE} so scripts can call them directly and
  * `tool_search` can load them on demand without bloating the initial prompt.
@@ -65,24 +86,25 @@ export const CLAUDE_CODE_DEFERRED_TOOL_NAMES = [
   "CronCreate",
   "CronDelete",
   "CronList",
+  "ScheduleWakeup",
   "EnterWorktree",
   "ExitWorktree",
   "SendMessage",
+  "ListAgents",
+  "Workflow",
   "PushNotification",
-  "DesignSync",
+  "ReportFindings",
 ] as const;
 
 /**
  * Non-deferred extra Claude Code tools (beyond the 1:1 Pi replacements
- * Read/Edit/Write/Bash/Glob/Grep).
+ * Read/Edit/Write/Bash/Glob/Grep). Kept to everyday orchestration tools so
+ * heavy specialist tools (`ScheduleWakeup`, `ReportFindings`, `ListAgents`,
+ * `Workflow`) stay deferred until needed.
  */
 export const CLAUDE_CODE_DIRECT_EXTRA_TOOLS = [
   "Skill",
   "Agent",
-  "ScheduleWakeup",
-  "ListAgents",
-  "ReportFindings",
-  "Workflow",
 ] as const;
 
 /**
@@ -102,7 +124,8 @@ export const CLAUDE_CODE_NAMESPACE: ToolNamespace = {
   aliases: ["claude-code", "claude"],
   description:
     "Claude Code built-in tools: NotebookEdit, WebFetch, WebSearch, TaskCreate/Get/List/Update/Stop, " +
-    "Monitor, CronCreate/Delete/List, EnterWorktree, ExitWorktree, SendMessage, PushNotification, DesignSync.",
+    "Monitor, CronCreate/Delete/List, ScheduleWakeup, EnterWorktree, ExitWorktree, SendMessage, ListAgents, " +
+    "Workflow, PushNotification, ReportFindings.",
 };
 
 export interface ClaudeCodeToolSpec {
@@ -116,8 +139,10 @@ export interface ClaudeCodeToolSpec {
    * the universal `PreToolUse` deny hook (and `dontAsk`).
    */
   denyRule?: string;
-  /** Whether Claude Code itself defers this tool behind ToolSearch. */
+  /** Whether this tool is deferred behind ToolSearch / codemode by default. */
   deferred: boolean;
+  /** Whether this tool cannot work in local Pi and stays hidden by default. */
+  unavailable?: boolean;
 }
 
 /**
@@ -182,14 +207,17 @@ const PI_REPLACEMENTS: Partial<Record<ClaudeCodeToolName, string>> = {
   Grep: "grep",
 };
 
+// Claude Code matches file-editing tools (Edit, Write, NotebookEdit) against `Edit(path)`
+// and file-reading/glob tools (Read, Glob) against `Read(path)`; `Write(//**)`,
+// `NotebookEdit(//**)`, and `Glob(//**)` are ignored with a warning.
 const SCOPED_DENY_RULES: Partial<Record<ClaudeCodeToolName, string>> = {
   Read: "Read(//**)",
   Edit: "Edit(//**)",
-  Write: "Write(//**)",
+  Write: "Edit(//**)",
   Bash: "Bash(**)",
-  Glob: "Glob(//**)",
+  Glob: "Read(//**)",
   Grep: "Grep(//**)",
-  NotebookEdit: "NotebookEdit(//**)",
+  NotebookEdit: "Edit(//**)",
   WebFetch: "WebFetch(domain:*)",
   Monitor: "Monitor(**)",
 };
@@ -203,6 +231,7 @@ export const CLAUDE_CODE_TOOL_REGISTRY: Record<ClaudeCodeToolName, ClaudeCodeToo
       ...(PI_REPLACEMENTS[name] ? { replacesPiTool: PI_REPLACEMENTS[name] } : {}),
       ...(SCOPED_DENY_RULES[name] ? { denyRule: SCOPED_DENY_RULES[name] } : {}),
       deferred: DEFERRED_SET.has(name),
+      ...(CLAUDE_CODE_UNAVAILABLE_TOOL_NAMES.has(name) ? { unavailable: true } : {}),
     },
   ]),
 ) as Record<ClaudeCodeToolName, ClaudeCodeToolSpec>;
@@ -288,9 +317,13 @@ export function denyRulesForTools(claudeTools: readonly string[]): string[] {
   const unknown = claudeTools.filter((name) => !isKnownClaudeCodeToolName(name));
   if (unknown.length) throw new Error(`No deny rule for Claude Code tool: ${unknown.join(", ")}`);
   const rules: string[] = [];
+  const seen = new Set<string>();
   for (const name of claudeTools) {
     const rule = CLAUDE_CODE_TOOL_REGISTRY[name as ClaudeCodeToolName].denyRule;
-    if (rule) rules.push(rule);
+    if (rule && !seen.has(rule)) {
+      seen.add(rule);
+      rules.push(rule);
+    }
   }
   return rules;
 }

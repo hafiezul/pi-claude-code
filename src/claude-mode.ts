@@ -29,16 +29,17 @@ import {
 } from "./claude-session-options.ts";
 import { applyClaudeCodePrompt, captureClaudeCodePrompt, claudeCodeModelId, type ClaudeCodePrompt } from "./claude-prompt.ts";
 import {
+  CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS,
   CLAUDE_CODE_DEFERRED_TOOL_NAMES,
   CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
   CLAUDE_CODE_TOOL_NAMES,
   isKnownClaudeCodeToolName,
   PI_TO_CLAUDE_TOOL,
 } from "./claude-tools/names.ts";
-import { SUBAGENT_TOOLS_ENV } from "./claude-tools/agents.ts";
+import { SUBAGENT_DIRECT_TOOLS_ENV, SUBAGENT_TOOLS_ENV } from "./claude-tools/agents.ts";
 import { activePrimaryCwd, disposeSessionState, emitSteerMessage, getSessionState } from "./claude-tools/state.ts";
 import { registerClaudeCodeTools, type DeferredExposureMode } from "./claude-tools/tools.ts";
-import { settingOn } from "./env.ts";
+import { claudeCodeToolsMode, settingOn } from "./env.ts";
 import { PROVIDER_ID, supportsEffortMessages } from "./model-catalog.ts";
 
 /**
@@ -107,10 +108,22 @@ export interface PlanActiveToolsOptions {
    */
   deferTools?: boolean;
   /**
+   * Tool profile: `full` (default) exposes all usable Claude Code tools (with
+   * infrequent tools deferred when codemode/tool_search is active); `core`
+   * exposes only the Core 6 (`Read`, `Edit`, `Write`, `Bash`, `Glob`, `Grep`)
+   * plus `Skill`.
+   */
+  profile?: "full" | "core";
+  /**
    * Explicit Claude Code tool allowlist for a subagent spawned with a `tools:`
    * frontmatter list (e.g. `["Glob", "Grep", "Read"]`).
    */
   explicitTools?: string[];
+  /**
+   * Additional Claude Code tools forced direct for this process (e.g.
+   * `ReportFindings` inside a `/code-review` subagent).
+   */
+  directTools?: string[];
 }
 
 /**
@@ -142,20 +155,24 @@ export function planActiveTools(
       (replaced.includes("read") || active.includes("Read")) &&
       (replaced.includes("bash") || active.includes("Bash"));
     const includeExtras = options.extraTools ?? hasCorePair;
+    const coreOnly = options.profile === "core";
     const canDefer = active.includes("codemode") || active.includes("tool_search");
     const defer = options.deferTools ?? canDefer;
 
     const extras: string[] = includeExtras
-      ? [
-          "Glob",
-          "Grep",
-          ...CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
-          ...(defer ? [] : CLAUDE_CODE_DEFERRED_TOOL_NAMES),
-        ]
+      ? coreOnly
+        ? ["Glob", "Grep", ...CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS]
+        : [
+            "Glob",
+            "Grep",
+            ...CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
+            ...(defer ? [] : CLAUDE_CODE_DEFERRED_TOOL_NAMES),
+          ]
       : [];
+    const forcedDirect = (options.directTools ?? []).filter(isKnownClaudeCodeToolName);
     const effort = options.effortTool ? [EFFORT_TOOL_NAME] : [];
     const kept = active.filter((name) => !replaced.includes(name) && (name !== EFFORT_TOOL_NAME || options.effortTool));
-    return unique([...kept, ...added, ...extras, ...effort]);
+    return unique([...kept, ...added, ...extras, ...forcedDirect, ...effort]);
   }
   // Off. When turning off an active mode, restore the exact Pi tools it took out;
   // otherwise undo a persisted selection that still holds Claude Code's tools.
@@ -253,7 +270,9 @@ function codemodeHidesTools(pi: ExtensionAPI, active: string[]): boolean {
 }
 
 export function registerClaudeCodeMode(pi: ExtensionAPI): void {
-  const modeEnabled = settingOn(MODE_ENV, true);
+  const toolsMode = claudeCodeToolsMode(process.env, MODE_ENV);
+  const modeEnabled = toolsMode !== "off";
+  const profile: "full" | "core" = toolsMode === "core" ? "core" : "full";
   // Registered even with the mode off: a session that used them must still be able
   // to switch back to Pi's tools, which needs the names to be known tools.
   const registrar = registerClaudeCodeTools(pi);
@@ -314,6 +333,10 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
       ?.split(",")
       .map((s) => s.trim())
       .filter(Boolean);
+    const directTools = process.env[SUBAGENT_DIRECT_TOOLS_ENV]
+      ?.split(",")
+      .map((s) => s.trim())
+      .filter(isKnownClaudeCodeToolName);
     const deferSetting = settingOn(DEFER_TOOLS_ENV, true);
     const canDefer = active.includes("codemode") || active.includes("tool_search");
     const needsDirectForExplicit = !!explicitTools?.some((name) =>
@@ -328,13 +351,21 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
         : (model.compat as { supportsMidConvoEffort?: boolean } | undefined)?.supportsMidConvoEffort === true);
 
     // Update deferred tools' exposure BEFORE calling setActiveTools so newly direct tools can be activated.
-    const nextDeferredMode: DeferredExposureMode = !want ? "hidden" : deferTools ? "deferred" : "direct";
-    registrar.setDeferredMode(nextDeferredMode);
+    const nextDeferredMode: DeferredExposureMode = !want
+      ? "hidden"
+      : profile === "core" && !needsDirectForExplicit
+        ? "hidden"
+        : deferTools
+          ? "deferred"
+          : "direct";
+    registrar.setDeferredMode(nextDeferredMode, want ? (directTools ?? []) : []);
 
     const next = planActiveTools(active, state, want, {
       effortTool: effortTool && effortMessages,
       deferTools,
+      profile,
       ...(explicitTools?.length ? { explicitTools } : {}),
+      ...(directTools?.length ? { directTools } : {}),
     });
     if (!sameTools(next, active)) {
       pi.setActiveTools(next);
@@ -432,6 +463,12 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
 
   pi.on("before_agent_start", async (event, ctx) => {
     sync(ctx);
+    // Safety net for turns that bypass `input` (slash commands, background task
+    // notifications, programmatic sends): wait for the in-flight/disk-cached capture
+    // so Turn 1 starts with Claude Code's real definitions and keeps the prompt cache.
+    if (state.on && ctx.model) {
+      await claudeCodePrompt(ctx.model, ctx.cwd).catch(() => undefined);
+    }
     const options = event.systemPromptOptions;
     // Keep Pi's loaded skills available for the Skill tool.
     getSessionState(ctx).skills = [...options.skills];

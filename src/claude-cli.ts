@@ -10,7 +10,7 @@ import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { denyRulesForTools } from "./claude-tools/names.ts";
-import { envFlagEnabled } from "./env.ts";
+import { claudeCodeToolsMode, envFlagEnabled } from "./env.ts";
 import type { DiscoveredClaudeModel } from "./model-catalog.ts";
 import type {
   AnthropicStreamEvent,
@@ -299,7 +299,7 @@ export async function getClaudeStatus(
   };
 }
 
-const READY_STATUS_TTL_MS = 60_000;
+const READY_STATUS_TTL_MS = 300_000;
 const readyStatusCache = new Map<string, { command: string; expires: number }>();
 
 /**
@@ -1124,14 +1124,18 @@ function frameHistoryHash(frames: NativeFrame[]): string {
 }
 
 /**
- * Which system prompt Claude gets: `claude` (default) keeps Claude Code's own and adds
- * Pi's after it; `pi` replaces Claude Code's with Pi's.
+ * Which system prompt Claude gets: `claude` (default when Claude Code tools are on)
+ * keeps Claude Code's own and adds Pi's after it; `pi` replaces Claude Code's with
+ * Pi's. When `PI_CLAUDE_CODE_TOOLS=0` and this variable is unset, Pi's prompt is used
+ * so Claude Code's orphaned prompt isn't sent alongside Pi's tools.
  */
 export const SYSTEM_PROMPT_ENV = "PI_CLAUDE_CODE_SYSTEM_PROMPT";
 
 /** Whether Pi's prompt replaces Claude Code's instead of following it. */
 export function replacesSystemPrompt(env: Record<string, string | undefined>): boolean {
-  return envValue(env, SYSTEM_PROMPT_ENV)?.trim().toLowerCase() === "pi";
+  const explicit = envValue(env, SYSTEM_PROMPT_ENV)?.trim().toLowerCase();
+  if (explicit) return explicit === "pi";
+  return claudeCodeToolsMode(env) === "off";
 }
 
 const PI_RUNS_TOOLS = "Pi runs this tool; Claude Code must not.";

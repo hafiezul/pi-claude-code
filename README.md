@@ -142,9 +142,13 @@ refuses the turn and says why.
   any other tool: with `"codemode": { "mode": "only" }` Claude reaches them
   only from scripts (`tools.Read({ file_path })`, `tools.Bash({ command })`);
   with the default `on` mode Claude can call them directly or from scripts.
-  The 17 tools Claude Code itself defers behind its ToolSearch are deferred
-  into a `claude_code` namespace while codemode or `tool_search` is active
-  (`api("claude_code")` lists them); otherwise all 29 are active.
+  The 20 low-frequency tools (Claude Code's deferred set plus `ScheduleWakeup`,
+  `ListAgents`, `ReportFindings`, and `Workflow`) are deferred into a
+  `claude_code` namespace while codemode or `tool_search` is active
+  (`api("claude_code")` lists them), leaving only the Core 6 plus `Skill` and
+  `Agent` direct; otherwise all 28 usable tools are active (`DesignSync` stays
+  hidden since it cannot authenticate in local Pi). `/code-review` subagents
+  automatically promote `ReportFindings` to direct.
 
 A tool allowlist that leaves `read` or `bash` out (`pi --tools read`) keeps
 Pi's tools.
@@ -162,7 +166,7 @@ Pi's tools.
 | Worktrees | `EnterWorktree`, `ExitWorktree` | Worktrees go in `.claude/worktrees/`. |
 | Agents | `Agent`, `ListAgents`, `SendMessage`, `Workflow` | `Agent` runs a Pi subagent (`pi --mode json -p`), with built-in `Explore`, `Plan`, `claude-code-guide`, `statusline-setup` and `web-fetch` types, `.claude/agents/*.md` frontmatter (`model`, `effort`, `tools`, `disallowedTools`, `isolation`, `background`) and `isolation: "worktree"`. |
 | Other | `Skill`, `ReportFindings`, `PushNotification` | |
-| Unavailable | `DesignSync` | Declared, but needs claude.ai/design sign-in, so every call returns an error. |
+| Unavailable | `DesignSync` | Hidden by default (needs claude.ai/design sign-in and always errors). |
 
 Differences from Claude Code:
 
@@ -239,7 +243,7 @@ Claude Code mode:
 
 | Variable | Effect |
 | - | - |
-| `PI_CLAUDE_CODE_TOOLS=0` | Turn Claude Code mode off. |
+| `PI_CLAUDE_CODE_TOOLS` | `1` (default, all 28 usable tools), `core` (Core 6 + `Skill` only; keeps rules and slash commands while hiding overlapping agent/web/worktree/cron tools), or `0` (off; also defaults system prompt to Pi's unless overridden). |
 | `PI_CLAUDE_CODE_CLAUDE_MD=0` | Skip the extra instruction files and path-scoped rules. |
 | `PI_CLAUDE_CODE_AUTO_MEMORY=1` | Opt in to loading Claude Code's per-project `MEMORY.md` auto-memory index and `# Memory` instructions (off by default). |
 | `PI_CLAUDE_CODE_GIT_STATUS=0` | Skip the one-time session-start `# gitStatus` snapshot. |
@@ -247,8 +251,9 @@ Claude Code mode:
 | `PI_CLAUDE_CODE_FAST_MODE=1` | Start sessions with `/fast` enabled. |
 | `PI_CLAUDE_CODE_ADVISOR` | Start sessions with `/advisor` set (`fable`, `opus`, or `sonnet`). |
 | `PI_CLAUDE_CODE_OUTPUT_STYLE` | Start sessions with `/output-style` set (e.g. `Concise`). |
-| `PI_CLAUDE_CODE_SYSTEM_PROMPT=pi` | Send only Pi's system prompt. |
-| `PI_CLAUDE_CODE_DEFER_TOOLS=0` | Keep all 29 tools active even with codemode or `tool_search`. |
+| `PI_CLAUDE_CODE_SYSTEM_PROMPT` | `claude` (default while Claude Code mode is on) or `pi` (default when `PI_CLAUDE_CODE_TOOLS=0`). |
+| `PI_CLAUDE_CODE_DEFER_TOOLS=0` | Keep all 28 usable tools active even with codemode or `tool_search`. |
+| `PI_CLAUDE_CODE_PROMPT_CACHE=0` | Disable the on-disk prompt capture cache (`~/.cache/pi-claude-code/prompts`). |
 | `PI_CLAUDE_CODE_EFFORT_TOOL=1` | Add a `change_reasoning` tool so Claude can change its own effort (only on models with per-message effort). |
 
 Provider (unchanged from upstream):

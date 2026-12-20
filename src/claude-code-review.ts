@@ -23,6 +23,8 @@ export interface ReviewSubagentInput {
   /** `provider/id` of the model the subagent runs on. */
   model?: string;
   effort?: string;
+  /** Tools forced direct inside the review subagent (defaults to `["ReportFindings"]`). */
+  directTools?: string[];
   signal?: AbortSignal;
 }
 
@@ -37,7 +39,7 @@ export function setReviewSubagentRunner(next?: ReviewSubagentRunner): void {
 
 /** Run the expanded review prompt in a Pi subagent with a fresh context, and return its final text. */
 export async function runReviewSubagent(input: ReviewSubagentInput): Promise<string> {
-  const result = await runner(input);
+  const result = await runner({ ...input, directTools: input.directTools ?? ["ReportFindings"] });
   if (input.signal?.aborted) throw input.signal.reason ?? new Error("Aborted");
   if (result.exitCode !== 0) throw new Error(`/code-review's subagent failed: ${result.report.trim() || `exit code ${result.exitCode}`}`);
   if (!result.report.trim() || result.report === NO_SUBAGENT_OUTPUT) throw new Error("/code-review's subagent finished without an answer");

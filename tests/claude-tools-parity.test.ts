@@ -454,6 +454,33 @@ test("Glob and Grep match Claude Code modes, flags, and pagination", async (t) =
   assert.match(counts, /Found 3 total occurrences across 3 files\./u);
 
   assert.equal(textOf(await claudeGrepTool.execute("9", { pattern: "zzzzz", output_mode: "content" }, undefined, undefined, ctx)), "No matches found");
+
+  // Long minified lines are truncated per line, and huge output is capped in bytes.
+  const hugeLine = "MATCH_" + "x".repeat(3_000);
+  await writeFile(join(root, "src", "minified.js"), `${hugeLine}\n`, "utf8");
+  const truncLine = textOf(
+    await claudeGrepTool.execute("10", { pattern: "MATCH_", output_mode: "content", path: join(root, "src", "minified.js") }, undefined, undefined, ctx),
+  );
+  assert.match(truncLine, /\[line truncated at 2000 characters\]/u);
+  assert.ok(truncLine.length < 2_200);
+
+  // Byte cap protects context when many long lines match.
+  const manyLines = Array.from({ length: 120 }, (_, i) => `BULK_${i}_` + "y".repeat(1_500)).join("\n") + "\n";
+  await writeFile(join(root, "src", "bulk.txt"), manyLines, "utf8");
+  const truncBulk = textOf(
+    await claudeGrepTool.execute("11", { pattern: "BULK_", output_mode: "content", path: join(root, "src", "bulk.txt"), head_limit: 0 }, undefined, undefined, ctx),
+  );
+  assert.match(truncBulk, /\[Output truncated at 100 KB/u);
+  assert.ok(Buffer.byteLength(truncBulk, "utf8") < 105_000);
+
+  // Glob truncates after 100 matches with Claude Code's note.
+  const manyDir = join(root, "many");
+  await mkdir(manyDir);
+  await Promise.all(Array.from({ length: 105 }, (_, i) => writeFile(join(manyDir, `f${String(i).padStart(3, "0")}.txt`), "x", "utf8")));
+  const globMany = textOf(await claudeGlobTool.execute("12", { pattern: "*.txt", path: manyDir }, undefined, undefined, ctx));
+  const globLines = globMany.split("\n");
+  assert.equal(globLines.length, 101);
+  assert.match(globLines.at(-1)!, /Results are truncated/u);
 });
 
 // ---------------------------------------------------------------- NotebookEdit parity
@@ -859,10 +886,15 @@ test("Agent helpers, ListAgents, SendMessage, Workflow, PushNotification, Report
 test("Agent built-in definitions (Explore, Plan, ...) and .claude/agents/*.md frontmatter", async (t) => {
   const root = await tempDir(t);
   const explore = await loadAgentDefinition("Explore", root);
+  assert.equal(explore.model, "sonnet");
+  assert.equal(explore.effort, "medium");
+  assert.deepEqual(explore.tools, ["Read", "Glob", "Grep", "Bash"]);
   assert.deepEqual(explore.disallowedTools, ["Edit", "Write", "NotebookEdit", "Agent"]);
   assert.match(explore.systemPrompt ?? "", /read-only Explore agent/u);
 
   const plan = await loadAgentDefinition("Plan", root);
+  assert.equal(plan.model, undefined, "Plan inherits the parent model");
+  assert.deepEqual(plan.tools, ["Read", "Glob", "Grep", "Bash"]);
   assert.deepEqual(plan.disallowedTools, ["Edit", "Write", "NotebookEdit", "Agent"]);
   assert.match(plan.systemPrompt ?? "", /Plan agent/u);
 

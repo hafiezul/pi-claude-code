@@ -49,6 +49,9 @@ import { activePrimaryCwd } from "./state.ts";
 
 const RG_MAX_BUFFER = 16 * 1024 * 1024;
 const DEFAULT_HEAD_LIMIT = 250;
+export const GLOB_MAX_RESULTS = 100;
+export const GREP_MAX_LINE_CHARS = 2_000;
+export const GREP_MAX_OUTPUT_BYTES = 100_000;
 
 const globParameters = Type.Object(
   {
@@ -194,10 +197,39 @@ export const claudeGlobTool = defineTool({
     }
 
     const sorted = await sortByMtimeOldestFirst(matches, searchDir);
-    const formatted = returnAbsolute ? sorted.map((rel) => join(searchDir, rel)) : sorted;
-    return { content: [{ type: "text", text: formatted.join("\n") }], details: undefined };
+    const truncated = sorted.length > GLOB_MAX_RESULTS;
+    const shown = truncated ? sorted.slice(0, GLOB_MAX_RESULTS) : sorted;
+    const formatted = returnAbsolute ? shown.map((rel) => join(searchDir, rel)) : shown;
+    const text = truncated
+      ? `${formatted.join("\n")}\n(Results are truncated. Consider using a more specific path or pattern.)`
+      : formatted.join("\n");
+    return { content: [{ type: "text", text }], details: undefined };
   },
 });
+
+function capOutputLines(
+  lines: readonly string[],
+  options: { maxLineChars?: number; maxBytes?: number } = {},
+): { text: string; truncatedBytes: boolean } {
+  const maxLineChars = options.maxLineChars;
+  const maxBytes = options.maxBytes ?? GREP_MAX_OUTPUT_BYTES;
+  const kept: string[] = [];
+  let bytes = 0;
+  let truncatedBytes = false;
+  for (let line of lines) {
+    if (maxLineChars !== undefined && line.length > maxLineChars) {
+      line = `${line.slice(0, maxLineChars)}… [line truncated at ${maxLineChars} characters]`;
+    }
+    const lineBytes = Buffer.byteLength(line, "utf8") + (kept.length > 0 ? 1 : 0);
+    if (kept.length > 0 && bytes + lineBytes > maxBytes) {
+      truncatedBytes = true;
+      break;
+    }
+    kept.push(line);
+    bytes += lineBytes;
+  }
+  return { text: kept.join("\n"), truncatedBytes };
+}
 
 function paginate<T>(items: T[], offsetRaw: number | undefined, headLimitRaw: number | undefined): {
   items: T[];
@@ -285,11 +317,15 @@ export const claudeGrepTool = defineTool({
       .split(/\r?\n/u)
       .filter((line, index, arr) => !(index === arr.length - 1 && line === ""));
 
+    const byteCapNote = `[Output truncated at ${Math.round(GREP_MAX_OUTPUT_BYTES / 1_000)} KB. Narrow the search with path, glob, type, or head_limit.]`;
+
     if (mode === "files_with_matches") {
       if (lines.length === 0) return { content: [{ type: "text", text: "No files found" }], details: undefined };
       const { items, paginationLabel } = paginate(lines, params.offset, params.head_limit);
+      const { text: body, truncatedBytes } = capOutputLines(items);
       const header = `Found ${items.length} file${items.length === 1 ? "" : "s"}${paginationLabel ? ` ${paginationLabel}` : ""}`;
-      return { content: [{ type: "text", text: `${header}\n${items.join("\n")}` }], details: undefined };
+      const text = truncatedBytes ? `${header}\n${body}\n\n${byteCapNote}` : `${header}\n${body}`;
+      return { content: [{ type: "text", text }], details: undefined };
     }
 
     if (mode === "count") {
@@ -302,14 +338,20 @@ export const claudeGrepTool = defineTool({
       }
       const totalFiles = lines.length;
       const { items, paginationLabel } = paginate(lines, params.offset, params.head_limit);
+      const { text: body, truncatedBytes } = capOutputLines(items);
       const summary = `Found ${totalOccurrences} total occurrence${totalOccurrences === 1 ? "" : "s"} across ${totalFiles} file${totalFiles === 1 ? "" : "s"}.${paginationLabel ? ` with pagination = ${paginationLabel}` : ""}`;
-      return { content: [{ type: "text", text: `${items.join("\n")}\n\n${summary}` }], details: undefined };
+      const text = truncatedBytes ? `${body}\n\n${byteCapNote}\n\n${summary}` : `${body}\n\n${summary}`;
+      return { content: [{ type: "text", text }], details: undefined };
     }
 
     if (lines.length === 0) return { content: [{ type: "text", text: "No matches found" }], details: undefined };
     const { items, paginationLabel } = paginate(lines, params.offset, params.head_limit);
-    const body = items.join("\n");
-    const text = paginationLabel ? `${body}\n\n[Showing results with pagination = ${paginationLabel}]` : body;
+    const { text: body, truncatedBytes } = capOutputLines(items, { maxLineChars: GREP_MAX_LINE_CHARS });
+    const notes = [
+      ...(truncatedBytes ? [byteCapNote] : []),
+      ...(paginationLabel ? [`[Showing results with pagination = ${paginationLabel}]`] : []),
+    ];
+    const text = notes.length ? `${body}\n\n${notes.join("\n")}` : body;
     return { content: [{ type: "text", text }], details: undefined };
   },
 });
