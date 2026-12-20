@@ -104,10 +104,10 @@ prefix in 7 of 7 runs, against 1 break in 2 runs before.
 ## Claude Code mode
 
 While a Claude model is selected, Claude works as it does in Claude Code.
-Claude models are this extension's `claude-code/...` models and any model Pi
-reaches through the Anthropic Messages API with `claude` in its id, whatever
-the provider (GitHub Copilot, a company gateway, ...). Switching to another
-model restores Pi's setup.
+Claude models are this extension's `claude-code/...` models and any model with
+`claude` in its id, whatever the provider or API (Anthropic Messages, Amazon
+Bedrock, OpenRouter, GitHub Copilot, a company gateway, ...). Switching to
+another model restores Pi's setup.
 
 For Claude models on other providers, Claude Code must be installed and logged
 in: the extension runs it once per model and folder to read its system prompt

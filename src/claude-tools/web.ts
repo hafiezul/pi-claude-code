@@ -164,7 +164,11 @@ async function summarizePageWithModel(
   if (!registry || typeof registry.complete !== "function") return undefined;
   const available = typeof registry.getAvailable === "function" ? registry.getAvailable() : [];
   const sameProvider = ctx.model?.provider;
+  const region = ctx.model?.id.match(/^([^.]+\.)anthropic\./iu)?.[1]?.toLowerCase();
   const fastModel =
+    (region
+      ? available.find((m) => m.provider === sameProvider && m.id.toLowerCase().startsWith(region) && /haiku/iu.test(m.id))
+      : undefined) ??
     available.find((m) => m.provider === sameProvider && /haiku/iu.test(m.id)) ??
     available.find((m) => /haiku/iu.test(m.id)) ??
     ctx.model ??

@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { isClaudeModel } from "../src/claude-mode.ts";
+import { getSystemMessageText } from "@earendil-works/pi-ai";
 import {
   applyClaudeCodePrompt,
+  applyClaudeCodeTranscript,
   captureClaudeCodePrompt,
   claudeCodeModelId,
   parseCapturedRequest,
@@ -47,16 +49,23 @@ test("maps provider model ids to Claude Code's", () => {
   assert.equal(claudeCodeModelId("claude-opus-5-5"), "claude-opus-5-5");
   assert.equal(claudeCodeModelId("claude-opus-5-5@20261001"), "claude-opus-5-5");
   assert.equal(claudeCodeModelId("us.anthropic.claude-sonnet-5-5-v1:0"), "claude-sonnet-5-5");
+  assert.equal(claudeCodeModelId("anthropic.claude-haiku-4-5-20251001-v1:0"), "claude-haiku-4-5");
+  assert.equal(claudeCodeModelId("anthropic/claude-opus-5.5-batch"), "claude-opus-5-5");
+  assert.equal(claudeCodeModelId("anthropic/claude-fable-5.2-fast"), "claude-fable-5-2");
+  assert.equal(claudeCodeModelId("anthropic/claude-opus-4.1:batch"), "claude-opus-4-1");
   assert.equal(claudeCodeModelId("claude-haiku-5-5-20261001"), "claude-haiku-5-5");
   assert.equal(claudeCodeModelId("Claude-Fable-5.2"), "claude-fable-5-2");
 });
 
-test("Claude Code mode covers Claude models on Anthropic Messages, whatever the provider", () => {
+test("Claude Code mode covers Claude models on any provider and API", () => {
   assert.equal(isClaudeModel({ provider: "claude-code", api: "claude-code-stream-json", id: "claude-opus-5-5" }), true);
   assert.equal(isClaudeModel({ provider: "github-copilot", api: "anthropic-messages", id: "claude-haiku-5.5" }), true);
   assert.equal(isClaudeModel({ provider: "my-gateway", api: "anthropic-messages", id: "claude-opus-5-5" }), true);
+  assert.equal(isClaudeModel({ provider: "amazon-bedrock", api: "bedrock-converse-stream", id: "us.anthropic.claude-sonnet-5-5-v1:0" }), true);
+  assert.equal(isClaudeModel({ provider: "openrouter", api: "openai-completions", id: "anthropic/claude-opus-5.5:batch" }), true);
+  assert.equal(isClaudeModel({ provider: "radius", api: "pi-messages", id: "claude-sonnet-5-5" }), true);
   assert.equal(isClaudeModel({ provider: "my-gateway", api: "anthropic-messages", id: "nova-large" }), false);
-  assert.equal(isClaudeModel({ provider: "github-copilot", api: "openai-completions", id: "claude-haiku-5.5" }), false);
+  assert.equal(isClaudeModel({ provider: "amazon-bedrock", api: "bedrock-converse-stream", id: "amazon.nova-pro-v1:0" }), false);
   assert.equal(isClaudeModel({ provider: "openai", api: "openai-responses", id: "gpt-6.1" }), false);
   assert.equal(isClaudeModel(undefined), false);
 });
@@ -134,6 +143,71 @@ test("puts Claude Code's prompt and tool definitions into a Pi request", () => {
   const piOnly = applyClaudeCodePrompt(payload, prompt, { system: false }) as any;
   assert.deepEqual(piOnly.system, payload.system);
   assert.equal(piOnly.tools[0].description, "Claude Code's Read");
+});
+
+test("applies Claude Code's prompt and tool definitions to a Pi transcript for non-Anthropic-Messages APIs", () => {
+  const prompt = samplePrompt();
+  prompt.tools.Read = {
+    description: "Claude Code's Read",
+    input_schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { file_path: { type: "string" } } },
+  };
+  const piTool = (name: keyof typeof CLAUDE_CODE_TOOL_DESCRIPTIONS, suffix = "") => ({
+    name,
+    description: CLAUDE_CODE_TOOL_DESCRIPTIONS[name] + suffix,
+    parameters: { type: "object", properties: {} },
+  });
+  const messages = [
+    {
+      role: "system",
+      content: "",
+      sections: { preamble: "Pi's preamble", tools: "<tools>\n- Read\n</tools>" },
+      toolsAdded: [
+        piTool("Read"),
+        piTool("Bash", "\n\nCodemode: `tools.Bash(args)` resolves to ..."),
+        { name: "Write", description: "another extension's Write", parameters: { type: "object" } },
+      ],
+      timestamp: 0,
+    },
+    { role: "user", content: "hi", timestamp: 1 },
+    {
+      role: "system",
+      content: "",
+      toolsAdded: [piTool("Edit")],
+      timestamp: 2,
+    },
+  ];
+
+  const rewritten = applyClaudeCodeTranscript(messages, prompt, { system: true }) as any[];
+  const rendered = getSystemMessageText(rewritten[0]);
+  assert.ok(rendered.startsWith("You are Claude Code, Anthropic's official CLI for Claude"), "Claude Code prompt comes first");
+  assert.ok(rendered.includes("# Environment\n - Primary working directory: /w"), "environment note is included");
+  assert.ok(rendered.endsWith("Pi's preamble\n\n<tools>\n- Read\n</tools>"), "Pi's structured sections follow intact");
+  assert.equal(rewritten[0].toolsAdded[0].description, "Claude Code's Read");
+  assert.equal("$schema" in rewritten[0].toolsAdded[0].parameters, false, "$schema is stripped for non-Anthropic APIs");
+  assert.equal(rewritten[0].toolsAdded[1].description, "Claude Code's Bash\n\nCodemode: `tools.Bash(args)` resolves to ...");
+  assert.equal(rewritten[0].toolsAdded[2].description, "another extension's Write");
+  assert.equal(rewritten[2].content, "", "later system messages keep their own content");
+  assert.equal(rewritten[2].toolsAdded[0].description, "Claude Code's Edit");
+  assert.equal(messages[0]!.content, "", "input transcript is not mutated");
+
+  // Idempotent if called twice on an already-prefixed system message.
+  const twice = applyClaudeCodeTranscript(rewritten, prompt, { system: true }) as any[];
+  assert.equal(twice[0].content, rewritten[0].content);
+
+  // Array TextContent system content is preserved after Claude Code's prefix.
+  const arrayContent = applyClaudeCodeTranscript(
+    [{ role: "system", content: [{ type: "text", text: "Forced prompt" }], timestamp: 0 }],
+    prompt,
+    { system: true },
+  ) as any[];
+  assert.equal(arrayContent[0].content.length, 2);
+  assert.match(arrayContent[0].content[0].text, /^You are Claude Code/u);
+  assert.equal(arrayContent[0].content[1].text, "Forced prompt");
+
+  // PI_CLAUDE_CODE_SYSTEM_PROMPT=pi keeps Pi's system prompt while still updating tools.
+  const piOnly = applyClaudeCodeTranscript(messages, prompt, { system: false }) as any[];
+  assert.equal(piOnly[0].content, "");
+  assert.equal(piOnly[0].toolsAdded[0].description, "Claude Code's Read");
 });
 
 async function fakeClaude(t: test.TestContext, mode: "capture" | "logged-out"): Promise<{ executable: string; cwd: string; log: string }> {
@@ -305,11 +379,42 @@ test("direct Claude models get Claude Code's tools and prompt, and need Claude C
   const summary = { ...request, tools: [] };
   assert.deepEqual(await emit("before_provider_request", { payload: summary }, ctx), [undefined]);
 
+  // Bedrock Converse & OpenRouter OpenAI Completions Claude models get Claude Code's prompt
+  // and tool definitions through `context_with_system` (leaving `before_provider_request` alone).
+  for (const nonAnthropicModel of [
+    { provider: "amazon-bedrock", api: "bedrock-converse-stream", id: "us.anthropic.claude-sonnet-5-5-v1:0" },
+    { provider: "openrouter", api: "openai-completions", id: "anthropic/claude-opus-5.5:batch" },
+  ]) {
+    const altCtx = { ...ctx, model: nonAnthropicModel };
+    await emit("model_select", {}, altCtx);
+    assert.deepEqual(active.sort(), [...CLAUDE_CODE_ACTIVE_TOOL_NAMES].sort());
+    assert.deepEqual(await emit("input", { text: "hi" }, altCtx), [{ action: "continue" }, { action: "continue" }]);
+    assert.deepEqual(await emit("before_provider_request", { payload: request }, altCtx), [undefined]);
+    const transcript = [
+      {
+        role: "system",
+        content: "",
+        sections: { preamble: "Pi's prompt" },
+        toolsAdded: [{ name: "Read", description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Read, parameters: { type: "object" } }],
+        timestamp: 0,
+      },
+      { role: "user", content: "hi", timestamp: 1 },
+    ];
+    const [ctxResult] = (await emit("context_with_system", { messages: transcript }, altCtx)) as any[];
+    assert.ok(ctxResult?.messages);
+    const rendered = getSystemMessageText(ctxResult.messages[0]);
+    assert.match(rendered, /^You are Claude Code./u);
+    assert.ok(rendered.includes(`# Environment\ncwd ${fake.cwd}`));
+    assert.ok(rendered.endsWith("Pi's prompt"));
+    assert.equal(ctxResult.messages[0].toolsAdded[0].description, "CC Read");
+  }
+
   // Another provider's non-Claude model: Pi's tools come back, requests stay untouched.
   const gpt = { ...ctx, model: { provider: "openai", api: "openai-responses", id: "gpt-6.1" } };
   await emit("model_select", {}, gpt);
   assert.deepEqual(active.sort(), ["bash", "edit", "grep", "read", "write"]);
   assert.deepEqual(await emit("before_provider_request", { payload: request }, gpt), [undefined]);
+  assert.deepEqual(await emit("context_with_system", { messages: [] }, gpt), [undefined]);
   assert.deepEqual(notes, []);
 });
 

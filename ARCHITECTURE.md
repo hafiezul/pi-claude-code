@@ -107,8 +107,9 @@ current tool state and may lose prompt-cache reuse.
 
 `src/claude-mode.ts` swaps Pi's tools for Pi-side versions of Claude Code's
 29 built-in tools (`src/claude-tools/`) while a Claude model is selected: this
-extension's provider, or any `anthropic-messages` model with `claude` in its
-id.
+extension's provider, or any model with `claude` in its id regardless of
+provider or API (`anthropic-messages`, `bedrock-converse-stream`,
+`openai-completions`, `pi-messages`, ...).
 
 ### Tool registry and implementations
 
@@ -157,7 +158,7 @@ Code subscription.
 
 ### Other providers' Claude models
 
-There Pi's own Anthropic client sends the request, so Claude Code's prompt and
+There Pi's own provider client sends the request, so Claude Code's prompt and
 tool definitions have to be put in. `src/claude-prompt.ts` reads them from the
 local `claude`:
 
@@ -182,13 +183,20 @@ local `claude`:
   not logged in); a failure is retried on the next turn. On this extension's
   own provider the same capture runs best-effort, so Pi's declarations carry
   Claude Code's text and the provider can send Pi's full tool list.
-- A `before_provider_request` handler, for agent requests (the session's
-  model, with tools), runs `applyClaudeCodePrompt`: it puts Claude Code's
-  system blocks and environment note before Pi's (keeping Pi's cache marker on
-  Pi's last block and not repeating the identity line Pi adds on OAuth), and
-  replaces description and schema of the tools whose description starts with
-  this extension's short one, keeping text that codemode appended. Tool
-  additions inside system messages get the same treatment.
+- On `anthropic-messages` models, a `before_provider_request` handler (for
+  agent requests: the session's model, with tools) runs `applyClaudeCodePrompt`:
+  it puts Claude Code's system blocks and environment note before Pi's (keeping
+  Pi's cache marker on Pi's last block and not repeating the identity line Pi
+  adds on OAuth), and replaces description and schema of the tools whose
+  description starts with this extension's short one, keeping text that codemode
+  appended. Tool additions inside system messages get the same treatment.
+- On other APIs (`bedrock-converse-stream`, `openai-completions`,
+  `pi-messages`, ...), a `context_with_system` handler runs
+  `applyClaudeCodeTranscript`: it prepends Claude Code's system prompt and
+  environment note to the leading Pi system message's `content` (which Pi
+  renders ahead of its structured `sections`, preserving each provider's own
+  prompt-caching placement) and replaces descriptions and schemas on every
+  system message's `toolsAdded`.
 
 ### This extension's provider
 

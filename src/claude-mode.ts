@@ -27,7 +27,13 @@ import {
   hydrateSessionOptions,
   resolveOutputStylePrompt,
 } from "./claude-session-options.ts";
-import { applyClaudeCodePrompt, captureClaudeCodePrompt, claudeCodeModelId, type ClaudeCodePrompt } from "./claude-prompt.ts";
+import {
+  applyClaudeCodePrompt,
+  applyClaudeCodeTranscript,
+  captureClaudeCodePrompt,
+  claudeCodeModelId,
+  type ClaudeCodePrompt,
+} from "./claude-prompt.ts";
 import {
   CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS,
   CLAUDE_CODE_DEFERRED_TOOL_NAMES,
@@ -51,10 +57,11 @@ import { PROVIDER_ID, supportsEffortMessages } from "./model-catalog.ts";
  * files are loaded, and `ultrathink` raises effort for one turn. Switching to
  * another model restores Pi's tools.
  *
- * Claude models are this extension's own provider and every model Pi reaches
- * through its Anthropic Messages client with `claude` in its id (GitHub Copilot,
- * a company gateway, ...). For direct Claude models (and for codemode script
- * declarations on all Claude models), the extension reads Claude Code's system
+ * Claude models are this extension's own provider and any model with `claude`
+ * in its id, whatever the provider or API (Anthropic Messages, Amazon Bedrock,
+ * OpenRouter, GitHub Copilot, a company gateway, ...). For direct Claude models
+ * (and for codemode script declarations on all Claude models), the extension
+ * reads Claude Code's system
  * prompt and tool definitions from the user's `claude` once per model and folder
  * (claude-prompt.ts) and re-registers Pi's tool definitions with them so direct
  * mode, codemode `on`, and codemode `only` all see Claude Code's exact schemas
@@ -248,13 +255,13 @@ function isInsideFolder(folder: string, path: string): boolean {
   return !!rel && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
-/** Whether Claude Code mode applies to a model: this extension's provider, or a Claude model on Anthropic Messages. */
+/** Whether Claude Code mode applies to a model: this extension's provider, or any Claude model on any provider/API. */
 export function isClaudeModel(model: Pick<Model<Api>, "provider" | "api" | "id"> | undefined): boolean {
   if (!model) return false;
-  return model.provider === PROVIDER_ID || (model.api === "anthropic-messages" && /claude/iu.test(model.id));
+  return model.provider === PROVIDER_ID || /claude/iu.test(model.id);
 }
 
-/** A Claude model that Pi's own Anthropic client reaches, so the extension supplies Claude Code's prompt. */
+/** A Claude model reached through another Pi provider, so the extension supplies Claude Code's prompt. */
 function isDirectClaudeModel(model: Model<Api> | undefined): model is Model<Api> {
   return !!model && model.provider !== PROVIDER_ID && isClaudeModel(model);
 }
@@ -452,6 +459,17 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     if (sessionOpts.fastMode) updated.speed = "fast";
     // No advisor here: it runs only with this extension's provider (see advisorSupported).
     return updated;
+  });
+
+  // Claude Code's system prompt and tool definitions for Claude models on non-Anthropic-Messages
+  // APIs (Amazon Bedrock Converse, OpenRouter OpenAI Completions, Radius Pi Messages, ...).
+  pi.on("context_with_system", async (event, ctx) => {
+    const model = ctx.model;
+    if (!state.on || !isDirectClaudeModel(model) || model.api === "anthropic-messages") return undefined;
+    const prompt = await claudeCodePrompt(model, ctx.cwd);
+    return {
+      messages: applyClaudeCodeTranscript(event.messages, prompt, { system: !replacesSystemPrompt(process.env) }),
+    };
   });
 
   // Add the /fast beta header on direct Anthropic Messages Claude models.
