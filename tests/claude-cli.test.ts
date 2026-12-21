@@ -50,6 +50,23 @@ function rewrite(
 
 const withoutMarkers = (value: unknown): unknown => JSON.parse(JSON.stringify(value, (key, child) => (key === "cache_control" ? undefined : child)));
 
+/** Every `cache_control` key anywhere in a request. */
+const countMarkers = (value: unknown): number =>
+  Array.isArray(value)
+    ? value.reduce((sum: number, child) => sum + countMarkers(child), 0)
+    : value && typeof value === "object"
+      ? Object.entries(value).reduce(
+          (sum: number, [key, child]) => sum + (key === "cache_control" ? 1 : countMarkers(child)),
+          0,
+        )
+      : 0;
+
+/** Indexes of the messages whose content carries a marker. */
+const markedMessages = (messages: WireMessage[]): number[] =>
+  messages.flatMap((message, index) => (countMarkers(message.content) > 0 ? [index] : []));
+
+const lastBlockMarker = (message: WireMessage | undefined): unknown => (message?.content as Block[]).at(-1)?.cache_control;
+
 test("stabilizes Claude Code's native replay reminders and cache breakpoint", () => {
   const initialSystemMessages = [
     {
@@ -317,19 +334,256 @@ test("keeps one breakpoint in a pre-marked multi-block final message (issue #10)
       [],
     ).toString("utf8"),
   );
-  const count = (value: unknown): number =>
-    Array.isArray(value)
-      ? value.reduce((sum: number, child) => sum + count(child), 0)
-      : value && typeof value === "object"
-        ? Object.entries(value).reduce(
-            (sum: number, [key, child]) => sum + (key === "cache_control" ? 1 : count(child)),
-            0,
-          )
-        : 0;
-  assert.ok(count(rewritten) <= 4, `found ${count(rewritten)} cache_control markers`);
+  assert.ok(countMarkers(rewritten) <= 4, `found ${countMarkers(rewritten)} cache_control markers`);
   const final = rewritten.messages.at(-1).content as Array<Record<string, unknown>>;
   assert.equal(final[0]?.cache_control, undefined);
   assert.deepEqual(final.at(-1)?.cache_control, marker);
+});
+
+// Claude Code marks its own last message, here the last user message. A Pi system
+// update injected after it (a CLAUDE.md edit, a tool change, an advisor toggle) used to
+// leave that marker beside the new tail's: five breakpoints, which Anthropic rejects.
+const cacheMarker = { type: "ephemeral", ttl: "1h" };
+const claudeSystem = () => [
+  { type: "text", text: "billing" },
+  { type: "text", text: "identity", cache_control: cacheMarker },
+  { type: "text", text: "prompt", cache_control: cacheMarker },
+];
+const piTools = () => [
+  { name: "mcp__pi__bash", input_schema: { type: "object" }, cache_control: cacheMarker },
+  { name: "mcp__pi__deferred", input_schema: { type: "object" }, defer_loading: true },
+];
+const environment = () => [{ role: "system", content: [{ type: "text", text: "environment", cache_control: cacheMarker }] }];
+const projectUpdate = [{ beforeAssistant: null, content: [{ type: "text", text: "<project_context> updated" }] }];
+type RewrittenRequest = { system: Block[]; tools: Block[]; messages: WireMessage[] };
+/** Pi's frames carry no markers: by default they are the wire messages without them. */
+const rewriteRequest = (
+  body: { system?: unknown; tools?: unknown; messages: WireMessage[] },
+  initialSystemMessages?: unknown[],
+  injections?: Parameters<typeof rewriteInitialRequest>[3],
+  canonical = withoutMarkers(body.messages) as WireMessage[],
+): RewrittenRequest =>
+  JSON.parse(
+    rewriteInitialRequest(Buffer.from(JSON.stringify(body)), framesFor(canonical), initialSystemMessages, injections).toString("utf8"),
+  );
+
+test("keeps four breakpoints when a system update follows a marked user after several queries", () => {
+  const rewritten = rewriteRequest(
+    {
+      system: claudeSystem(),
+      tools: piTools(),
+      messages: [
+        { role: "user", content: [text("first")] },
+        { role: "system", content: [text("environment")] },
+        { role: "assistant", content: [text("answer")] },
+        { role: "user", content: [text("second")] },
+        { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input: {} }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "hi" }, { ...text(memory), cache_control: cacheMarker }] },
+      ],
+    },
+    environment(),
+    projectUpdate,
+    [
+      { role: "user", content: [text("first")] },
+      { role: "assistant", content: [text("answer")] },
+      { role: "user", content: [text("second")] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "hi" }] },
+    ],
+  );
+
+  assert.deepEqual(rewritten.messages.map((message) => message.role), ["user", "system", "assistant", "user", "assistant", "user", "system"]);
+  assert.equal(countMarkers(rewritten), 4);
+  assert.equal(countMarkers(rewritten.tools), 1);
+  assert.deepEqual(rewritten.system.map((block) => block.cache_control), [undefined, undefined, cacheMarker]);
+  // The previous query boundary and the new tail; not the stale marker on the last user.
+  assert.deepEqual(markedMessages(rewritten.messages), [3, 6]);
+  assert.deepEqual(lastBlockMarker(rewritten.messages[3]), cacheMarker);
+  assert.deepEqual(lastBlockMarker(rewritten.messages[6]), cacheMarker);
+});
+
+test("keeps four breakpoints when a system update follows a marked user on the second query", () => {
+  const rewritten = rewriteRequest(
+    {
+      system: claudeSystem(),
+      tools: piTools(),
+      messages: [
+        { role: "user", content: [text("first")] },
+        { role: "system", content: [text("environment")] },
+        { role: "assistant", content: [text("answer")] },
+        { role: "user", content: [text("second"), { ...text(memory), cache_control: cacheMarker }] },
+      ],
+    },
+    environment(),
+    projectUpdate,
+    [
+      { role: "user", content: [text("first")] },
+      { role: "assistant", content: [text("answer")] },
+      { role: "user", content: [text("second")] },
+    ],
+  );
+
+  assert.deepEqual(rewritten.messages.map((message) => message.role), ["user", "system", "assistant", "user", "system"]);
+  assert.equal(countMarkers(rewritten), 4);
+  assert.equal(countMarkers(rewritten.tools), 1);
+  assert.equal(countMarkers(rewritten.system), 1);
+  // The environment marker stays where earlier requests wrote the cache; the tail moves.
+  assert.deepEqual(markedMessages(rewritten.messages), [1, 4]);
+  assert.deepEqual(rewritten.messages[1]?.content, environment()[0]!.content);
+  assert.deepEqual(rewritten.messages[3]?.content, [text("second")]);
+  assert.deepEqual(lastBlockMarker(rewritten.messages[4]), cacheMarker);
+});
+
+test("fits a trailing Claude Code system message into the breakpoints Claude Code's system prompt leaves", () => {
+  const nudge = () => ({ role: "system", content: [{ ...text("todo nudge"), cache_control: cacheMarker }] });
+  const second = [
+    { role: "user", content: [text("first")] },
+    { role: "system", content: [text("environment")] },
+    { role: "assistant", content: [text("answer")] },
+    { role: "user", content: [{ ...text("second"), cache_control: cacheMarker }] },
+    nudge(),
+  ];
+  const third = [
+    ...second.slice(0, 3),
+    { role: "user", content: [text("second")] },
+    { role: "assistant", content: [{ ...text("another answer"), cache_control: cacheMarker }] },
+    { role: "user", content: [{ ...text("third"), cache_control: cacheMarker }] },
+    nudge(),
+  ];
+
+  // No native transcript: Claude Code's tools and both system-prompt markers stay.
+  const early = rewriteRequest({ system: claudeSystem(), messages: second }, environment());
+  assert.equal(countMarkers(early), 4);
+  assert.equal(countMarkers(early.system), 2);
+  assert.deepEqual(markedMessages(early.messages), [1, 4]);
+
+  const later = rewriteRequest({ system: claudeSystem(), messages: third }, environment());
+  assert.equal(countMarkers(later), 4);
+  assert.deepEqual(markedMessages(later.messages), [3, 6]);
+  assert.deepEqual(lastBlockMarker(later.messages[6]), cacheMarker);
+
+  // A marked tool leaves room only for the tail.
+  const tight = rewriteRequest({ system: claudeSystem(), tools: piTools(), messages: third }, environment());
+  assert.equal(countMarkers(tight), 4);
+  assert.deepEqual(markedMessages(tight.messages), [6]);
+});
+
+test("clears stray message markers without touching tool inputs", () => {
+  const input = { path: "a", cache_control: "a tool argument" };
+  const messages: WireMessage[] = [
+    { role: "user", content: [{ ...text("first"), cache_control: cacheMarker }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input }] },
+    {
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "t1", content: [{ ...text("one"), cache_control: cacheMarker }] }],
+    },
+    { role: "assistant", content: [{ ...text("answer"), cache_control: cacheMarker }] },
+    { role: "user", content: [{ ...text("next"), cache_control: cacheMarker }] },
+  ];
+  // Marked frames too, so markers survive restoreCanonicalUserContent, even in tool results.
+  const rewritten = rewriteRequest(
+    { system: claudeSystem(), tools: piTools(), messages },
+    undefined,
+    projectUpdate,
+    structuredClone(messages),
+  );
+
+  assert.deepEqual(rewritten.messages[1]?.content, [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input }]);
+  assert.equal(countMarkers(rewritten) - 1, 4);
+  assert.deepEqual(markedMessages(rewritten.messages), [1, 2, 5]);
+  assert.deepEqual(lastBlockMarker(rewritten.messages[2]), cacheMarker);
+  assert.deepEqual(lastBlockMarker(rewritten.messages[5]), cacheMarker);
+});
+
+test("keeps Claude Code's own message markers where the breakpoints allow", () => {
+  // Without a marked tool there is room for a third message marker: the one Claude
+  // Code put on its last user stays, so requests that fit go out unchanged.
+  const second = rewriteRequest(
+    {
+      system: claudeSystem(),
+      tools: withoutMarkers(piTools()),
+      messages: [
+        { role: "user", content: [text("first")] },
+        { role: "system", content: [text("environment")] },
+        { role: "assistant", content: [text("answer")] },
+        { role: "user", content: [text("second"), { ...text(memory), cache_control: cacheMarker }] },
+      ],
+    },
+    environment(),
+    projectUpdate,
+    [
+      { role: "user", content: [text("first")] },
+      { role: "assistant", content: [text("answer")] },
+      { role: "user", content: [text("second")] },
+    ],
+  );
+  assert.equal(countMarkers(second), 4);
+  assert.deepEqual(markedMessages(second.messages), [1, 3, 4]);
+  assert.deepEqual(lastBlockMarker(second.messages[3]), cacheMarker);
+
+  const several = rewriteRequest(
+    {
+      system: claudeSystem(),
+      tools: withoutMarkers(piTools()),
+      messages: [
+        { role: "user", content: [text("first")] },
+        { role: "system", content: [text("environment")] },
+        { role: "assistant", content: [text("answer")] },
+        { role: "user", content: [text("second")] },
+        { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input: {} }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "hi" }, { ...text(memory), cache_control: cacheMarker }] },
+      ],
+    },
+    environment(),
+    projectUpdate,
+    [
+      { role: "user", content: [text("first")] },
+      { role: "assistant", content: [text("answer")] },
+      { role: "user", content: [text("second")] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "hi" }] },
+    ],
+  );
+  assert.equal(countMarkers(several), 4);
+  assert.deepEqual(markedMessages(several.messages), [3, 5, 6]);
+});
+
+test("never sends more than four breakpoints", () => {
+  const marked = (block: Block): Block => ({ ...block, cache_control: cacheMarker });
+  for (const users of [1, 2, 3, 4]) {
+    for (const initial of [undefined, environment()]) {
+      for (const injections of [undefined, [], projectUpdate]) {
+        for (const trailing of ["marked", "string", "empty", "none"] as const) {
+          for (const toolsMarked of [false, true]) {
+            const canonical: WireMessage[] = [];
+            const wire: WireMessage[] = [];
+            for (let index = 0; index < users; index++) {
+              if (index > 0) {
+                canonical.push({ role: "assistant", content: [text(`answer ${index}`)] });
+                wire.push({ role: "assistant", content: [marked(text(`answer ${index}`))] });
+              }
+              canonical.push({ role: "user", content: [text(`query ${index}`)] });
+              // Claude Code's reminder, marked, on every user message.
+              wire.push({ role: "user", content: [text(`query ${index}`), marked(text(memory))] });
+              if (index === 0) wire.push({ role: "system", content: [marked(text("environment"))] });
+            }
+            if (trailing === "marked") wire.push({ role: "system", content: [marked(text("todo nudge"))] });
+            if (trailing === "empty") wire.push({ role: "system", content: [] });
+            if (trailing === "string") wire.push({ role: "system", content: "todo nudge" });
+            const tools = toolsMarked ? piTools() : withoutMarkers(piTools());
+            const rewritten = rewriteRequest({ system: claudeSystem(), tools, messages: wire }, initial, injections, canonical);
+            const label = JSON.stringify({ users, initial: !!initial, injections, trailing, toolsMarked });
+            assert.ok(countMarkers(rewritten) <= 4, `${label}: found ${countMarkers(rewritten)} markers`);
+            // The last message that can carry a marker keeps one whenever Pi places them.
+            if (initial || injections) {
+              const tail = rewritten.messages.findLast((message) => countMarkers(message.content) > 0 || (message.content as Block[]).length > 0);
+              assert.deepEqual(lastBlockMarker(tail), cacheMarker, label);
+            }
+          }
+        }
+      }
+    }
+  }
 });
 
 const userFrame = (text: string) => ({
