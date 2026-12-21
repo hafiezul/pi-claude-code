@@ -670,9 +670,10 @@ test("sends every cache marker with Pi's retention and never touches tool inputs
     );
     assert.deepEqual(asLong, long, label);
 
-    // "none" sends no marker at all, and otherwise the same request.
-    assert.deepEqual(blockMarkers(none), [], label);
-    assert.deepEqual(withoutMarkers(none), withoutMarkers(short), label);
+    // "none" never strips Claude Code's markers on subscription traffic: it is sent as
+    // "short", with the same breakpoints and the same four-marker limit.
+    assert.deepEqual(none, short, label);
+    assert.ok(blockMarkers(none).length > 0 && blockMarkers(none).length <= 4, label);
 
     // A tool's own `cache_control` argument is left as it was.
     for (const request of [short, long, none]) {
@@ -682,6 +683,91 @@ test("sends every cache marker with Pi's retention and never touches tool inputs
       for (const use of uses) assert.deepEqual(use.input, input, label);
     }
   }
+});
+
+test('cacheRetention "none" keeps Claude Code\'s cache markers on the wire and runs on a one-shot process', async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-none-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let relayed: { system: Block[]; tools: Block[]; messages: WireMessage[] } | undefined;
+  const upstream = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      relayed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const usage = { input_tokens: 3, output_tokens: 1 };
+      const events: Array<[string, unknown]> = [
+        ["message_start", { type: "message_start", message: { id: "m1", role: "assistant", content: [], usage } }],
+        ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }],
+        ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } }],
+        ["content_block_stop", { type: "content_block_stop", index: 0 }],
+        ["message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } }],
+        ["message_stop", { type: "message_stop" }],
+      ];
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join(""));
+    });
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => upstream.close(() => resolve())));
+  const port = (upstream.address() as { port: number }).port;
+
+  // Like Claude Code, the fake marks its system prompt, tools and last message with a 1-hour TTL.
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+const marker = {type: "ephemeral", ttl: "1h"};
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type !== "user") continue;
+  const content = frame.message.content.map((block, index, all) => (index === all.length - 1 ? {...block, cache_control: marker} : block));
+  const response = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
+    method: "POST",
+    headers: {"content-type": "application/json", "anthropic-beta": "claude-code-20250219"},
+    body: JSON.stringify({
+      model: "claude-opus-5-5",
+      system: [{type: "text", text: "billing"}, {type: "text", text: "identity", cache_control: marker}, {type: "text", text: "prompt", cache_control: marker}],
+      tools: [{name: "Read", description: "Read", input_schema: {type: "object"}, cache_control: marker}],
+      messages: [{role: "user", content}],
+    }),
+  });
+  await response.text();
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage: {input_tokens: 3, output_tokens: 1}}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+  t.after(() => closeClaudeProcesses());
+
+  // stream.ts leaves out `sessionId` for "none", so the turn runs on a one-shot process.
+  const output = await runClaudeRequest({
+    model: "claude-opus-5-5",
+    cwd: root,
+    frames: [{ type: "user", message: { role: "user", content: [text("hi")] } }],
+    systemPrompt: "system",
+    manifest: [],
+    extraBody: { tools: [] },
+    env: { PI_CLAUDE_CODE_COMMAND: executable },
+    upstreamUrl: `http://127.0.0.1:${port}`,
+    timeoutMs: 10_000,
+    cacheRetention: "none",
+  });
+  assert.deepEqual(output.message.content, [{ type: "text", text: "ok" }]);
+  assert.equal(cachedClaudeProcessCount(), 0);
+
+  // Every Claude Code marker reached Anthropic, with the 5-minute TTL and within the limit.
+  assert.ok(relayed, "the relay forwarded the request");
+  assert.deepEqual(relayed.system.map((block) => block.cache_control), [undefined, cacheMarker, cacheMarker]);
+  assert.deepEqual(relayed.tools[0]?.cache_control, cacheMarker);
+  assert.deepEqual(lastBlockMarker(relayed.messages.at(-1)), cacheMarker);
+  assert.equal(countMarkers(relayed), 4);
 });
 
 test("never sends more than four breakpoints", () => {

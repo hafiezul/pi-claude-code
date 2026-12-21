@@ -518,6 +518,55 @@ test("under codemode, scripts call Claude Code's tools and Pi's stay off", async
   assert.equal(fake.definitions!.get("WebFetch").exposure, "hidden");
 });
 
+test("Claude Code mode, change_reasoning and ultrathink apply only to claude-code models", async (t) => {
+  const previous = {
+    tools: process.env.PI_CLAUDE_CODE_TOOLS,
+    effort: process.env.PI_CLAUDE_CODE_EFFORT_TOOL,
+    command: process.env.PI_CLAUDE_CODE_COMMAND,
+  };
+  delete process.env.PI_CLAUDE_CODE_TOOLS;
+  process.env.PI_CLAUDE_CODE_EFFORT_TOOL = "1";
+  // The prompt capture fails fast instead of running a real `claude`.
+  process.env.PI_CLAUDE_CODE_COMMAND = join(tmpdir(), "no-such-claude");
+  t.after(() => {
+    for (const [name, value] of [
+      ["PI_CLAUDE_CODE_TOOLS", previous.tools],
+      ["PI_CLAUDE_CODE_EFFORT_TOOL", previous.effort],
+      ["PI_CLAUDE_CODE_COMMAND", previous.command],
+    ] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const fake = fakePi();
+  let thinking = "medium";
+  fake.pi.getThinkingLevel = () => thinking;
+  fake.pi.setThinkingLevel = (level: string) => (thinking = level);
+  claudeCodeExtension(fake.pi);
+
+  // A Claude model on another provider, even one with mid-conversation effort, stays on normal Pi.
+  const anthropic = {
+    model: { provider: "anthropic", api: "anthropic-messages", id: "claude-opus-5-5", compat: { supportsMidConvoEffort: true } },
+    cwd: "/",
+    hasUI: false,
+  };
+  fake.active = ["read", "bash", "edit", "write"];
+  await emit(fake, "session_start", {}, anthropic);
+  assert.deepEqual(fake.active.sort(), ["bash", "edit", "read", "write"]);
+  assert.deepEqual(await emit(fake, "input", { text: "ultrathink about it" }, anthropic), [{ action: "continue" }, { action: "continue" }]);
+  assert.equal(thinking, "medium", "ultrathink is left to Pi there");
+
+  // The claude-code provider keeps the whole mode, per-message effort tool included.
+  const own = { ...anthropic, model: { provider: "claude-code", api: "claude-code-stream-json", id: "claude-opus-5-5" } };
+  await emit(fake, "model_select", {}, own);
+  assert.ok(fake.active.includes("Read"));
+  assert.ok(fake.active.includes("change_reasoning"));
+  await emit(fake, "input", { text: "ultrathink about it" }, own);
+  assert.equal(thinking, "xhigh");
+  await emit(fake, "agent_end", {}, own);
+  assert.equal(thinking, "medium");
+});
+
 test("recognises Claude Code's tools after codemode extends their description", () => {
   const description = `${CLAUDE_CODE_TOOL_DESCRIPTIONS.Bash}\n\nCodemode: \`tools.Bash(args)\` resolves to ...`;
   assert.equal(isClaudeCodeTool({ name: "Bash", description }), true);

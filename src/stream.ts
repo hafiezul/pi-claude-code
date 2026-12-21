@@ -632,6 +632,7 @@ export function streamClaudeCode(
         // A warm process continues the session's conversation. Without caching, or for a
         // request that must not continue it (Pi's cache warming replays the last request
         // with `maxTokens: 1`), use a one-shot process and leave the warm one alone.
+        // "none" still keeps Claude Code's cache markers on the wire (relayCacheRetention).
         sessionId: cacheRetention === "none" || disablesContinuation(options) ? undefined : options?.sessionId,
         onEvent: (event) => translator.event(event),
       });

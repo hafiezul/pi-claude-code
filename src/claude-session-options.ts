@@ -170,52 +170,24 @@ export function hydrateSessionOptions(ctx: Partial<ExtensionContext>): ClaudeSes
 export function clearSessionOptions(ctx?: Partial<ExtensionContext> | string): void {
   if (ctx === undefined) {
     optionsBySession.clear();
-    advisorNotices.clear();
     activeSessionKey = DEFAULT_SESSION_KEY;
     return;
   }
-  const key = sessionKey(ctx);
-  optionsBySession.delete(key);
-  for (const notice of advisorNotices) if (notice.startsWith(`${key}\n`)) advisorNotices.delete(notice);
+  optionsBySession.delete(sessionKey(ctx));
 }
 
 /**
- * Whether the advisor applies to this model. Only this extension's provider sends it:
- * Claude Code reaches Anthropic's API, which runs the advisor tool. Claude models on
- * other providers go through Pi's own Anthropic client to whatever endpoint the
- * provider uses, and an endpoint that doesn't support the tool rejects the whole
- * request, so the advisor stays off for them. That includes Pi's own Anthropic
- * provider, on purpose: the extension keeps no list of providers to vouch for, and
- * there the tool used to go without the reference that loads it, so it never ran.
+ * Whether the advisor applies to this model: only this extension's `claude-code`
+ * provider, whose Claude Code worker reaches Anthropic's API, which runs the advisor
+ * tool. Other providers stay on normal Pi and this extension never touches them.
  */
 export function advisorSupported(model: { provider?: string } | undefined): boolean {
   return model?.provider === PROVIDER_ID;
 }
 
-/** Whether fast mode (`speed: "fast"` + Anthropic beta header) applies to this model's API. */
-export function fastModeSupported(model: { provider?: string; api?: string } | undefined): boolean {
-  return !!model && (model.provider === PROVIDER_ID || model.api === "anthropic-messages");
-}
-
-/** Why fast mode cannot run on non-Anthropic-Messages APIs (Bedrock Converse, OpenAI Completions, ...). */
-export const FAST_MODE_UNSUPPORTED_NOTE =
-  "Fast mode is only supported on the claude-code provider and Anthropic Messages API models.";
-
-/** Why the advisor stays off for a model, for the user. */
-export const ADVISOR_UNSUPPORTED_NOTE = `The advisor runs only with ${PROVIDER_ID} models, so it stays off while this model is selected.`;
-
-const advisorNotices = new Set<string>();
-
-/**
- * Whether the user still needs telling, in this session, that the advisor stays off for
- * this model's provider. Records the telling, so `/advisor` and the turn that follows
- * don't both say it.
- */
-export function takeAdvisorNotice(ctx: Partial<ExtensionContext>): boolean {
-  const notice = `${sessionKey(ctx)}\n${ctx.model?.provider ?? ""}`;
-  if (advisorNotices.has(notice)) return false;
-  advisorNotices.add(notice);
-  return true;
+/** Whether fast mode (`speed: "fast"` + Anthropic beta header) applies: only `claude-code` models. */
+export function fastModeSupported(model: { provider?: string } | undefined): boolean {
+  return model?.provider === PROVIDER_ID;
 }
 
 /** Build Anthropic's native `advisor_20260301` server tool declaration. */
@@ -226,27 +198,6 @@ export function buildAdvisorServerTool(alias: AdvisorAlias): AdvisorServerTool {
     model: resolveAdvisorModelId(alias),
     defer_loading: true,
   };
-}
-
-/** Append Anthropic beta flags to a mutable headers object without duplicates. */
-export function appendAnthropicBetas(
-  headers: Record<string, string | string[] | null | undefined>,
-  betas: readonly string[],
-): void {
-  if (!betas.length) return;
-  const existingKey = Object.keys(headers).find((k) => k.toLowerCase() === "anthropic-beta") ?? "anthropic-beta";
-  const raw = headers[existingKey];
-  const current = Array.isArray(raw) ? raw.join(",") : typeof raw === "string" ? raw : "";
-  const merged = [
-    ...new Set([
-      ...current
-        .split(",")
-        .map((v) => v.trim())
-        .filter(Boolean),
-      ...betas,
-    ]),
-  ];
-  headers[existingKey] = merged.join(",");
 }
 
 // ---------------------------------------------------------------- Output styles
@@ -411,7 +362,7 @@ export function registerClaudeSessionCommands(
     },
     handler: async (args, ctx) => {
       if (!modeOn(ctx)) {
-        ctx.ui.notify("/fast needs Claude Code mode: select a Claude model.", "warning");
+        ctx.ui.notify(`/fast needs Claude Code mode: select a ${PROVIDER_ID} model.`, "warning");
         return;
       }
       const current = getSessionOptions(ctx);
@@ -425,13 +376,9 @@ export function registerClaudeSessionCommands(
         return;
       }
 
-      if (nextFast && !fastModeSupported(ctx.model)) {
-        ctx.ui.notify(FAST_MODE_UNSUPPORTED_NOTE, "warning");
-        return;
-      }
-      if (nextFast && ctx.model?.provider === PROVIDER_ID && !supportsFastMode(ctx.model.id)) {
+      if (nextFast && !(ctx.model && fastModeSupported(ctx.model) && supportsFastMode(ctx.model.id))) {
         ctx.ui.notify(
-          `Model ${ctx.model.id} does not advertise fast mode (available on Opus 5.5, Fable 5.2, Mythos 5.2).`,
+          `Model ${ctx.model?.id ?? "(none)"} does not advertise fast mode (available on Opus 5.5, Fable 5.2, Mythos 5.2).`,
           "warning",
         );
         return;
@@ -451,7 +398,7 @@ export function registerClaudeSessionCommands(
     },
     handler: async (args, ctx) => {
       if (!modeOn(ctx)) {
-        ctx.ui.notify("/advisor needs Claude Code mode: select a Claude model.", "warning");
+        ctx.ui.notify(`/advisor needs Claude Code mode: select a ${PROVIDER_ID} model.`, "warning");
         return;
       }
       const arg = args.trim().toLowerCase();
@@ -460,8 +407,7 @@ export function registerClaudeSessionCommands(
         const status = current.advisorModel
           ? `${current.advisorModel} (${resolveAdvisorModelId(current.advisorModel)})`
           : "off";
-        const note = current.advisorModel && !advisorSupported(ctx.model) ? ` ${ADVISOR_UNSUPPORTED_NOTE}` : "";
-        ctx.ui.notify(`Advisor is currently ${status}.${note} Usage: /advisor [fable|opus|sonnet|off]`, "info");
+        ctx.ui.notify(`Advisor is currently ${status}. Usage: /advisor [fable|opus|sonnet|off]`, "info");
         return;
       }
       if (arg === "off" || arg === "none" || arg === "disable") {
@@ -475,12 +421,7 @@ export function registerClaudeSessionCommands(
         return;
       }
       updateSessionOptions(ctx, { advisorModel: alias }, pi);
-      const set = `Advisor set to ${alias} (${resolveAdvisorModelId(alias)}) for this session.`;
-      if (advisorSupported(ctx.model)) ctx.ui.notify(set, "info");
-      else {
-        takeAdvisorNotice(ctx);
-        ctx.ui.notify(`${set} ${ADVISOR_UNSUPPORTED_NOTE}`, "warning");
-      }
+      ctx.ui.notify(`Advisor set to ${alias} (${resolveAdvisorModelId(alias)}) for this session.`, "info");
     },
   });
 
@@ -496,7 +437,7 @@ export function registerClaudeSessionCommands(
     },
     handler: async (args, ctx) => {
       if (!modeOn(ctx)) {
-        ctx.ui.notify("/output-style needs Claude Code mode: select a Claude model.", "warning");
+        ctx.ui.notify(`/output-style needs Claude Code mode: select a ${PROVIDER_ID} model.`, "warning");
         return;
       }
       const cwd = activePrimaryCwd(ctx);

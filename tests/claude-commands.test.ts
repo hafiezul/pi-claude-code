@@ -382,7 +382,8 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
   fakePiInstance.pi.getActiveTools = () => ["Read", "Skill"];
   posted.length = 0;
 
-  // Claude models on other providers keep the notice: the extension can't answer their turns.
+  // Off the provider's own turn path the review is posted as a notice. (In the extension, other
+  // providers never get here: commands need Claude Code mode, which only claude-code models have.)
   const otherCtx = { ...ctx, model: { provider: "example-gateway", api: "anthropic-messages", id: "claude-opus-5-5" } };
   await commands.get("code-review").handler("low", otherCtx);
   assert.deepEqual(posted, [

@@ -380,7 +380,7 @@ export function registerClaudeCodeCommands(pi: ExtensionAPI, modeOn: (ctx: Exten
       handler: async (args, ctx) => {
         const session = ctx.sessionManager.getSessionId();
         if (!modeOn(ctx)) {
-          ctx.ui.notify(`/${name} needs Claude Code mode: select a Claude model (and leave PI_CLAUDE_CODE_TOOLS on).`, "warning");
+          ctx.ui.notify(`/${name} needs Claude Code mode: select a ${PROVIDER_ID} model (and leave PI_CLAUDE_CODE_TOOLS on).`, "warning");
           return;
         }
         const review = name === "code-review";

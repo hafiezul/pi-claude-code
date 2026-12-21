@@ -189,6 +189,67 @@ for await (const line of input) {
   }
 });
 
+test('cacheRetention "none" runs on a one-shot process and leaves warm-process reuse to cached turns', async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-claude-code-stream-"));
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
+  process.exit(0);
+}
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type === "control_request" && frame.request?.subtype === "initialize") {
+    console.log(JSON.stringify({type: "control_response", response: {subtype: "success", request_id: frame.request_id, response: {models: []}}}));
+    continue;
+  }
+  if (frame.type !== "user" || frame.shouldQuery === false) continue;
+  const usage = {input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
+  const events = [
+    {type: "message_start", message: {id: "m_none", role: "assistant", content: [], usage}},
+    {type: "content_block_start", index: 0, content_block: {type: "text", text: ""}},
+    {type: "content_block_delta", index: 0, delta: {type: "text_delta", text: "ok"}},
+    {type: "content_block_stop", index: 0},
+    {type: "message_delta", delta: {stop_reason: "end_turn"}, usage},
+    {type: "message_stop"}
+  ];
+  for (const event of events) console.log(JSON.stringify({type: "stream_event", event}));
+  console.log(JSON.stringify({type: "assistant", message: {id: "m_none", role: "assistant", content: [{type: "text", text: "ok"}], stop_reason: "end_turn", usage}}));
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+
+  try {
+    const model = CLAUDE_CODE_MODELS.find((candidate) => candidate.id === "claude-opus-5-5")!;
+    const context = { systemPrompt: "system", messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 0 }] } as never;
+    const run = (cacheRetention: "none" | "short") =>
+      streamClaudeCode(model, context, {
+        env: { PI_CLAUDE_CODE_COMMAND: executable },
+        timeoutMs: 5_000,
+        cacheRetention,
+        sessionId: `retention-${cacheRetention}`,
+      } as never).result();
+
+    const uncached = await run("none");
+    assert.equal(uncached.stopReason, "stop", uncached.errorMessage);
+    assert.equal(cachedClaudeProcessCount(), 0, "no warm process is kept for cacheRetention none");
+
+    const cached = await run("short");
+    assert.equal(cached.stopReason, "stop", cached.errorMessage);
+    assert.equal(cachedClaudeProcessCount(), 1, "a cached turn keeps its warm process");
+  } finally {
+    await closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("shows the server-side advisor as Claude Code does, and replays it natively", async () => {
   updateSessionOptions("advisor-display-test", { advisorModel: "opus" });
   const root = await mkdtemp(join(tmpdir(), "pi-claude-code-advisor-"));

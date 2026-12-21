@@ -5,10 +5,18 @@ and usage, see [README.md](README.md).
 
 ## Overview
 
-The extension registers a Pi provider that routes all Claude model
-communication through the official Claude Code CLI. It talks to Claude Code
-through Claude Code's native `stream-json` protocol and translates streamed
-responses back into Pi's message format.
+The extension registers a Pi provider (`claude-code`) that routes all Claude
+model communication through the official Claude Code CLI, on the user's
+Claude subscription. It talks to Claude Code through Claude Code's native
+`stream-json` protocol and translates streamed responses back into Pi's
+message format.
+
+Everything the extension adds applies to that provider only: it registers no
+request, header, system-prompt or cache-warming hooks, so every other
+provider, Claude models included, stays on normal Pi. (Its one `context` hook
+only replaces its own queued `/code-review` prompt with a "didn't run" note if
+that turn lands on another provider; see
+[Claude Code's commands](#claude-codes-commands).)
 
 Pi remains responsible for conversation history, approvals, compaction, and tool
 execution. The extension exposes Pi's tools to Claude Code through an inert MCP
@@ -55,15 +63,17 @@ for more than five minutes. A request without caching (`cacheRetention: "none"`)
 or with `disableContinuation` (Pi's cache warming, which replays the last
 request with `maxTokens: 1`) always runs on a one-shot process, so it never
 replaces the session's warm one; warm replays also skip pending typed command
-turns (`takeCommandTurn`).
+turns (`takeCommandTurn`). Pi's `CacheWarmer` runs unchanged: the extension
+registers no `cache_warming_decision` handler.
 
 The relay sets every block-level `cache_control` marker (tools, system blocks,
 messages, tool-result blocks; never tool inputs) to Pi's resolved retention
 (`src/cache-retention.ts`): `{type:"ephemeral"}` for `short`, with
-`ttl:"1h"` for `long`, and removes them all for `none`. In `src/index.ts`, a
-`cache_warming_decision` handler returns `{ action: "stop" }` for GitHub
-Copilot Claude models (`provider === "github-copilot"`), since Copilot bills by
-`X-Initiator: user` premium requests rather than cached token cost.
+`ttl:"1h"` for `long`. It never removes them all: `relayCacheRetention`
+sends `none` as `short`, with the same breakpoints and the same four-marker
+limit (markers are still moved or dropped only to stay within four), since an
+uncached request on a flat-rate subscription only makes Anthropic recompute
+the whole prompt every turn. `none` still means a one-shot process.
 
 ## Local turn relay
 
@@ -118,10 +128,12 @@ current tool state and may lose prompt-cache reuse.
 ## Claude Code mode
 
 `src/claude-mode.ts` swaps Pi's tools for Pi-side versions of Claude Code's
-29 built-in tools (`src/claude-tools/`) while a Claude model is selected: this
-extension's provider, or any model with `claude` in its id regardless of
-provider or API (`anthropic-messages`, `bedrock-converse-stream`,
-`openai-completions`, `pi-messages`, ...).
+29 built-in tools (`src/claude-tools/`) while a model from this extension's
+`claude-code` provider is selected (`isClaudeModel` checks
+`model.provider === "claude-code"` and nothing else). Claude models on every
+other provider or API (`anthropic-messages`, `bedrock-converse-stream`,
+`openai-completions`, `pi-messages`, ...) keep Pi's own tools and prompt, and a
+stray call to one of these tools there is blocked.
 
 ### Tool registry and implementations
 
@@ -158,21 +170,27 @@ provider or API (`anthropic-messages`, `bedrock-converse-stream`,
 External programs run with stdin closed (`stdio: ["ignore", ...]`):
 ripgrep with no path argument reads stdin and would otherwise wait forever.
 
-### WebSearch
+### WebSearch and WebFetch
 
 `WebSearch` sends one Haiku request with Anthropic's server-side
 `web_search_20250305` tool and formats the `web_search_tool_result` links and
-text the way Claude Code does. On a direct Anthropic Messages provider it posts
-to that provider's `/v1/messages` with the provider's own auth first; if that
-fails or the gateway does not support the server tool, and always on this
-extension's provider, it goes through `runClaudeRequest` on the user's Claude
-Code subscription.
+text the way Claude Code does. On `claude-code` models it goes through
+`runClaudeRequest`, on the subscription the session already uses. As a
+safeguard on any other provider (the tool only runs in Claude Code mode) it
+only ever posts to that provider's own `/v1/messages` with the provider's own
+auth, and if that fails or the gateway lacks the server tool it returns a
+`<tool_use_error>`: it never falls back to the user's Claude Code subscription.
 
-### Other providers' Claude models
+`WebFetch` sends an honest `pi-claude-code/0.1 (compatible; Pi coding agent)`
+User-Agent (`WEB_FETCH_USER_AGENT`) rather than posing as Claude Code, and
+summarizes the page with a Haiku from the session's provider, or the session's
+model; it never picks another provider's model. `Agent`'s `resolveAgentModel`
+resolves `model` aliases the same way, within the session's provider.
 
-There Pi's own provider client sends the request, so Claude Code's prompt and
-tool definitions have to be put in. `src/claude-prompt.ts` reads them from the
-local `claude`:
+### Prompt capture
+
+`src/claude-prompt.ts` reads Claude Code's system prompt and tool definitions
+from the local `claude` for `claude-code` models:
 
 - `captureClaudeCodePrompt` starts a server on `127.0.0.1` under a random path,
   points `claude -p` at it with `ANTHROPIC_BASE_URL` (cloud backends and extra
@@ -189,26 +207,17 @@ local `claude`:
   (backed by an on-disk cache under `~/.cache/pi-claude-code/prompts` keyed by
   Claude Code binary identity, model, cwd, git/worktree state, OS/shell and
   local date; opt out with `PI_CLAUDE_CODE_PROMPT_CACHE=0`), so fresh sessions
-  and subagents skip repeated captures, and starts it on model selection. An `input`
-  handler waits for it and re-registers the tools with its definitions before
-  the first request. It refuses the turn if the capture fails (not installed,
-  not logged in); a failure is retried on the next turn. On this extension's
-  own provider the same capture runs best-effort, so Pi's declarations carry
-  Claude Code's text and the provider can send Pi's full tool list.
-- On `anthropic-messages` models, a `before_provider_request` handler (for
-  agent requests: the session's model, with tools) runs `applyClaudeCodePrompt`:
-  it puts Claude Code's system blocks and environment note before Pi's (keeping
-  Pi's cache marker on Pi's last block and not repeating the identity line Pi
-  adds on OAuth), and replaces description and schema of the tools whose
-  description starts with this extension's short one, keeping text that codemode
-  appended. Tool additions inside system messages get the same treatment.
-- On other APIs (`bedrock-converse-stream`, `openai-completions`,
-  `pi-messages`, ...), a `context_with_system` handler runs
-  `applyClaudeCodeTranscript`: it prepends Claude Code's system prompt and
-  environment note to the leading Pi system message's `content` (which Pi
-  renders ahead of its structured `sections`, preserving each provider's own
-  prompt-caching placement) and replaces descriptions and schemas on every
-  system message's `toolsAdded`.
+  and subagents skip repeated captures, and starts it on model selection. An
+  `input` handler (and `before_agent_start`, for turns that bypass `input`)
+  waits for it, best-effort, and `applyCapturedDefinitions` re-registers the
+  tools with its definitions before the first request, so Pi's declarations
+  carry Claude Code's text and the provider can send Pi's full tool list. A
+  failed capture never refuses the turn (the provider then keeps Claude Code's
+  own tool list) and is retried on the next turn.
+- The same recorder (`captureClaudeCodeRequest`, `replayClaudeCodeRequest`)
+  expands Claude Code's slash commands, formats `/code-review` findings and
+  reads built-in output styles (see below). Nothing in this file changes
+  another provider's requests.
 
 ### This extension's provider
 
@@ -224,8 +233,8 @@ When the current tools include them, the provider:
   from Pi's definitions, at their sorted place (`addMissingClaudeTools`), so
   the list is the same every turn and the cache holds. Pi's full list already
   has them;
-- when every declared Claude Code tool carries the captured definition (the
-  capture runs for this provider too), sends Pi's full tool list in
+- when every declared Claude Code tool carries the captured definition (see
+  [Prompt capture](#prompt-capture)), sends Pi's full tool list in
   `CLAUDE_CODE_EXTRA_BODY` with Claude Code's tools under their own names, so
   tools added later (`tool_search`, MCP servers) go in as native
   mid-conversation changes and the prompt cache holds. Before the capture,
@@ -264,14 +273,11 @@ and nothing is renamed in the relay.
   holds; once it has been on, it stays declared so the removal can name it.
   Anthropic rejects a request whose tools are all deferred, so a request with no
   loaded tool, such as Pi's compaction summary, goes without the advisor
-  (`advisorForRequest`). The advisor runs only with this extension's provider
-  (`advisorSupported`): Claude models on other providers reach whatever endpoint
-  the provider uses, and one without the advisor tool rejects the whole request,
-  so there the tool, beta and guidance stay out and the user is told once per
-  session. That includes Pi's own `anthropic` provider, on purpose: the
-  extension used to add the tool there too, but without the reference that loads
-  a deferred tool, so the model never saw it, and the extension keeps no list of
-  providers to vouch for. The advisor shows as Claude Code shows it: "Advising using
+  (`advisorForRequest`). `/fast`, `/advisor` and `/output-style` need Claude
+  Code mode, so they apply only to `claude-code` models (`fastModeSupported`,
+  `advisorSupported`); options persisted in a session simply do nothing while
+  another provider's model is selected, since no hook touches its requests.
+  The advisor shows as Claude Code shows it: "Advising using
   Opus 5.5" while it runs, then "⎿  ✔ Advisor has reviewed the conversation and
   will apply the feedback" (or "⎿  Advisor unavailable (code)"), as a text block
   marked `advisor: true`; replay sends the native blocks instead, and subagent
@@ -356,8 +362,8 @@ and for code-review the level and flags, so nothing is bundled:
   the turn, the prompt says the review didn't run (Pi's `context` hook) and the
   user is told. The prompt must not start with `/`: replayed into a Claude Code
   worker later, such a message isn't kept as text and the request stops
-  matching Pi's history. Without the `Skill` tool, on other providers, and in
-  print or json mode, the command runs the review itself and posts a visible
+  matching Pi's history. Without the `Skill` tool, and in print or json mode,
+  the command runs the review itself and posts a visible
   `code-review` custom message without a turn (print mode also writes it to
   stdout, since Pi prints only an assistant reply there). Through the `Skill` tool, Claude Code hands the main session
   `Skill "code-review" completed (forked execution).\n\nResult:\n` and the raw

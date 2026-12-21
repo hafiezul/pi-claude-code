@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { CACHE_RETENTION_ENV, cacheControlFor, resolveCacheRetention } from "../src/cache-retention.ts";
+import { CACHE_RETENTION_ENV, cacheControlFor, relayCacheRetention, resolveCacheRetention } from "../src/cache-retention.ts";
 import claudeCodeExtension from "../src/index.ts";
 
 test("resolves cache retention as Pi's Anthropic provider does", () => {
@@ -42,8 +42,17 @@ test("maps each retention to its cache marker", () => {
   assert.notEqual(cacheControlFor("short"), cacheControlFor("short"));
 });
 
-test("stops cache warming on GitHub Copilot Claude models while leaving other models alone", () => {
-  const handlers: Array<(event: unknown, ctx: unknown) => unknown> = [];
+test("the relay never strips cache markers: \"none\" goes on the wire as \"short\"", () => {
+  assert.equal(relayCacheRetention("none"), "short");
+  assert.equal(relayCacheRetention("short"), "short");
+  assert.equal(relayCacheRetention("long"), "long");
+  for (const retention of ["none", "short", "long"] as const) {
+    assert.ok(cacheControlFor(relayCacheRetention(retention)), retention);
+  }
+});
+
+test("leaves Pi's cache warming alone: no cache_warming_decision or cross-provider hooks", () => {
+  const events: string[] = [];
   const fakePi = {
     registerProvider() {},
     registerTool() {},
@@ -53,31 +62,15 @@ test("stops cache warming on GitHub Copilot Claude models while leaving other mo
     getThinkingLevel: () => "medium",
     setThinkingLevel() {},
     sendMessage() {},
-    on(event: string, handler: (event: unknown, ctx: unknown) => unknown) {
-      if (event === "cache_warming_decision") handlers.push(handler);
+    on(event: string) {
+      events.push(event);
     },
   };
   claudeCodeExtension(fakePi as never);
-  assert.equal(handlers.length, 1);
-
-  const event = {
-    type: "cache_warming_decision",
-    warmCost: 0.02,
-    missCost: 0.5,
-    continuationProbability: 0.15,
-    action: "warm",
-  };
-  const decide = (model: { provider: string; api: string; id: string } | undefined) =>
-    handlers[0]!(event, { model });
-
-  assert.deepEqual(decide({ provider: "github-copilot", api: "anthropic-messages", id: "claude-opus-5.5" }), {
-    action: "stop",
-  });
-  assert.deepEqual(decide({ provider: "github-copilot", api: "anthropic-messages", id: "claude-sonnet-5.5" }), {
-    action: "stop",
-  });
-  assert.equal(decide({ provider: "claude-code", api: "claude-code-stream-json", id: "claude-opus-5-5" }), undefined);
-  assert.equal(decide({ provider: "anthropic", api: "anthropic-messages", id: "claude-opus-5-5" }), undefined);
-  assert.equal(decide({ provider: "github-copilot", api: "openai-responses", id: "gpt-6.1-sol" }), undefined);
-  assert.equal(decide(undefined), undefined);
+  assert.ok(events.length > 0, "the extension still registers its own handlers");
+  // Pi's CacheWarmer runs normally on claude-code, and no other provider's requests,
+  // headers, context or cache warming are touched.
+  for (const event of ["cache_warming_decision", "before_provider_request", "before_provider_headers", "context_with_system"]) {
+    assert.equal(events.includes(event), false, event);
+  }
 });

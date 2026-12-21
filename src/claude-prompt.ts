@@ -17,20 +17,23 @@ import {
   CLAUDE_CODE_ACTIVE_TOOL_NAMES,
   CLAUDE_CODE_CORE_TOOL_NAMES,
   isKnownClaudeCodeToolName,
-  stripClaudeCodeDescriptionPrefix,
   type ClaudeCodeCoreToolName,
   type ClaudeCodeToolName,
 } from "./claude-tools/names.ts";
 import { envFlagEnabled } from "./env.ts";
 
 /**
- * Claude Code's own system prompt and tool definitions, for Claude models that Pi
- * reaches through other providers (Anthropic, Amazon Bedrock, OpenRouter, GitHub
- * Copilot, a company gateway, ...) and for codemode script declarations.
+ * Claude Code's own system prompt and tool definitions, read for this extension's
+ * `claude-code` provider: Pi's tool definitions are re-registered with Claude Code's
+ * (so codemode script declarations show them, and the provider can send Pi's full
+ * tool list and keep the prompt cache when tools are added mid-conversation). The
+ * same local recorder expands Claude Code's slash commands, formats /code-review
+ * findings and reads built-in output styles.
  *
  * Claude Code only builds them while it makes a request, so the extension runs the
  * user's `claude` once against a local server that records the request and answers
- * with an error. Nothing reaches Anthropic.
+ * with an error. Nothing reaches Anthropic. Nothing here touches other providers'
+ * requests.
  */
 
 export interface ClaudeCodeToolDefinition {
@@ -50,8 +53,7 @@ export interface ClaudeCodePrompt {
 }
 
 const BILLING_HEADER = /^x-anthropic-billing-header:/u;
-const IDENTITY = /^You are Claude Code\b/u;
-// Claude Code's token budget for its own session; meaningless for another provider.
+// Claude Code's token budget for its own session; meaningless outside it.
 const TOTAL_TOKENS = /\s*<total_tokens>[^<]*<\/total_tokens>\s*/gu;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -69,11 +71,10 @@ function withoutTotalTokens(text: string): string {
 }
 
 /**
- * The Claude Code model id for a provider's model id: `claude-haiku-5.5` (GitHub
- * Copilot), `claude-opus-5-5@20261001` (Vertex), `anthropic.claude-haiku-4-5-20251001-v1:0`
- * (Bedrock), and `anthropic/claude-opus-5.5-batch` (OpenRouter) become `claude-haiku-5-5`,
- * `claude-opus-5-5`, `claude-haiku-4-5`, and `claude-opus-5-5`. Claude Code's prompt
- * depends on the model.
+ * The Claude Code model id for a model id, normalised (`claude-haiku-5.5`,
+ * `claude-opus-5-5@20261001`, `anthropic.claude-haiku-4-5-20251001-v1:0` and
+ * `anthropic/claude-opus-5.5-batch` become `claude-haiku-5-5`, `claude-opus-5-5`,
+ * `claude-haiku-4-5` and `claude-opus-5-5`). Claude Code's prompt depends on the model.
  */
 export function claudeCodeModelId(id: string): string {
   let model = id.toLowerCase();
@@ -592,141 +593,4 @@ export async function captureClaudeCodePrompt(input: CaptureInput & { model: str
     await writeCachedPrompt(cacheTarget.dir, cacheTarget.file, captured);
   }
   return captured;
-}
-
-/** A tool definition with Claude Code's description and schema, when it is one of this extension's tools. */
-function withClaudeCodeDefinition(tool: unknown, prompt: ClaudeCodePrompt): unknown {
-  if (!isRecord(tool) || typeof tool.name !== "string" || typeof tool.description !== "string") return tool;
-  if (!isKnownClaudeCodeToolName(tool.name)) return tool;
-  const captured = prompt.tools[tool.name];
-  if (!captured) return tool;
-  const suffix = stripClaudeCodeDescriptionPrefix(tool.name, tool.description);
-  // Another extension's tool named `Read` keeps its own definition.
-  if (suffix === undefined) return tool;
-  // `strict` was chosen for Pi's schema, not for Claude Code's.
-  const { strict: _strict, ...rest } = tool;
-  return {
-    ...rest,
-    // Keep what Pi appended, such as how codemode scripts call the tool.
-    description: captured.description + suffix,
-    input_schema: structuredClone(captured.input_schema),
-  };
-}
-
-/** Claude Code's prompt and environment note, then Pi's prompt; cache markers stay where Pi put them. */
-function withClaudeCodeSystem(system: unknown, prompt: ClaudeCodePrompt): unknown {
-  const blocks = typeof system === "string" ? [{ type: "text", text: system }] : Array.isArray(system) ? system : [];
-  if (blocks.length === 0) return system;
-  const first = blocks[0];
-  // Pi's client already starts an Anthropic OAuth request with Claude Code's identity line.
-  const hasIdentity = isRecord(first) && typeof first.text === "string" && IDENTITY.test(first.text);
-  const texts = [...prompt.system.filter((text) => !(hasIdentity && IDENTITY.test(text))), ...(prompt.environment ? [prompt.environment] : [])];
-  const added = texts.map((text) => ({ type: "text", text }));
-  return hasIdentity ? [first, ...added, ...blocks.slice(1)] : [...added, ...blocks];
-}
-
-/**
- * Give an Anthropic Messages request Claude Code's tool definitions for every
- * declared Claude Code tool, and, with `system`, Claude Code's system prompt
- * before Pi's. A request without a system prompt (a continued message thread)
- * keeps its own.
- */
-export function applyClaudeCodePrompt(
-  payload: Record<string, unknown>,
-  prompt: ClaudeCodePrompt,
-  options: { system: boolean },
-): Record<string, unknown> {
-  const output: Record<string, unknown> = { ...payload };
-  if (Array.isArray(payload.tools)) output.tools = payload.tools.map((tool) => withClaudeCodeDefinition(tool, prompt));
-  if (Array.isArray(payload.messages)) {
-    // Tools added mid-conversation arrive as `tool_addition` blocks in system messages.
-    output.messages = payload.messages.map((message) => {
-      if (!isRecord(message) || !Array.isArray(message.content)) return message;
-      let changed = false;
-      const content = message.content.map((block) => {
-        if (!isRecord(block) || block.type !== "tool_addition" || !isRecord(block.tool)) return block;
-        const definition = withClaudeCodeDefinition(block.tool.definition, prompt);
-        if (definition === block.tool.definition) return block;
-        changed = true;
-        return { ...block, tool: { ...block.tool, definition } };
-      });
-      return changed ? { ...message, content } : message;
-    });
-  }
-  if (options.system && payload.system !== undefined) output.system = withClaudeCodeSystem(payload.system, prompt);
-  return output;
-}
-
-function sanitizeCapturedParameters(inputSchema: Record<string, unknown>): Record<string, unknown> {
-  const copy = structuredClone(inputSchema);
-  delete copy.$schema;
-  return copy;
-}
-
-/** A Pi transcript tool with Claude Code's description and parameters, when it is one of this extension's tools. */
-function withClaudeCodeTranscriptTool(tool: unknown, prompt: ClaudeCodePrompt): unknown {
-  if (!isRecord(tool) || typeof tool.name !== "string" || typeof tool.description !== "string") return tool;
-  if (!isKnownClaudeCodeToolName(tool.name)) return tool;
-  const captured = prompt.tools[tool.name];
-  if (!captured) return tool;
-  const suffix = stripClaudeCodeDescriptionPrefix(tool.name, tool.description);
-  // Another extension's tool named `Read` keeps its own definition.
-  if (suffix === undefined) return tool;
-  return {
-    ...tool,
-    description: captured.description + suffix,
-    parameters: sanitizeCapturedParameters(captured.input_schema),
-  };
-}
-
-/** Prepend Claude Code's prompt and environment note to a Pi system message's `content`, ahead of Pi's `sections`. */
-function prependSystemContent(content: unknown, prefix: string): unknown {
-  if (!prefix) return content;
-  if (typeof content === "string") {
-    if (content === prefix || content.startsWith(`${prefix}\n\n`)) return content;
-    return content ? `${prefix}\n\n${content}` : prefix;
-  }
-  if (Array.isArray(content)) {
-    const first = content[0];
-    if (isRecord(first) && first.type === "text" && typeof first.text === "string") {
-      if (first.text === prefix || first.text.startsWith(`${prefix}\n\n`)) return content;
-    }
-    return [{ type: "text", text: prefix }, ...content];
-  }
-  return prefix;
-}
-
-/**
- * Give a Pi transcript (for non-`anthropic-messages` APIs such as Bedrock Converse,
- * OpenAI Completions on OpenRouter, or Pi Messages) Claude Code's tool definitions on
- * every system message's `toolsAdded`, and, with `system`, Claude Code's system prompt
- * and environment note ahead of Pi's structured prompt sections.
- */
-export function applyClaudeCodeTranscript<T>(
-  messages: readonly T[],
-  prompt: ClaudeCodePrompt,
-  options: { system: boolean },
-): T[] {
-  const prefix = [...prompt.system, ...(prompt.environment ? [prompt.environment] : [])].join("\n\n");
-  let sawLeadingSystem = false;
-  return messages.map((raw) => {
-    if (!isRecord(raw) || raw.role !== "system") return raw;
-    const isLeading = !sawLeadingSystem;
-    sawLeadingSystem = true;
-    let next: Record<string, unknown> | undefined;
-    if (isLeading && options.system && prefix) {
-      const updatedContent = prependSystemContent(raw.content, prefix);
-      if (updatedContent !== raw.content) next = { ...raw, content: updatedContent };
-    }
-    if (Array.isArray(raw.toolsAdded)) {
-      let toolsChanged = false;
-      const toolsAdded = raw.toolsAdded.map((tool) => {
-        const updated = withClaudeCodeTranscriptTool(tool, prompt);
-        if (updated !== tool) toolsChanged = true;
-        return updated;
-      });
-      if (toolsChanged) next = { ...(next ?? raw), toolsAdded };
-    }
-    return (next ?? raw) as T;
-  });
 }

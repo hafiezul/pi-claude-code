@@ -14,6 +14,8 @@ const WEB_SEARCH_MODEL = "claude-haiku-5-5";
 const WEB_SEARCH_SYSTEM_PROMPT =
   "You run a web search for another Claude model, which is waiting on the result and can search again. " +
   "Search once, then reply with a brief summary of the results.";
+/** WebFetch's User-Agent: names Pi honestly instead of posing as Claude Code. */
+export const WEB_FETCH_USER_AGENT = "pi-claude-code/0.1 (compatible; Pi coding agent)";
 
 const webFetchParameters = Type.Object(
   {
@@ -125,7 +127,7 @@ async function fetchMarkdownWithRedirects(
         redirect: "manual",
         signal: controller.signal,
         headers: {
-          "user-agent": "Mozilla/5.0 (compatible; ClaudeCode/2.1; +https://claude.ai)",
+          "user-agent": WEB_FETCH_USER_AGENT,
           accept: "text/markdown, text/html;q=0.9, text/plain;q=0.8, */*;q=0.5",
         },
       });
@@ -163,14 +165,16 @@ async function summarizePageWithModel(
   const registry = ctx.modelRegistry;
   if (!registry || typeof registry.complete !== "function") return undefined;
   const available = typeof registry.getAvailable === "function" ? registry.getAvailable() : [];
-  const sameProvider = ctx.model?.provider;
+  // Stay on the session's provider: never summarize with another provider's model (such
+  // as a `claude-code` Haiku on the user's subscription) when this one has no Haiku.
+  const provider = ctx.model?.provider;
+  const candidates = provider ? available.filter((m) => m.provider === provider) : available;
   const region = ctx.model?.id.match(/^([^.]+\.)anthropic\./iu)?.[1]?.toLowerCase();
   const fastModel =
     (region
-      ? available.find((m) => m.provider === sameProvider && m.id.toLowerCase().startsWith(region) && /haiku/iu.test(m.id))
+      ? candidates.find((m) => m.id.toLowerCase().startsWith(region) && /haiku/iu.test(m.id))
       : undefined) ??
-    available.find((m) => m.provider === sameProvider && /haiku/iu.test(m.id)) ??
-    available.find((m) => /haiku/iu.test(m.id)) ??
+    candidates.find((m) => /haiku/iu.test(m.id)) ??
     ctx.model ??
     available[0];
   if (!fastModel) return undefined;
@@ -414,26 +418,32 @@ export async function executeWebSearch(
 ): Promise<string> {
   const serverTool = buildWebSearchServerTool(params);
 
-  // 1. On a direct Anthropic Messages provider, try its own Messages endpoint first.
-  //    If the provider/gateway doesn't support Anthropic's server-side web_search tool,
-  //    fall back cleanly to Claude Code's subscription side-request.
+  // On this extension's provider, run Anthropic's native web_search_20250305 server tool
+  // through Claude Code, on the subscription the session already uses.
+  if (ctx.model?.provider === PROVIDER_ID) {
+    const claudeFn = backends?.claudeCode ?? runClaudeCodeWebSearch;
+    const blocks = await claudeFn(params.query, serverTool, ctx, signal);
+    return formatAnthropicWebSearchResponse(params.query, blocks);
+  }
+
+  // Any other provider only ever uses its own Anthropic Messages endpoint and auth. It
+  // never falls back to the user's Claude Code subscription.
   const directFn =
     backends?.directAnthropic ??
     ((q, tool, c, sig) => runDirectAnthropicWebSearch(q, tool, c, sig, globalThis.fetch));
+  let reason = "doesn't offer Anthropic's server-side web search";
   try {
     const directBlocks = await directFn(params.query, serverTool, ctx, signal);
-    if (directBlocks?.length) {
-      return formatAnthropicWebSearchResponse(params.query, directBlocks);
-    }
+    if (directBlocks?.length) return formatAnthropicWebSearchResponse(params.query, directBlocks);
   } catch (error) {
     if (signal?.aborted) throw error;
-    // Fall through to Claude Code's native web_search_20250305 side-request.
+    reason = `failed: ${error instanceof Error ? error.message : String(error)}`;
   }
-
-  // 2. Run Anthropic's native web_search_20250305 server tool through Claude Code.
-  const claudeFn = backends?.claudeCode ?? runClaudeCodeWebSearch;
-  const blocks = await claudeFn(params.query, serverTool, ctx, signal);
-  return formatAnthropicWebSearchResponse(params.query, blocks);
+  const where = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no model selected";
+  throw new Error(
+    `<tool_use_error>WebSearch is unavailable here (${where}): the provider ${reason}. ` +
+      `It never falls back to the Claude Code subscription from another provider.</tool_use_error>`,
+  );
 }
 
 export const claudeWebSearchTool = defineTool({
