@@ -6,18 +6,15 @@ import { isKnownClaudeCodeToolName } from "./claude-tools/names.ts";
 import { claudeCodeEnv, createClaudeCodeProvider } from "./provider.ts";
 import { formatSelfCheck, runSelfCheck } from "./self-check.ts";
 
+/**
+ * The extension only serves its own `claude-code` provider (the user's Claude Code
+ * subscription). It registers no request, header, system-prompt or cache-warming hooks,
+ * so other providers stay on normal Pi. (Its one `context` hook only rewrites its own
+ * queued /code-review prompt if that turn lands on another provider; see claude-commands.ts.)
+ */
 export default function claudeCodeExtension(pi: ExtensionAPI): void {
   pi.registerProvider(createClaudeCodeProvider());
   registerClaudeCodeMode(pi);
-
-  // GitHub Copilot bills per premium request (`X-Initiator: user`) rather than by cached
-  // tokens, so idle cache warming can charge premium requests for no quota savings.
-  pi.on("cache_warming_decision", (_event, ctx) => {
-    if (ctx.model?.provider === "github-copilot" && isClaudeModel(ctx.model)) {
-      return { action: "stop" };
-    }
-    return undefined;
-  });
 
   const modeOn = (ctx: { model?: Parameters<typeof isClaudeModel>[0] }) =>
     isClaudeModel(ctx.model) && pi.getActiveTools().some(isKnownClaudeCodeToolName);

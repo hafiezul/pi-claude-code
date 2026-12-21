@@ -150,22 +150,35 @@ test("captures even when the provider's environment can't find Claude Code", asy
   assert.equal(checks["Prompt capture"].status, "ok");
 });
 
-test("checks Claude Code with the mode's environment for another provider's Claude model", async (t) => {
+test("skips the mode checks for another provider's Claude model, which stays on normal Pi", async (t) => {
   withoutModeSetting(t);
   const fake = await fakeClaude(t, { loggedIn: true, version: TESTED_CLAUDE_CODE_VERSION });
-  const checks = byName(
-    await runSelfCheck({
-      env: { PATH: "", PI_CLAUDE_CODE_COMMAND: join(tmpdir(), "no-such-claude") },
-      modeEnv: { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable },
-      cwd: fake.cwd,
-      model: { provider: "anthropic", api: "anthropic-messages", id: "claude-haiku-5-5" } as never,
-      activeTools: ["Read", "Edit", "Write", "Bash"],
-      probe: async () => true,
-    }),
-  );
-  assert.equal(checks["Claude Code"].status, "ok");
-  assert.equal(checks.Version.status, "ok");
-  assert.equal(checks["Prompt capture"].status, "ok");
+  for (const other of [
+    { provider: "anthropic", api: "anthropic-messages", id: "claude-haiku-5-5" },
+    { provider: "github-copilot", api: "anthropic-messages", id: "claude-haiku-5.5" },
+    { provider: "amazon-bedrock", api: "bedrock-converse-stream", id: "us.anthropic.claude-haiku-5-5-v1:0" },
+  ]) {
+    const checks = byName(
+      await runSelfCheck({
+        // Claude Code is checked with the provider's environment, not the mode's.
+        env: { PATH: process.env.PATH, PI_CLAUDE_CODE_COMMAND: fake.executable },
+        modeEnv: { PATH: "", PI_CLAUDE_CODE_COMMAND: join(tmpdir(), "no-such-claude") },
+        cwd: fake.cwd,
+        model: other as never,
+        activeTools: ["read", "bash", "edit", "write"],
+        probe: async () => true,
+      }),
+    );
+    assert.equal(checks["Claude Code"].status, "ok", other.provider);
+    assert.equal(checks["Claude Code mode"].status, "skip", other.provider);
+    assert.match(checks["Claude Code mode"].detail, /applies to claude-code models only; .* stays on normal Pi/u);
+    assert.deepEqual(checks["Prompt capture"], {
+      name: "Prompt capture",
+      status: "skip",
+      detail: "needs Claude Code mode with a claude-code model",
+    });
+    assert.equal(checks["Usage credits"].status, "skip", other.provider);
+  }
 });
 
 test("accepts an untested version whose prompt reads fine, and calls poppler optional", async (t) => {

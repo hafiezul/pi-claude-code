@@ -4,17 +4,41 @@ A fork of
 [earendil-works/pi-claude-code](https://github.com/earendil-works/pi-claude-code),
 the Pi extension that runs Claude models on your Claude Pro or Max
 subscription through the Claude Code CLI. For everything this fork leaves
-unchanged (requirements, login, configuration, Windows, model discovery,
-billing, and the warning about Anthropic's `claude -p` billing), see the
+unchanged (requirements, login, configuration, Windows, model discovery and
+billing), see the
 [upstream README](https://github.com/earendil-works/pi-claude-code#readme).
+
+> [!WARNING]
+> **Read this before you use it.** This is an unofficial project, not made or
+> endorsed by Anthropic. It runs Pi's requests through the official Claude Code
+> CLI in non-interactive mode (`claude -p`), which today counts against your
+> normal Claude subscription limits. In May 2026 Anthropic
+> [announced](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan)
+> that `claude -p`, Agent SDK and third-party usage would move to a separate,
+> smaller "Agent SDK credit" billed at API rates; that change is on hold, and
+> Anthropic says it will give notice before any future change. If it changes how
+> `claude -p` usage is billed, this extension may cost more, stop drawing from
+> your subscription, or stop working.
+>
+> Your subscription is governed by Anthropic's
+> [Consumer Terms of Service](https://www.anthropic.com/legal/consumer-terms) and
+> [Usage Policy](https://www.anthropic.com/legal/aup). Using it from a
+> third-party harness such as Pi may not be something Anthropic supports or
+> allows for your plan: read the current terms yourself and use this at your own
+> risk. To keep its footprint small, this fork only serves its own
+> `claude-code` provider (every other provider stays on normal Pi), never falls
+> back to your subscription from another provider, identifies `WebFetch`
+> honestly as Pi, and never turns prompt caching off on subscription traffic
+> (`cacheRetention: "none"` is sent with 5-minute cache markers).
 
 This fork adds four things:
 
 1. **[Pi's thinking level reaches the model](#thinking-level-as-per-message-effort)**,
    and changing it keeps the prompt cache.
-2. **[Claude Code mode](#claude-code-mode)**: Claude gets all 29 of Claude
-   Code's built-in tools, its system prompt and its instruction files, and Pi
-   still runs every tool call.
+2. **[Claude Code mode](#claude-code-mode)** on `claude-code` models: Claude
+   gets all 29 of Claude Code's built-in tools, its system prompt and its
+   instruction files, and Pi still runs every tool call. Other providers stay
+   on normal Pi.
 3. **[Prompt cache fixes](#prompt-cache-fixes)**: earlier thinking and tools
    added mid-session no longer break the cache.
 4. **[Claude Code's commands](#claude-codes-commands)**: `/code-review`,
@@ -34,7 +58,7 @@ There is no other setup. Both features are on by default for models from the
 turned off with an [environment variable](#environment-variables); the
 thinking-level fix is always on for models that support it.
 
-**Check that it works:** run `/claude-code-status` with a Claude model
+**Check that it works:** run `/claude-code-status` with a `claude-code` model
 selected. It checks that Claude Code is installed and logged in, its version
 against the one this fork was tested with (2.1.352; a newer or older version
 passes when the prompt capture below reads all its tool definitions), your
@@ -103,17 +127,20 @@ prefix in 7 of 7 runs, against 1 break in 2 runs before.
 
 ## Claude Code mode
 
-While a Claude model is selected, Claude works as it does in Claude Code.
-Claude models are this extension's `claude-code/...` models and any model with
-`claude` in its id, whatever the provider or API (Anthropic Messages, Amazon
-Bedrock, OpenRouter, GitHub Copilot, a company gateway, ...). Switching to
-another model restores Pi's setup.
+While a model from this extension's **Claude Code Subscription
+(Experimental)** provider (`claude-code/...`) is selected, Claude works as it
+does in Claude Code. Every other provider, Claude models included (Anthropic,
+Amazon Bedrock, OpenRouter, GitHub Copilot, a company gateway, ...), stays on
+normal Pi: the extension changes no requests, headers or system prompts there,
+and Claude Code's tools and commands are inactive (a stray call to one is
+blocked, and a `/code-review` queued just before switching models is replaced
+by a "didn't run" note). Switching to another model restores Pi's setup.
 
-For Claude models on other providers, Claude Code must be installed and logged
-in: the extension runs it once per model and folder to read its system prompt
-and tool definitions, without sending that request anywhere (Claude Code talks
-only to a local recorder), and puts them into Pi's requests. Until then, Pi
-refuses the turn and says why.
+The extension runs your local `claude` once per model and folder to read
+Claude Code's tool definitions, without sending that request anywhere (Claude
+Code talks only to a local recorder), so Pi's tool declarations carry Claude
+Code's own text and tools added mid-session keep the prompt cache. If that
+fails, the turn still runs, with Claude Code's own tool list.
 
 - **Tools.** Claude gets every built-in tool Claude Code 2.1.352 declares,
   with Claude Code's own names, descriptions and schemas, and the same result
@@ -160,7 +187,7 @@ Pi's tools.
 | Files | `Read`, `Edit`, `Write`, `NotebookEdit` | `Read` handles images, notebooks and PDF pages (PDFs need [poppler](https://poppler.freedesktop.org/): `brew install poppler`). `Edit`, `Write` and `NotebookEdit` require an earlier `Read` of an existing file, as in Claude Code. |
 | Shell | `Bash`, `Monitor` | `cd` persists between calls inside the project. `run_in_background` and `Monitor` (command or WebSocket) report back with `<task-notification>` messages. |
 | Search | `Glob`, `Grep` | Run on [ripgrep](https://github.com/BurntSushi/ripgrep), with a slower fallback for `Glob`. |
-| Web | `WebFetch`, `WebSearch` | No other extension needed. `WebSearch` uses Anthropic's server-side web search tool. |
+| Web | `WebFetch`, `WebSearch` | No other extension needed. `WebSearch` uses Anthropic's server-side web search tool through Claude Code, on the subscription the session already uses. `WebFetch` sends an honest `pi-claude-code/0.1 (compatible; Pi coding agent)` User-Agent and summarizes pages with a model from the session's own provider. |
 | Tasks | `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Tasks are saved in the session. `TaskStop` also stops background shells, monitors, agents and workflows. |
 | Scheduling | `CronCreate`, `CronList`, `CronDelete`, `ScheduleWakeup` | Session-only, as in Claude Code. A job fires only while Pi is idle. |
 | Worktrees | `EnterWorktree`, `ExitWorktree` | Worktrees go in `.claude/worktrees/`. |
@@ -270,6 +297,6 @@ Prompt cache:
 | Variable | Effect |
 | - | - |
 | `PI_CLAUDE_CODE_KEEP_THINKING=0` | Drop thinking from earlier turns instead of keeping it. Requests read less input, but Claude loses that reasoning. |
-| `PI_CACHE_RETENTION=long` | Pi's own setting, read as Pi's Anthropic provider reads it (a request's `cacheRetention` option wins). Every cache marker in the request gets Pi's retention: 5 minutes by default (`short`), 1 hour with `long`, none with `cacheRetention: "none"`. Claude Code itself always asks for 1 hour. Pi's cache warming replays the request on a one-shot process and leaves the session's warm Claude Code process alone, and is stopped on GitHub Copilot Claude models so idle warm pings don't spend Copilot premium requests. |
+| `PI_CACHE_RETENTION=long` | Pi's own setting, read as Pi's Anthropic provider reads it (a request's `cacheRetention` option wins). Every cache marker in the request gets Pi's retention: 5 minutes by default (`short`), 1 hour with `long`. Claude Code itself always asks for 1 hour. `cacheRetention: "none"` runs the turn on a one-shot Claude Code process but keeps Claude Code's cache markers on the wire (as `short`, within Anthropic's four breakpoints): stripping them would make Anthropic recompute the whole prompt on every flat-rate subscription turn. Pi's cache warming works normally: it replays the request on a one-shot process and leaves the session's warm Claude Code process alone. |
 
 For how these features work internally, see [ARCHITECTURE.md](ARCHITECTURE.md).

@@ -2,7 +2,6 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { formatSkillsForPrompt, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { replacesSystemPrompt } from "./claude-cli.ts";
 import { HOOKS_ENV, runClaudeToolHooks } from "./claude-hooks.ts";
 import {
   ancestorFolders,
@@ -17,23 +16,13 @@ import {
 } from "./claude-md.ts";
 import {
   ADVISOR_PROMPT_SECTION,
-  ADVISOR_UNSUPPORTED_NOTE,
   advisorSupported,
-  takeAdvisorNotice,
-  appendAnthropicBetas,
   clearSessionOptions,
-  FAST_MODE_BETA,
   getSessionOptions,
   hydrateSessionOptions,
   resolveOutputStylePrompt,
 } from "./claude-session-options.ts";
-import {
-  applyClaudeCodePrompt,
-  applyClaudeCodeTranscript,
-  captureClaudeCodePrompt,
-  claudeCodeModelId,
-  type ClaudeCodePrompt,
-} from "./claude-prompt.ts";
+import { captureClaudeCodePrompt, claudeCodeModelId, type ClaudeCodePrompt } from "./claude-prompt.ts";
 import {
   CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS,
   CLAUDE_CODE_DEFERRED_TOOL_NAMES,
@@ -49,23 +38,25 @@ import { claudeCodeToolsMode, settingOn } from "./env.ts";
 import { PROVIDER_ID, supportsEffortMessages } from "./model-catalog.ts";
 
 /**
- * Claude Code mode: while a Claude model is selected, Pi's core tools are swapped
- * for Claude Code's full built-in tool set (Read, Edit, Write, Bash, Glob, Grep,
+ * Claude Code mode: while a model from this extension's `claude-code` provider (the
+ * user's Claude Code subscription) is selected, Pi's core tools are swapped for
+ * Claude Code's full built-in tool set (Read, Edit, Write, Bash, Glob, Grep,
  * Skill, Agent, NotebookEdit, WebFetch, WebSearch, Task*, Monitor, Cron*,
  * ScheduleWakeup, EnterWorktree/ExitWorktree, SendMessage, ListAgents, Workflow,
  * PushNotification, ReportFindings, DesignSync), Claude Code's extra instruction
  * files are loaded, and `ultrathink` raises effort for one turn. Switching to
  * another model restores Pi's tools.
  *
- * Claude models are this extension's own provider and any model with `claude`
- * in its id, whatever the provider or API (Anthropic Messages, Amazon Bedrock,
- * OpenRouter, GitHub Copilot, a company gateway, ...). For direct Claude models
- * (and for codemode script declarations on all Claude models), the extension
- * reads Claude Code's system
- * prompt and tool definitions from the user's `claude` once per model and folder
- * (claude-prompt.ts) and re-registers Pi's tool definitions with them so direct
- * mode, codemode `on`, and codemode `only` all see Claude Code's exact schemas
- * and descriptions.
+ * Every other provider, Claude models included (Anthropic, Amazon Bedrock,
+ * OpenRouter, GitHub Copilot, a company gateway, ...), stays on normal Pi: this
+ * extension registers no request, header or system-prompt hooks for them.
+ *
+ * On `claude-code` models the extension reads Claude Code's tool definitions from
+ * the user's `claude` once per model and folder (claude-prompt.ts, against a local
+ * recorder) and re-registers Pi's tool definitions with them, so direct mode,
+ * codemode `on`, and codemode `only` all see Claude Code's exact schemas and
+ * descriptions, and the provider can send Pi's full tool list so tools added
+ * mid-conversation keep the prompt cache (stream.ts).
  *
  * Settings (environment variables):
  * - PI_CLAUDE_CODE_TOOLS=0 turns the whole mode off;
@@ -255,15 +246,13 @@ function isInsideFolder(folder: string, path: string): boolean {
   return !!rel && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
-/** Whether Claude Code mode applies to a model: this extension's provider, or any Claude model on any provider/API. */
+/**
+ * Whether Claude Code mode applies to a model: only this extension's `claude-code`
+ * provider (the Claude Code subscription). Claude models on every other provider
+ * stay on normal Pi.
+ */
 export function isClaudeModel(model: Pick<Model<Api>, "provider" | "api" | "id"> | undefined): boolean {
-  if (!model) return false;
-  return model.provider === PROVIDER_ID || /claude/iu.test(model.id);
-}
-
-/** A Claude model reached through another Pi provider, so the extension supplies Claude Code's prompt. */
-function isDirectClaudeModel(model: Model<Api> | undefined): model is Model<Api> {
-  return !!model && model.provider !== PROVIDER_ID && isClaudeModel(model);
+  return model?.provider === PROVIDER_ID;
 }
 
 /** Whether the active codemode tool hides every other active `direct` tool from the model. */
@@ -351,11 +340,8 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     );
     const deferTools = deferSetting && canDefer && !needsDirectForExplicit;
 
-    const effortMessages =
-      !!model &&
-      (model.provider === PROVIDER_ID
-        ? supportsEffortMessages(model.id)
-        : (model.compat as { supportsMidConvoEffort?: boolean } | undefined)?.supportsMidConvoEffort === true);
+    // `wanted` already limits the mode to this extension's provider.
+    const effortMessages = !!model && supportsEffortMessages(model.id);
 
     // Update deferred tools' exposure BEFORE calling setActiveTools so newly direct tools can be activated.
     const nextDeferredMode: DeferredExposureMode = !want
@@ -393,8 +379,8 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
       }
     }
     // Start reading Claude Code's prompt & tool definitions now, so the first turn doesn't wait for it.
-    // On this extension's provider they let Pi send its full tool list, so tools added later
-    // (tool_search, MCP servers) keep the prompt cache (see stream.ts).
+    // They let the provider send Pi's full tool list, so tools added later (tool_search,
+    // MCP servers) keep the prompt cache (see stream.ts).
     if (want && model) claudeCodePrompt(model, ctx.cwd).catch(() => undefined);
   };
 
@@ -425,58 +411,10 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   // runs so codemode's system prompt section sees Claude Code's definitions on turn 1.
   pi.on("input", async (_event, ctx) => {
     if (!wanted(ctx) || !ctx.model) return { action: "continue" as const };
-    if (isDirectClaudeModel(ctx.model)) {
-      try {
-        await claudeCodePrompt(ctx.model, ctx.cwd);
-        return { action: "continue" as const };
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        ctx.ui.notify(
-          `Claude Code mode needs Claude Code installed and logged in (${MODE_ENV}=0 turns the mode off). ${reason}`,
-          "error",
-        );
-        return { action: "handled" as const };
-      }
-    }
-    // On the claude-code provider, capture best-effort: declarations then carry Claude Code's
-    // definitions, and later tool additions keep the prompt cache.
+    // Best-effort: declarations then carry Claude Code's definitions, and later tool
+    // additions keep the prompt cache. Without it the provider keeps Claude Code's own list.
     await claudeCodePrompt(ctx.model, ctx.cwd).catch(() => undefined);
     return { action: "continue" as const };
-  });
-
-  // Claude Code's tool definitions, and its system prompt before Pi's, for direct Claude models.
-  pi.on("before_provider_request", async (event, ctx) => {
-    const model = ctx.model;
-    if (!state.on || !isDirectClaudeModel(model) || model.api !== "anthropic-messages") return undefined;
-    const payload = event.payload;
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
-    const request = payload as Record<string, unknown>;
-    // Agent turns only: compaction and summaries use other prompts and no tools.
-    if (request.model !== model.id || !Array.isArray(request.tools) || request.tools.length === 0) return undefined;
-    const prompt = await claudeCodePrompt(model, ctx.cwd);
-    const updated = applyClaudeCodePrompt(request, prompt, { system: !replacesSystemPrompt(process.env) });
-    const sessionOpts = getSessionOptions(ctx);
-    if (sessionOpts.fastMode) updated.speed = "fast";
-    // No advisor here: it runs only with this extension's provider (see advisorSupported).
-    return updated;
-  });
-
-  // Claude Code's system prompt and tool definitions for Claude models on non-Anthropic-Messages
-  // APIs (Amazon Bedrock Converse, OpenRouter OpenAI Completions, Radius Pi Messages, ...).
-  pi.on("context_with_system", async (event, ctx) => {
-    const model = ctx.model;
-    if (!state.on || !isDirectClaudeModel(model) || model.api === "anthropic-messages") return undefined;
-    const prompt = await claudeCodePrompt(model, ctx.cwd);
-    return {
-      messages: applyClaudeCodeTranscript(event.messages, prompt, { system: !replacesSystemPrompt(process.env) }),
-    };
-  });
-
-  // Add the /fast beta header on direct Anthropic Messages Claude models.
-  pi.on("before_provider_headers", (event, ctx) => {
-    const model = ctx.model;
-    if (!state.on || !isDirectClaudeModel(model) || model.api !== "anthropic-messages") return;
-    if (getSessionOptions(ctx).fastMode) appendAnthropicBetas(event.headers, [FAST_MODE_BETA]);
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
@@ -512,9 +450,6 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     // too (prepareNativeTranscript), so toggling /advisor keeps the cached prefix before it.
     if (sessionOpts.advisorModel && advisorSupported(ctx.model)) {
       options.sections.claude_advisor = ADVISOR_PROMPT_SECTION;
-    } else if (sessionOpts.advisorModel && ctx.hasUI && takeAdvisorNotice(ctx)) {
-      // Set from PI_CLAUDE_CODE_ADVISOR or an earlier /advisor: say once why it does nothing here.
-      ctx.ui.notify(ADVISOR_UNSUPPORTED_NOTE, "warning");
     }
 
     // One-time, email-free git status snapshot (cached per session so prompt cache stays warm).
@@ -539,11 +474,11 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     }
   });
 
-  // Claude Code's tools are only for Claude Code models; stop a stray call elsewhere,
+  // Claude Code's tools are only for claude-code models; stop a stray call elsewhere,
   // and optionally run Claude Code's .claude/settings*.json PreToolUse hooks (PI_CLAUDE_CODE_HOOKS=1).
   pi.on("tool_call", async (event, ctx) => {
     if (!state.on && isKnownClaudeCodeToolName(event.toolName)) {
-      return { block: true, reason: "This tool is only available with Claude models." };
+      return { block: true, reason: `This tool is only available with ${PROVIDER_ID} models.` };
     }
     if (state.on && settingOn(HOOKS_ENV, false)) {
       const hookResult = await runClaudeToolHooks({

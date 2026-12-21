@@ -100,13 +100,12 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
   const model = input.model;
   const toolsMode = claudeCodeToolsMode(process.env, MODE_ENV);
   const modeOn = toolsMode !== "off";
+  // Claude Code mode applies only to this extension's provider; other providers stay on normal Pi.
   const claudeModel = !!model && isClaudeModel(model);
   const modeEnv = input.modeEnv ?? process.env;
-  // A Claude model from another provider reaches Claude Code only through the mode,
-  // which reads `modeEnv`; this extension's own turns use the provider's `env`.
-  const claudeEnv = modeOn && claudeModel && model.provider !== PROVIDER_ID ? modeEnv : input.env;
 
-  const status = await getClaudeStatus(claudeEnv, input.signal);
+  // This extension's turns find Claude Code with the provider's `env`; the mode's capture uses `modeEnv`.
+  const status = await getClaudeStatus(input.env, input.signal);
   if (!status.available || !status.loggedIn) {
     checks.push({ name: "Claude Code", status: "fail", detail: status.detail ?? "Claude Code is not ready" });
   } else if (!status.subscription) {
@@ -126,7 +125,7 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
     checks.push({ name: "Version", status: "skip", detail: "Claude Code was not found" });
   } else {
     try {
-      const result = await captureProcess(status.command, ["--version"], claudeEnvironment(claudeEnv), input.signal, 10_000);
+      const result = await captureProcess(status.command, ["--version"], claudeEnvironment(input.env), input.signal, 10_000);
       const version = result.code === 0 ? /\d+\.\d+\.\d+/u.exec(result.stdout)?.[0] : undefined;
       if (result.code !== 0) {
         const output = (result.stderr || result.stdout).trim().slice(-300);
@@ -174,7 +173,7 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
     checks.push({
       name: "Claude Code mode",
       status: "skip",
-      detail: `${model.provider}/${model.id} is not a Claude model; the mode turns on when you pick one`,
+      detail: `applies to ${PROVIDER_ID} models only; ${model.provider}/${model.id} stays on normal Pi`,
     });
   } else {
     const expectedCount = toolsMode === "core" ? CORE_PROFILE_TOOL_COUNT : CLAUDE_CODE_ACTIVE_TOOL_NAMES.length;
@@ -197,7 +196,7 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
   }
 
   if (!modeOn || !claudeModel) {
-    checks.push({ name: "Prompt capture", status: "skip", detail: "needs Claude Code mode with a Claude model" });
+    checks.push({ name: "Prompt capture", status: "skip", detail: `needs Claude Code mode with a ${PROVIDER_ID} model` });
   } else {
     // Not gated on `status`: it may come from the provider's environment, and the
     // capture reports a missing or logged-out Claude Code itself.
@@ -235,9 +234,8 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
       }
     } catch (error) {
       if (input.signal?.aborted) throw error;
-      // This extension's provider works without it (the capture is best-effort there); other providers refuse the turn.
-      const captureStatus = model.provider === PROVIDER_ID ? "warn" : "fail";
-      checks.push({ name: "Prompt capture", status: captureStatus, detail: message(error) });
+      // The provider works without it: the capture is best-effort.
+      checks.push({ name: "Prompt capture", status: "warn", detail: message(error) });
     }
   }
 

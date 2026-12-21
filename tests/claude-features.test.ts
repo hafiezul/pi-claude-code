@@ -15,20 +15,16 @@ import { AUTO_MEMORY_ENV, GIT_STATUS_ENV } from "../src/claude-mode.ts";
 import {
   ADVISOR_PROMPT_SECTION,
   ADVISOR_TOOL_BETA,
-  appendAnthropicBetas,
-  ADVISOR_UNSUPPORTED_NOTE,
   advisorSupported,
   buildAdvisorServerTool,
   clearSessionOptions,
   FAST_MODE_BETA,
-  FAST_MODE_UNSUPPORTED_NOTE,
   fastModeSupported,
   getSessionOptions,
   hydrateSessionOptions,
   listOutputStyles,
   resolveOutputStylePrompt,
   SESSION_OPTIONS_ENTRY_TYPE,
-  takeAdvisorNotice,
   updateSessionOptions,
 } from "../src/claude-session-options.ts";
 import { resolveAgentModel, writeForkedSessionFile } from "../src/claude-tools/agents.ts";
@@ -197,10 +193,6 @@ test("/fast and /advisor relay speed, advisor_20260301, beta headers, and server
   assert.equal(supportsFastMode("claude-opus-5-5"), true);
   assert.equal(supportsFastMode("claude-sonnet-5"), false);
 
-  const headers: Record<string, string> = { "anthropic-beta": "existing-beta" };
-  appendAnthropicBetas(headers, [FAST_MODE_BETA, ADVISOR_TOOL_BETA, FAST_MODE_BETA]);
-  assert.equal(headers["anthropic-beta"], `existing-beta,${FAST_MODE_BETA},${ADVISOR_TOOL_BETA}`);
-
   // Session persistence & hydration across /tree
   const sid = "opt-persist-test";
   t.after(() => clearSessionOptions(sid));
@@ -329,57 +321,54 @@ test("/fast and /advisor relay speed, advisor_20260301, beta headers, and server
   assert.equal(out.message.content[1]?.type, "advisor_tool_result");
   assert.deepEqual(out.message.content[2], { type: "text", text: "Done." });
 
-  // Direct Anthropic Messages provider hooks (/fast + /advisor)
+  // /fast and /advisor on this extension's provider: the session options the provider sends (above).
   const fake = makeFakePi();
   withEnv(t, { PI_CLAUDE_CODE_TOOLS: undefined, [GIT_STATUS_ENV]: "0" });
   claudeCodeExtension(fake.pi);
+  // No header or request hooks: /fast and /advisor never reach other providers' requests.
+  assert.equal(fake.handlers.has("before_provider_headers"), false);
+  assert.equal(fake.handlers.has("before_provider_request"), false);
   const notes: string[] = [];
-  const directCtx = {
+  const ownCtx = {
     cwd: root,
-    model: { provider: "example-gateway", api: "anthropic-messages", id: "claude-sonnet-5.5" },
-    sessionManager: { getSessionId: () => "direct-fast-adv", getBranch: () => [] },
+    model: { provider: PROVIDER_ID, api: "claude-code-stream-json", id: "claude-opus-5-5" },
+    sessionManager: { getSessionId: () => "own-fast-adv", getBranch: () => [] },
     hasUI: true,
     ui: { notify: (msg: string) => notes.push(msg) },
   };
   t.after(() => {
-    disposeSessionState(directCtx as any);
-    clearSessionOptions(directCtx as any);
+    disposeSessionState(ownCtx as any);
+    clearSessionOptions(ownCtx as any);
   });
-  await emit(fake, "session_start", {}, directCtx);
-  await fake.commands.get("fast").handler("on", directCtx);
-  await fake.commands.get("advisor").handler("opus", directCtx);
-
-  // The advisor runs only with this extension's provider: a Claude model on another
-  // provider gets no advisor beta and no guidance, and /advisor says why.
-  assert.equal(notes.at(-1), `Advisor set to opus (${resolveAdvisorModelId("opus")}) for this session. ${ADVISOR_UNSUPPORTED_NOTE}`);
-  const directHeaders: Record<string, string> = {};
-  await emit(fake, "before_provider_headers", { headers: directHeaders }, directCtx);
-  assert.equal(directHeaders["anthropic-beta"], FAST_MODE_BETA);
-  const directOpts = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
-  const notesBefore = notes.length;
-  await emit(fake, "before_agent_start", { systemPromptOptions: directOpts }, directCtx);
-  assert.equal(directOpts.sections.claude_advisor, undefined);
-  // /advisor already said why, so the next turn doesn't say it again.
-  assert.deepEqual(notes.slice(notesBefore).filter((note) => note === ADVISOR_UNSUPPORTED_NOTE), []);
-
-  // A setting from PI_CLAUDE_CODE_ADVISOR is explained once per session, not every turn.
-  withEnv(t, { PI_CLAUDE_CODE_ADVISOR: "fable" });
-  const envCtx = { ...directCtx, sessionManager: { getSessionId: () => "direct-env-adv", getBranch: () => [] } };
-  t.after(() => {
-    disposeSessionState(envCtx as any);
-    clearSessionOptions(envCtx as any);
-  });
-  await emit(fake, "session_start", {}, envCtx);
-  const envNotesBefore = notes.length;
-  await emit(fake, "before_agent_start", { systemPromptOptions: { skills: [], sections: {}, contextFiles: [] } }, envCtx);
-  await emit(fake, "before_agent_start", { systemPromptOptions: { skills: [], sections: {}, contextFiles: [] } }, envCtx);
-  assert.deepEqual(notes.slice(envNotesBefore).filter((note) => note === ADVISOR_UNSUPPORTED_NOTE), [ADVISOR_UNSUPPORTED_NOTE]);
-
-  // On this extension's provider the guidance goes in (the tool travels in the request body, above).
-  const ownCtx = { ...directCtx, model: { provider: PROVIDER_ID, api: "claude-code-stream-json", id: "claude-sonnet-5-5" } };
+  await emit(fake, "session_start", {}, ownCtx);
+  await fake.commands.get("fast").handler("on", ownCtx);
+  assert.equal(notes.at(-1), "Fast mode enabled (speed: fast) for this session.");
+  await fake.commands.get("advisor").handler("opus", ownCtx);
+  assert.equal(notes.at(-1), `Advisor set to opus (${resolveAdvisorModelId("opus")}) for this session.`);
+  assert.equal(getSessionOptions(ownCtx as any).fastMode, true);
+  assert.equal(getSessionOptions(ownCtx as any).advisorModel, "opus");
+  // The guidance goes in (the tool travels in the request body, above).
   const sysOpts = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
   await emit(fake, "before_agent_start", { systemPromptOptions: sysOpts }, ownCtx);
   assert.equal(sysOpts.sections.claude_advisor, ADVISOR_PROMPT_SECTION);
+
+  // A Claude model on another provider stays on normal Pi: the commands refuse, and a
+  // persisted advisor adds no guidance there.
+  const otherCtx = { ...ownCtx, model: { provider: "example-gateway", api: "anthropic-messages", id: "claude-sonnet-5.5" } };
+  await emit(fake, "model_select", {}, otherCtx);
+  const notesBefore = notes.length;
+  await fake.commands.get("fast").handler("off", otherCtx);
+  await fake.commands.get("advisor").handler("sonnet", otherCtx);
+  assert.deepEqual(notes.slice(notesBefore), [
+    "/fast needs Claude Code mode: select a claude-code model.",
+    "/advisor needs Claude Code mode: select a claude-code model.",
+  ]);
+  assert.equal(getSessionOptions(ownCtx as any).fastMode, true, "unchanged");
+  assert.equal(getSessionOptions(ownCtx as any).advisorModel, "opus", "unchanged");
+  const otherOpts = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
+  await emit(fake, "before_agent_start", { systemPromptOptions: otherOpts }, otherCtx);
+  assert.deepEqual(otherOpts.sections, {});
+  assert.equal(notes.length, notesBefore + 2, "no further notices on the other provider");
 
   assert.equal(advisorSupported({ provider: PROVIDER_ID }), true);
   assert.equal(advisorSupported({ provider: "example-gateway" }), false);
@@ -618,40 +607,60 @@ test("captureGitStatusSnapshot captures branch, status, and recent commits witho
   assert.equal(turn2.sections.claude_git_status, turn1.sections.claude_git_status);
 });
 
-test("a full reset of session options also forgets which advisor notices were shown", () => {
-  const ctx = { sessionManager: { getSessionId: () => "notice-reset" }, model: { provider: "example-gateway" } } as never;
-  assert.equal(takeAdvisorNotice(ctx), true);
-  assert.equal(takeAdvisorNotice(ctx), false, "told once per session and provider");
-  clearSessionOptions();
-  assert.equal(takeAdvisorNotice(ctx), true);
-  clearSessionOptions("notice-reset");
-});
-
-test("/fast rejects non-Anthropic-Messages Claude models (Bedrock, OpenRouter OpenAI Completions)", async (t) => {
+test("/fast, /advisor and /output-style need a claude-code model; other providers' Claude models stay on normal Pi", async (t) => {
   withEnv(t, { PI_CLAUDE_CODE_TOOLS: undefined, [GIT_STATUS_ENV]: "0" });
   const fake = makeFakePi();
   claudeCodeExtension(fake.pi);
   const notes: string[] = [];
-  const bedrockCtx = {
+  for (const model of [
+    { provider: "anthropic", api: "anthropic-messages", id: "claude-opus-5-5" },
+    { provider: "amazon-bedrock", api: "bedrock-converse-stream", id: "us.anthropic.claude-opus-5-5" },
+    { provider: "openrouter", api: "openai-completions", id: "anthropic/claude-opus-5.5" },
+  ]) {
+    const ctx = {
+      cwd: process.cwd(),
+      model,
+      sessionManager: { getSessionId: () => `${model.provider}-fast`, getBranch: () => [] },
+      hasUI: true,
+      ui: { notify: (msg: string) => notes.push(msg) },
+    };
+    t.after(() => {
+      disposeSessionState(ctx as any);
+      clearSessionOptions(ctx as any);
+    });
+    await emit(fake, "session_start", {}, ctx);
+    assert.deepEqual(fake.active, ["read", "bash", "edit", "write"], `${model.provider} keeps Pi's tools`);
+    await fake.commands.get("fast").handler("on", ctx);
+    assert.equal(notes.at(-1), "/fast needs Claude Code mode: select a claude-code model.");
+    await fake.commands.get("output-style").handler("Concise", ctx);
+    assert.equal(notes.at(-1), "/output-style needs Claude Code mode: select a claude-code model.");
+    assert.equal(getSessionOptions(ctx as any).fastMode, false);
+    assert.equal(getSessionOptions(ctx as any).outputStyle, "default");
+  }
+
+  // A claude-code model without fast mode is told so, and fast mode stays off.
+  const sonnetCtx = {
     cwd: process.cwd(),
-    model: { provider: "amazon-bedrock", api: "bedrock-converse-stream", id: "us.anthropic.claude-opus-5-5" },
-    sessionManager: { getSessionId: () => "bedrock-fast", getBranch: () => [] },
+    model: { provider: PROVIDER_ID, api: "claude-code-stream-json", id: "claude-sonnet-5" },
+    sessionManager: { getSessionId: () => "cc-sonnet-fast", getBranch: () => [] },
     hasUI: true,
     ui: { notify: (msg: string) => notes.push(msg) },
   };
   t.after(() => {
-    disposeSessionState(bedrockCtx as any);
-    clearSessionOptions(bedrockCtx as any);
+    disposeSessionState(sonnetCtx as any);
+    clearSessionOptions(sonnetCtx as any);
   });
-  await emit(fake, "session_start", {}, bedrockCtx);
-  await fake.commands.get("fast").handler("on", bedrockCtx);
-  assert.equal(notes.at(-1), FAST_MODE_UNSUPPORTED_NOTE);
-  assert.equal(getSessionOptions(bedrockCtx as any).fastMode, false);
+  await emit(fake, "session_start", {}, sonnetCtx);
+  await fake.commands.get("fast").handler("on", sonnetCtx);
+  assert.match(notes.at(-1)!, /claude-sonnet-5 does not advertise fast mode/u);
+  assert.equal(getSessionOptions(sonnetCtx as any).fastMode, false);
 
-  assert.equal(fastModeSupported({ provider: PROVIDER_ID, api: "claude-code-stream-json" }), true);
-  assert.equal(fastModeSupported({ provider: "anthropic", api: "anthropic-messages" }), true);
-  assert.equal(fastModeSupported({ provider: "amazon-bedrock", api: "bedrock-converse-stream" }), false);
-  assert.equal(fastModeSupported({ provider: "openrouter", api: "openai-completions" }), false);
+  assert.equal(fastModeSupported({ provider: PROVIDER_ID }), true);
+  assert.equal(fastModeSupported({ provider: "anthropic" }), false);
+  assert.equal(fastModeSupported({ provider: "amazon-bedrock" }), false);
+  assert.equal(fastModeSupported({ provider: "openrouter" }), false);
+  assert.equal(fastModeSupported({ provider: "github-copilot" }), false);
+  assert.equal(fastModeSupported(undefined), false);
 });
 
 test("resolveAgentModel preserves Bedrock regional prefixes on the same provider", () => {
@@ -665,4 +674,23 @@ test("resolveAgentModel preserves Bedrock regional prefixes on the same provider
     modelRegistry: { getAvailable: () => available },
   } as any;
   assert.equal(resolveAgentModel("sonnet", ctx), "amazon-bedrock/us.anthropic.claude-sonnet-5-5");
+});
+
+test("resolveAgentModel never crosses to another provider for an alias", () => {
+  const available = [
+    { provider: "claude-code", id: "claude-haiku-5-5" },
+    { provider: "claude-code", id: "claude-sonnet-5-5" },
+    { provider: "amazon-bedrock", id: "us.anthropic.claude-opus-5-5" },
+  ];
+  const ctx = {
+    model: { provider: "amazon-bedrock", id: "us.anthropic.claude-opus-5-5" },
+    modelRegistry: { getAvailable: () => available },
+  } as any;
+  // No Bedrock Haiku: the session's own model, not claude-code's Haiku.
+  assert.equal(resolveAgentModel("haiku", ctx), "amazon-bedrock/us.anthropic.claude-opus-5-5");
+  assert.equal(resolveAgentModel("sonnet", ctx), "amazon-bedrock/us.anthropic.claude-opus-5-5");
+  assert.equal(resolveAgentModel(undefined, ctx), "amazon-bedrock/us.anthropic.claude-opus-5-5");
+  // On claude-code, aliases resolve within claude-code.
+  const ccCtx = { model: { provider: "claude-code", id: "claude-opus-5-5" }, modelRegistry: { getAvailable: () => available } } as any;
+  assert.equal(resolveAgentModel("sonnet", ccCtx), "claude-code/claude-sonnet-5-5");
 });

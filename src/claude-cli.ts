@@ -11,7 +11,13 @@ import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { denyRulesForTools } from "./claude-tools/names.ts";
 import { claudeCodeToolsMode, envFlagEnabled } from "./env.ts";
-import { cacheControlFor, resolveCacheRetention, type CacheControl, type CacheRetention } from "./cache-retention.ts";
+import {
+  cacheControlFor,
+  relayCacheRetention,
+  resolveCacheRetention,
+  type CacheControl,
+  type CacheRetention,
+} from "./cache-retention.ts";
 import type { DiscoveredClaudeModel } from "./model-catalog.ts";
 import type {
   AnthropicStreamEvent,
@@ -93,7 +99,9 @@ export interface RunClaudeInput {
   keepThinking?: boolean;
   /**
    * Pi's prompt cache retention. Every `cache_control` marker in the request is set to
-   * it: 5 minutes for "short" (the default), 1 hour for "long", none for "none".
+   * it: 5 minutes for "short" (the default) and for "none", 1 hour for "long". The relay
+   * never strips Claude Code's markers (see `relayCacheRetention`); callers that want no
+   * caching leave out `sessionId` to run on a one-shot process instead.
    * Unset, it is resolved from `PI_CACHE_RETENTION` as Pi's Anthropic provider does.
    */
   cacheRetention?: CacheRetention;
@@ -990,9 +998,9 @@ function normalizeLeadingSystemCache(system: unknown, marker: CacheControl | und
 }
 
 /**
- * Give every `cache_control` marker in the request Pi's retention, or remove them all
- * for "none". Claude Code marks its tools, system prompt and last message with a
- * 1-hour TTL, and markers restored from earlier requests or the initial system
+ * Give every `cache_control` marker in the request Pi's retention (the relay maps
+ * "none" to "short", see `relayCacheRetention`). Claude Code marks its tools, system
+ * prompt and last message with a 1-hour TTL, and markers restored from earlier requests or the initial system
  * snapshot carry whatever TTL those had. Only block-level markers are touched: tool
  * entries, system blocks, message blocks and the blocks inside tool results. Tool
  * inputs and input schemas are left alone, since a tool's own argument may be named
@@ -1143,7 +1151,8 @@ export function rewriteInitialRequest(
   advisorAtStart = false,
   cacheRetention: CacheRetention = "short",
 ): Buffer {
-  const marker = cacheControlFor(cacheRetention);
+  // Claude Code's cache markers stay on the wire for every retention, "none" included.
+  const marker = cacheControlFor(relayCacheRetention(cacheRetention));
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
     system?: unknown;
@@ -1196,7 +1205,7 @@ export function rewriteInitialRequest(
     normalizeLeadingSystemCache(payload.system, marker);
   }
   // Without a snapshot or injections Claude Code's own markers stay where they are,
-  // unless they would exceed the limit. With caching off, none are placed.
+  // unless they would exceed the limit.
   const budget = MAX_CACHE_BREAKPOINTS - countCacheBreakpoints(payload.tools) - countCacheBreakpoints(payload.system);
   if (
     marker &&

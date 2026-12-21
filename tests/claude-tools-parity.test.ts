@@ -6,13 +6,12 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import claudeCodeExtension from "../src/index.ts";
-import { applyClaudeCodePrompt, parseCapturedRequest } from "../src/claude-prompt.ts";
 import {
   CLAUDE_CODE_TOOL_DESCRIPTIONS,
   CLAUDE_CODE_TOOL_NAMES,
   isClaudeCodeTool,
 } from "../src/claude-tools/names.ts";
-import { expandDisallowedTools, formatSubagentHandback, loadAgentDefinition } from "../src/claude-tools/agents.ts";
+import { expandDisallowedTools, formatSubagentHandback, loadAgentDefinition, resolveAgentModel } from "../src/claude-tools/agents.ts";
 import { describeCron, nextCronDate, parseCronExpression } from "../src/claude-tools/schedule.ts";
 import { matchGlob } from "../src/claude-tools/search.ts";
 import { expandSkillBody } from "../src/claude-tools/skill.ts";
@@ -64,6 +63,7 @@ import {
   formatAnthropicWebSearchResponse,
   htmlToMarkdown,
   normalizeWebFetchUrl,
+  WEB_FETCH_USER_AGENT,
 } from "../src/claude-tools/web.ts";
 
 const execFileAsync = promisify(execFile);
@@ -173,9 +173,9 @@ test("re-registers captured Claude Code definitions so direct, codemode on, and 
     return out;
   };
 
-  // Direct Claude model (e.g. github-copilot) under codemode "only":
+  // A claude-code model under codemode "only":
   const ctx = makeCtx(root, "re-reg-direct", {
-    model: { provider: "github-copilot", api: "anthropic-messages", id: "claude-haiku-5.5" },
+    model: { provider: "claude-code", api: "claude-code-stream-json", id: "claude-haiku-5-5" },
   });
   t.after(() => disposeSessionState(ctx));
 
@@ -201,34 +201,7 @@ test("re-registers captured Claude Code definitions so direct, codemode on, and 
   );
   assert.equal(isClaudeCodeTool({ name: "Read", description: "Another extension's Read" }), false);
 
-  // applyClaudeCodePrompt also preserves codemode's "on" suffix even when the tool already carries the captured description.
-  const prompt = parseCapturedRequest(
-    {
-      system: [
-        { type: "text", text: "You are Claude Code." },
-        { type: "text", text: "Rules\n\nMARK" },
-      ],
-      tools: ["Read", "Edit", "Write", "Bash"].map((name) => ({
-        name,
-        description: "CAPTURED_CC_DESC_" + name,
-        input_schema: { type: "object", properties: {} },
-      })),
-      messages: [],
-    },
-    "MARK",
-  );
-  const applied = applyClaudeCodePrompt(
-    {
-      tools: [
-        { name: "Bash", description: "CAPTURED_CC_DESC_Bash\n\nCodemode: note", input_schema: { type: "object" } },
-      ],
-    },
-    prompt,
-    { system: false },
-  ) as any;
-  assert.equal(applied.tools[0].description, "CAPTURED_CC_DESC_Bash\n\nCodemode: note");
-
-  // Also works on the claude-code provider under codemode!
+  // Another claude-code model (its own capture) under codemode too.
   const ccCtx = makeCtx(root, "re-reg-cc", {
     model: { provider: "claude-code", api: "claude-code-stream-json", id: "claude-opus-5-5" },
   });
@@ -737,6 +710,7 @@ test("WebFetch upgrades http->https, rejects localhost, reports cross-host redir
 
   // Successful fetch + 15-min cache hit + model summarization
   let fetchCalls = 0;
+  const userAgents: string[] = [];
   const ctxWithModel = makeCtx(root, "web-parity-model", {
     model: { provider: "test", api: "anthropic-messages", id: "claude-haiku-5-5" },
     modelRegistry: {
@@ -745,8 +719,9 @@ test("WebFetch upgrades http->https, rejects localhost, reports cross-host redir
     },
   });
   t.after(() => disposeSessionState(ctxWithModel));
-  const mockFetch = async () => {
+  const mockFetch = async (_url: string | URL | Request, init?: RequestInit) => {
     fetchCalls++;
+    userAgents.push(new Headers(init?.headers).get("user-agent") ?? "");
     return new Response("<html><body><h1>Example</h1><p>Body text</p></body></html>", {
       status: 200,
       headers: { "content-type": "text/html" },
@@ -755,6 +730,10 @@ test("WebFetch upgrades http->https, rejects localhost, reports cross-host redir
   assert.equal(await executeWebFetch({ url: "http://example.com/a", prompt: "summarize" }, ctxWithModel, undefined, mockFetch), "Summary: Example Page");
   assert.equal(await executeWebFetch({ url: "https://example.com/a", prompt: "summarize" }, ctxWithModel, undefined, mockFetch), "Summary: Example Page");
   assert.equal(fetchCalls, 1, "second fetch hits 15-minute URL cache");
+  // WebFetch names Pi honestly instead of posing as Claude Code.
+  assert.deepEqual(userAgents, [WEB_FETCH_USER_AGENT]);
+  assert.equal(WEB_FETCH_USER_AGENT, "pi-claude-code/0.1 (compatible; Pi coding agent)");
+  assert.doesNotMatch(userAgents[0]!, /ClaudeCode|claude\.ai|Mozilla/u);
 
   // WebSearch builds Anthropic's native web_search_20250305 server tool (no external extension dependency)
   assert.deepEqual(buildWebSearchServerTool({ allowed_domains: ["docs.example.com"] }), {
@@ -786,14 +765,20 @@ test("WebFetch upgrades http->https, rejects localhost, reports cross-host redir
   assert.match(formatted, /Current LTS is Node 26./u);
   assert.match(formatted, /REMINDER: You MUST include the sources/u);
 
-  // Falls back from direct Anthropic Messages to Claude Code side-request when direct provider doesn't support server tool
+  // On claude-code models, WebSearch runs the server tool through Claude Code (the session's subscription).
   let sawTool: any;
+  let directCalls = 0;
+  const ccCtx = makeCtx(root, "web-search-cc", { model: { provider: "claude-code", api: "claude-code-stream-json", id: "claude-opus-5-5" } });
+  t.after(() => disposeSessionState(ccCtx));
   const searchOut = await executeWebSearch(
     { query: "test", allowed_domains: ["example.com"] },
-    ctx,
+    ccCtx,
     undefined,
     {
-      directAnthropic: async () => undefined,
+      directAnthropic: async () => {
+        directCalls++;
+        return undefined;
+      },
       claudeCode: async (_q, tool) => {
         sawTool = tool;
         return [
@@ -806,6 +791,68 @@ test("WebFetch upgrades http->https, rejects localhost, reports cross-host redir
   assert.deepEqual(sawTool, { type: "web_search_20250305", name: "web_search", max_uses: 8, allowed_domains: ["example.com"] });
   assert.match(searchOut, /docs.example.com/u);
   assert.match(searchOut, /Found docs./u);
+  assert.equal(directCalls, 0);
+});
+
+test("WebSearch, WebFetch and Agent never cross from another provider to the claude-code subscription", async (t) => {
+  const root = await tempDir(t);
+  const claudeCodeHaiku = { provider: "claude-code", api: "claude-code-stream-json", id: "claude-haiku-5-5" };
+  const gatewayOpus = { provider: "example-gateway", api: "anthropic-messages", id: "claude-opus-5-5" };
+  const available = [claudeCodeHaiku, gatewayOpus];
+
+  // WebSearch: another provider uses only its own endpoint and never falls back to Claude Code.
+  let subscriptionCalls = 0;
+  const claudeCode = async () => {
+    subscriptionCalls++;
+    return [{ type: "text", text: "from the subscription" }];
+  };
+  const results = [{ type: "web_search_tool_result", content: [{ type: "web_search_result", title: "Own", url: "https://own.example.com" }] }];
+  for (const model of [gatewayOpus, { provider: "anthropic", api: "anthropic-messages", id: "claude-haiku-5-5" }, undefined]) {
+    const ctx = makeCtx(root, `web-search-${model?.provider ?? "none"}`, { ...(model ? { model } : {}) });
+    t.after(() => disposeSessionState(ctx));
+    // The provider's own endpoint works: its results are used.
+    assert.match(await executeWebSearch({ query: "q" }, ctx, undefined, { directAnthropic: async () => results, claudeCode }), /own\.example\.com/u);
+    // It doesn't support the server tool, or fails: a clear tool error, no fallback.
+    await assert.rejects(
+      executeWebSearch({ query: "q" }, ctx, undefined, { directAnthropic: async () => undefined, claudeCode }),
+      /<tool_use_error>WebSearch is unavailable here .*never falls back to the Claude Code subscription/u,
+    );
+    await assert.rejects(
+      executeWebSearch({ query: "q" }, ctx, undefined, {
+        directAnthropic: async () => {
+          throw new Error("HTTP 400 unknown tool type");
+        },
+        claudeCode,
+      }),
+      /<tool_use_error>WebSearch is unavailable here .*failed: HTTP 400 unknown tool type/u,
+    );
+  }
+  assert.equal(subscriptionCalls, 0, "WebSearch never used the Claude Code subscription from another provider");
+
+  // WebFetch: summarizes with the session's provider, never with claude-code's Haiku.
+  const completedWith: string[] = [];
+  const fetchCtx = makeCtx(root, "web-fetch-gateway", {
+    model: gatewayOpus,
+    modelRegistry: {
+      getAvailable: () => available,
+      complete: async (model: { provider: string; id: string }) => {
+        completedWith.push(`${model.provider}/${model.id}`);
+        return { content: [{ type: "text", text: "summary" }] };
+      },
+    },
+  });
+  t.after(() => disposeSessionState(fetchCtx));
+  const page = async () => new Response("<p>hello</p>", { status: 200, headers: { "content-type": "text/html" } });
+  assert.equal(await executeWebFetch({ url: "https://example.com/x", prompt: "sum" }, fetchCtx, undefined, page), "summary");
+  assert.deepEqual(completedWith, ["example-gateway/claude-opus-5-5"]);
+
+  // Agent: an alias with no match on the session's provider keeps the session's model.
+  const agentCtx = { model: gatewayOpus, modelRegistry: { getAvailable: () => available } } as any;
+  assert.equal(resolveAgentModel("haiku", agentCtx), "example-gateway/claude-opus-5-5");
+  assert.equal(resolveAgentModel("opus", agentCtx), "example-gateway/claude-opus-5-5");
+  // On claude-code, aliases resolve within claude-code.
+  const ccAgentCtx = { model: { provider: "claude-code", id: "claude-opus-5-5" }, modelRegistry: { getAvailable: () => available } } as any;
+  assert.equal(resolveAgentModel("haiku", ccAgentCtx), "claude-code/claude-haiku-5-5");
 });
 
 // ---------------------------------------------------------------- Agents, Workflow, PushNotification, ReportFindings, DesignSync

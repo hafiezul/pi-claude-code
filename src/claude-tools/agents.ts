@@ -236,14 +236,15 @@ export function resolveAgentModel(
   }
   const available = ctx.modelRegistry?.getAvailable?.() ?? [];
   const lower = alias.toLowerCase();
-  const sameProvider = ctx.model?.provider;
+  // Stay on the session's provider: an alias with no match there keeps the session's
+  // model rather than crossing to another provider (such as `claude-code`).
+  const provider = ctx.model?.provider;
+  const candidates = provider ? available.filter((m) => m.provider === provider) : available;
   const region = bedrockPrefix(ctx.model?.id);
   const preferred =
     (region
-      ? available.find((m) => m.provider === sameProvider && m.id.toLowerCase().startsWith(region) && m.id.toLowerCase().includes(lower))
-      : undefined) ??
-    available.find((m) => m.provider === sameProvider && m.id.toLowerCase().includes(lower)) ??
-    available.find((m) => m.id.toLowerCase().includes(lower));
+      ? candidates.find((m) => m.id.toLowerCase().startsWith(region) && m.id.toLowerCase().includes(lower))
+      : undefined) ?? candidates.find((m) => m.id.toLowerCase().includes(lower));
   if (preferred) return `${preferred.provider}/${preferred.id}`;
   return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
 }

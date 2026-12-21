@@ -13,7 +13,7 @@ import {
   type Tool,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import { cacheControlFor, type CacheRetention } from "./cache-retention.ts";
+import { cacheControlFor, relayCacheRetention, type CacheRetention } from "./cache-retention.ts";
 import { supportsAdaptiveThinking, supportsDisabledThinking, supportsEffortMessages } from "./model-catalog.ts";
 import type { NativeContentBlock, NativeFrame, NativeMessage } from "./native-types.ts";
 
@@ -458,8 +458,8 @@ export function prepareNativeTranscript(
   );
   const initialNames = new Set(initialTools.map((tool) => tool.name));
   const initialNative = initialTools.map((tool) => structuredClone(nativeByName.get(tool.name)!));
-  const marker = cacheControlFor(cacheRetention);
-  if (marker) initialNative.at(-1)!.cache_control = marker;
+  // The tool marker stays for every retention, "none" included (see relayCacheRetention).
+  initialNative.at(-1)!.cache_control = cacheControlFor(relayCacheRetention(cacheRetention));
   const laterNative = declared
     .filter((tool) => !initialNames.has(tool.name))
     .map((tool) => ({ ...structuredClone(nativeByName.get(tool.name)!), defer_loading: true }));
