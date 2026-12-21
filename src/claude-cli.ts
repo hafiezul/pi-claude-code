@@ -11,6 +11,7 @@ import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { denyRulesForTools } from "./claude-tools/names.ts";
 import { claudeCodeToolsMode, envFlagEnabled } from "./env.ts";
+import { cacheControlFor, resolveCacheRetention, type CacheControl, type CacheRetention } from "./cache-retention.ts";
 import type { DiscoveredClaudeModel } from "./model-catalog.ts";
 import type {
   AnthropicStreamEvent,
@@ -90,6 +91,12 @@ export interface RunClaudeInput {
    * fresh processes send the same prefix.
    */
   keepThinking?: boolean;
+  /**
+   * Pi's prompt cache retention. Every `cache_control` marker in the request is set to
+   * it: 5 minutes for "short" (the default), 1 hour for "long", none for "none".
+   * Unset, it is resolved from `PI_CACHE_RETENTION` as Pi's Anthropic provider does.
+   */
+  cacheRetention?: CacheRetention;
   onEvent?: (event: AnthropicStreamEvent) => void;
   /** Pi session whose linear continuation may reuse a warm Claude process. */
   sessionId?: string;
@@ -745,12 +752,10 @@ function contentText(content: unknown): string {
 }
 
 /** Mark a message's last block. False when it has no block that can carry a marker. */
-function setCacheBreakpoint(message: NativeRequestMessage): boolean {
+function setCacheBreakpoint(message: NativeRequestMessage, marker: CacheControl): boolean {
   if (typeof message.content === "string") {
     if (!message.content) return false;
-    message.content = [
-      { type: "text", text: message.content, cache_control: { type: "ephemeral", ttl: "1h" } },
-    ];
+    message.content = [{ type: "text", text: message.content, cache_control: { ...marker } }];
     return true;
   }
   if (!Array.isArray(message.content) || message.content.length === 0) return false;
@@ -762,7 +767,7 @@ function setCacheBreakpoint(message: NativeRequestMessage): boolean {
   for (const block of message.content) {
     if (block && typeof block === "object") delete (block as Record<string, unknown>).cache_control;
   }
-  (last as Record<string, unknown>).cache_control = { type: "ephemeral", ttl: "1h" };
+  (last as Record<string, unknown>).cache_control = { ...marker };
   return true;
 }
 
@@ -815,7 +820,7 @@ function countMessageBreakpoints(messages: NativeRequestMessage[]): number {
  * 3. Any budget left keeps other existing markers (the last one per message) where
  *    they were, latest first.
  */
-function setReplayCacheBreakpoints(messages: NativeRequestMessage[], budget: number): void {
+function setReplayCacheBreakpoints(messages: NativeRequestMessage[], budget: number, marker: CacheControl): void {
   const userIndexes = messages
     .map((message, index) => (message.role === "user" ? index : -1))
     .filter((index) => index >= 0);
@@ -851,10 +856,10 @@ function setReplayCacheBreakpoints(messages: NativeRequestMessage[], budget: num
   };
 
   let remaining = budget;
-  if (remaining > 0 && tail >= 0 && setCacheBreakpoint(messages[tail]!)) remaining -= 1;
+  if (remaining > 0 && tail >= 0 && setCacheBreakpoint(messages[tail]!, marker)) remaining -= 1;
   if (remaining > 0 && anchorIndex !== undefined && anchorIndex !== tail) {
     if (!replayed) restore(existing.find((entry) => entry.index === anchorIndex)!);
-    if (!replayed || setCacheBreakpoint(messages[anchorIndex]!)) remaining -= 1;
+    if (!replayed || setCacheBreakpoint(messages[anchorIndex]!, marker)) remaining -= 1;
   }
   for (const entry of extras.reverse().slice(0, Math.max(0, remaining))) restore(entry);
 }
@@ -973,15 +978,38 @@ function injectNativeSystemMessages(
   return output;
 }
 
-function normalizeLeadingSystemCache(system: unknown): void {
+function normalizeLeadingSystemCache(system: unknown, marker: CacheControl | undefined): void {
   if (!Array.isArray(system)) return;
   for (const block of system) {
     if (block && typeof block === "object") delete (block as Record<string, unknown>).cache_control;
   }
   const last = system.at(-1);
-  if (last && typeof last === "object") {
-    (last as Record<string, unknown>).cache_control = { type: "ephemeral", ttl: "1h" };
+  if (marker && last && typeof last === "object") {
+    (last as Record<string, unknown>).cache_control = { ...marker };
   }
+}
+
+/**
+ * Give every `cache_control` marker in the request Pi's retention, or remove them all
+ * for "none". Claude Code marks its tools, system prompt and last message with a
+ * 1-hour TTL, and markers restored from earlier requests or the initial system
+ * snapshot carry whatever TTL those had. Only block-level markers are touched: tool
+ * entries, system blocks, message blocks and the blocks inside tool results. Tool
+ * inputs and input schemas are left alone, since a tool's own argument may be named
+ * `cache_control`.
+ */
+function normalizeCacheMarkers(
+  payload: { messages?: NativeRequestMessage[]; system?: unknown; tools?: unknown },
+  marker: CacheControl | undefined,
+): void {
+  const apply = (block: ContentBlock) => {
+    if (block.cache_control === undefined) return;
+    if (marker) block.cache_control = { ...marker };
+    else delete block.cache_control;
+  };
+  if (Array.isArray(payload.tools)) payload.tools.filter(isBlock).forEach(apply);
+  if (Array.isArray(payload.system)) payload.system.filter(isBlock).forEach(apply);
+  for (const message of payload.messages ?? []) messageBlocks(message, true).forEach(apply);
 }
 
 /**
@@ -1113,7 +1141,9 @@ export function rewriteInitialRequest(
   claudeToolDefinitions?: readonly ClaudeToolDefinition[],
   keepThinking = false,
   advisorAtStart = false,
+  cacheRetention: CacheRetention = "short",
 ): Buffer {
+  const marker = cacheControlFor(cacheRetention);
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
     system?: unknown;
@@ -1163,15 +1193,19 @@ export function rewriteInitialRequest(
   if (nativeSystemInjections) {
     messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
     payload.messages = messages;
-    normalizeLeadingSystemCache(payload.system);
+    normalizeLeadingSystemCache(payload.system, marker);
   }
-  // Without a snapshot or injections Claude Code's own markers go through unchanged,
-  // unless they would exceed the limit.
+  // Without a snapshot or injections Claude Code's own markers stay where they are,
+  // unless they would exceed the limit. With caching off, none are placed.
   const budget = MAX_CACHE_BREAKPOINTS - countCacheBreakpoints(payload.tools) - countCacheBreakpoints(payload.system);
-  if (initialSystemMessages?.length || nativeSystemInjections || countMessageBreakpoints(messages!) > budget) {
-    setReplayCacheBreakpoints(messages!, budget);
+  if (
+    marker &&
+    (initialSystemMessages?.length || nativeSystemInjections || countMessageBreakpoints(messages!) > budget)
+  ) {
+    setReplayCacheBreakpoints(messages!, budget, marker);
   }
   if (effortPlan) payload.messages = insertEffortMessages(payload.messages!, effortPlan);
+  normalizeCacheMarkers(payload, marker);
 
   return Buffer.from(JSON.stringify(payload));
 }
@@ -1494,6 +1528,7 @@ class ClaudeProcess {
           input.claudeToolDefinitions,
           input.keepThinking,
           input.advisorAtStart,
+          resolveCacheRetention(input.cacheRetention, input.env),
         ),
       input.betas,
     );

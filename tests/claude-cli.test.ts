@@ -15,6 +15,7 @@ import {
   runClaudeRequest,
   withoutReplayedThinking,
 } from "../src/claude-cli.ts";
+import type { CacheRetention } from "../src/cache-retention.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
 import { buildAdvisorServerTool } from "../src/claude-session-options.ts";
@@ -112,8 +113,8 @@ test("stabilizes Claude Code's native replay reminders and cache breakpoint", ()
     withoutMarkers(rewritten.filter((message) => message.role !== "system")),
     withoutMarkers(canonical),
   );
-  assert.deepEqual((rewritten[5]?.content as Block[]).at(-1)?.cache_control, { type: "ephemeral", ttl: "1h" });
-  assert.deepEqual((rewritten.at(-1)?.content as Block[]).at(-1)?.cache_control, { type: "ephemeral", ttl: "1h" });
+  assert.deepEqual((rewritten[5]?.content as Block[]).at(-1)?.cache_control, { type: "ephemeral" });
+  assert.deepEqual((rewritten.at(-1)?.content as Block[]).at(-1)?.cache_control, { type: "ephemeral" });
 });
 
 test("strips reminders when the first user message carries none (issue #27)", () => {
@@ -291,13 +292,10 @@ test("injects native system history at assistant boundaries", () => {
     "tool_removal",
   );
   assert.equal((rewritten.system[0] as Record<string, unknown>).cache_control, undefined);
-  assert.deepEqual((rewritten.system[1] as Record<string, unknown>).cache_control, {
-    type: "ephemeral",
-    ttl: "1h",
-  });
+  assert.deepEqual((rewritten.system[1] as Record<string, unknown>).cache_control, { type: "ephemeral" });
   assert.deepEqual(
     (rewritten.messages.at(-1)?.content as Array<Record<string, unknown>>).at(-1)?.cache_control,
-    { type: "ephemeral", ttl: "1h" },
+    { type: "ephemeral" },
   );
 });
 
@@ -337,23 +335,26 @@ test("keeps one breakpoint in a pre-marked multi-block final message (issue #10)
   assert.ok(countMarkers(rewritten) <= 4, `found ${countMarkers(rewritten)} cache_control markers`);
   const final = rewritten.messages.at(-1).content as Array<Record<string, unknown>>;
   assert.equal(final[0]?.cache_control, undefined);
-  assert.deepEqual(final.at(-1)?.cache_control, marker);
+  assert.deepEqual(final.at(-1)?.cache_control, { type: "ephemeral" });
 });
 
 // Claude Code marks its own last message, here the last user message. A Pi system
 // update injected after it (a CLAUDE.md edit, a tool change, an advisor toggle) used to
 // leave that marker beside the new tail's: five breakpoints, which Anthropic rejects.
-const cacheMarker = { type: "ephemeral", ttl: "1h" };
+// Claude Code marks its tools, system prompt and last message with a 1-hour TTL; the relay
+// sends every marker with Pi's retention, 5 minutes by default.
+const nativeMarker = { type: "ephemeral", ttl: "1h" };
+const cacheMarker = { type: "ephemeral" };
 const claudeSystem = () => [
   { type: "text", text: "billing" },
-  { type: "text", text: "identity", cache_control: cacheMarker },
-  { type: "text", text: "prompt", cache_control: cacheMarker },
+  { type: "text", text: "identity", cache_control: nativeMarker },
+  { type: "text", text: "prompt", cache_control: nativeMarker },
 ];
 const piTools = () => [
-  { name: "mcp__pi__bash", input_schema: { type: "object" }, cache_control: cacheMarker },
+  { name: "mcp__pi__bash", input_schema: { type: "object" }, cache_control: nativeMarker },
   { name: "mcp__pi__deferred", input_schema: { type: "object" }, defer_loading: true },
 ];
-const environment = () => [{ role: "system", content: [{ type: "text", text: "environment", cache_control: cacheMarker }] }];
+const environment = () => [{ role: "system", content: [{ type: "text", text: "environment", cache_control: nativeMarker }] }];
 const projectUpdate = [{ beforeAssistant: null, content: [{ type: "text", text: "<project_context> updated" }] }];
 type RewrittenRequest = { system: Block[]; tools: Block[]; messages: WireMessage[] };
 /** Pi's frames carry no markers: by default they are the wire messages without them. */
@@ -362,9 +363,20 @@ const rewriteRequest = (
   initialSystemMessages?: unknown[],
   injections?: Parameters<typeof rewriteInitialRequest>[3],
   canonical = withoutMarkers(body.messages) as WireMessage[],
+  cacheRetention?: CacheRetention,
 ): RewrittenRequest =>
   JSON.parse(
-    rewriteInitialRequest(Buffer.from(JSON.stringify(body)), framesFor(canonical), initialSystemMessages, injections).toString("utf8"),
+    rewriteInitialRequest(
+      Buffer.from(JSON.stringify(body)),
+      framesFor(canonical),
+      initialSystemMessages,
+      injections,
+      undefined,
+      undefined,
+      false,
+      false,
+      cacheRetention,
+    ).toString("utf8"),
   );
 
 test("keeps four breakpoints when a system update follows a marked user after several queries", () => {
@@ -378,7 +390,7 @@ test("keeps four breakpoints when a system update follows a marked user after se
         { role: "assistant", content: [text("answer")] },
         { role: "user", content: [text("second")] },
         { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input: {} }] },
-        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "hi" }, { ...text(memory), cache_control: cacheMarker }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "hi" }, { ...text(memory), cache_control: nativeMarker }] },
       ],
     },
     environment(),
@@ -411,7 +423,7 @@ test("keeps four breakpoints when a system update follows a marked user on the s
         { role: "user", content: [text("first")] },
         { role: "system", content: [text("environment")] },
         { role: "assistant", content: [text("answer")] },
-        { role: "user", content: [text("second"), { ...text(memory), cache_control: cacheMarker }] },
+        { role: "user", content: [text("second"), { ...text(memory), cache_control: nativeMarker }] },
       ],
     },
     environment(),
@@ -429,25 +441,25 @@ test("keeps four breakpoints when a system update follows a marked user on the s
   assert.equal(countMarkers(rewritten.system), 1);
   // The environment marker stays where earlier requests wrote the cache; the tail moves.
   assert.deepEqual(markedMessages(rewritten.messages), [1, 4]);
-  assert.deepEqual(rewritten.messages[1]?.content, environment()[0]!.content);
+  assert.deepEqual(rewritten.messages[1]?.content, [{ ...text("environment"), cache_control: cacheMarker }]);
   assert.deepEqual(rewritten.messages[3]?.content, [text("second")]);
   assert.deepEqual(lastBlockMarker(rewritten.messages[4]), cacheMarker);
 });
 
 test("fits a trailing Claude Code system message into the breakpoints Claude Code's system prompt leaves", () => {
-  const nudge = () => ({ role: "system", content: [{ ...text("todo nudge"), cache_control: cacheMarker }] });
+  const nudge = () => ({ role: "system", content: [{ ...text("todo nudge"), cache_control: nativeMarker }] });
   const second = [
     { role: "user", content: [text("first")] },
     { role: "system", content: [text("environment")] },
     { role: "assistant", content: [text("answer")] },
-    { role: "user", content: [{ ...text("second"), cache_control: cacheMarker }] },
+    { role: "user", content: [{ ...text("second"), cache_control: nativeMarker }] },
     nudge(),
   ];
   const third = [
     ...second.slice(0, 3),
     { role: "user", content: [text("second")] },
-    { role: "assistant", content: [{ ...text("another answer"), cache_control: cacheMarker }] },
-    { role: "user", content: [{ ...text("third"), cache_control: cacheMarker }] },
+    { role: "assistant", content: [{ ...text("another answer"), cache_control: nativeMarker }] },
+    { role: "user", content: [{ ...text("third"), cache_control: nativeMarker }] },
     nudge(),
   ];
 
@@ -471,14 +483,14 @@ test("fits a trailing Claude Code system message into the breakpoints Claude Cod
 test("clears stray message markers without touching tool inputs", () => {
   const input = { path: "a", cache_control: "a tool argument" };
   const messages: WireMessage[] = [
-    { role: "user", content: [{ ...text("first"), cache_control: cacheMarker }] },
+    { role: "user", content: [{ ...text("first"), cache_control: nativeMarker }] },
     { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input }] },
     {
       role: "user",
-      content: [{ type: "tool_result", tool_use_id: "t1", content: [{ ...text("one"), cache_control: cacheMarker }] }],
+      content: [{ type: "tool_result", tool_use_id: "t1", content: [{ ...text("one"), cache_control: nativeMarker }] }],
     },
-    { role: "assistant", content: [{ ...text("answer"), cache_control: cacheMarker }] },
-    { role: "user", content: [{ ...text("next"), cache_control: cacheMarker }] },
+    { role: "assistant", content: [{ ...text("answer"), cache_control: nativeMarker }] },
+    { role: "user", content: [{ ...text("next"), cache_control: nativeMarker }] },
   ];
   // Marked frames too, so markers survive restoreCanonicalUserContent, even in tool results.
   const rewritten = rewriteRequest(
@@ -506,7 +518,7 @@ test("keeps Claude Code's own message markers where the breakpoints allow", () =
         { role: "user", content: [text("first")] },
         { role: "system", content: [text("environment")] },
         { role: "assistant", content: [text("answer")] },
-        { role: "user", content: [text("second"), { ...text(memory), cache_control: cacheMarker }] },
+        { role: "user", content: [text("second"), { ...text(memory), cache_control: nativeMarker }] },
       ],
     },
     environment(),
@@ -531,7 +543,7 @@ test("keeps Claude Code's own message markers where the breakpoints allow", () =
         { role: "assistant", content: [text("answer")] },
         { role: "user", content: [text("second")] },
         { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input: {} }] },
-        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "hi" }, { ...text(memory), cache_control: cacheMarker }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "hi" }, { ...text(memory), cache_control: nativeMarker }] },
       ],
     },
     environment(),
@@ -548,8 +560,132 @@ test("keeps Claude Code's own message markers where the breakpoints allow", () =
   assert.deepEqual(markedMessages(several.messages), [3, 5, 6]);
 });
 
+/** Every block-level marker in a request, leaving out tool inputs (a tool's own argument). */
+const blockMarkers = (value: unknown): unknown[] =>
+  Array.isArray(value)
+    ? value.flatMap(blockMarkers)
+    : value && typeof value === "object"
+      ? Object.entries(value).flatMap(([key, child]) =>
+          key === "cache_control" ? [child] : key === "input" ? [] : blockMarkers(child),
+        )
+      : [];
+
+test("sends every cache marker with Pi's retention and never touches tool inputs", () => {
+  const input = { path: "a", cache_control: nativeMarker };
+  const toolUse = { type: "tool_use", id: "t1", name: "mcp__pi__bash", input };
+  const scenarios: Array<{
+    label: string;
+    messages: WireMessage[];
+    canonical: WireMessage[];
+    initial?: unknown[];
+    injections?: typeof projectUpdate;
+  }> = [
+    {
+      // Turn 1: no snapshot or injection. Claude Code's own 1-hour markers go through
+      // at their places, with Pi's TTL.
+      label: "first turn",
+      messages: [
+        { role: "user", content: [text("first"), { ...text(memory), cache_control: nativeMarker }] },
+        { role: "system", content: [{ ...text("environment"), cache_control: nativeMarker }] },
+      ],
+      canonical: [{ role: "user", content: [text("first")] }],
+    },
+    {
+      // A later turn: the snapshot of the first system message, Pi's injections, and
+      // markers in replayed messages and tool results.
+      label: "replay",
+      messages: [
+        { role: "user", content: [text("first"), { ...text(memory), cache_control: nativeMarker }] },
+        { role: "system", content: [text("environment")] },
+        { role: "assistant", content: [{ ...toolUse }] },
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "t1", content: [{ ...text("one"), cache_control: nativeMarker }] },
+          ],
+        },
+        { role: "assistant", content: [{ ...text("answer"), cache_control: nativeMarker }] },
+        { role: "user", content: [{ ...text("next"), cache_control: nativeMarker }] },
+      ],
+      canonical: [
+        { role: "user", content: [text("first")] },
+        { role: "assistant", content: [{ ...toolUse }] },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "t1", content: [{ ...text("one"), cache_control: nativeMarker }] }],
+        },
+        { role: "assistant", content: [text("answer")] },
+        { role: "user", content: [text("next")] },
+      ],
+      initial: environment(),
+      injections: projectUpdate,
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const send = (retention?: CacheRetention) =>
+      rewriteRequest(
+        { system: claudeSystem(), tools: piTools(), messages: structuredClone(scenario.messages) },
+        structuredClone(scenario.initial),
+        scenario.injections,
+        structuredClone(scenario.canonical),
+        retention,
+      );
+    const fallback = send();
+    const short = send("short");
+    const long = send("long");
+    const none = send("none");
+    const label = scenario.label;
+
+    // "short" is the default.
+    assert.deepEqual(fallback, short, label);
+
+    // Every marker on tools, system blocks and messages carries the retention's TTL.
+    assert.ok(blockMarkers(short).length > 0, label);
+    assert.ok(blockMarkers(short).length <= 4, label);
+    assert.deepEqual(new Set(blockMarkers(short).map((marker) => JSON.stringify(marker))), new Set([JSON.stringify(cacheMarker)]), label);
+    assert.deepEqual(new Set(blockMarkers(long).map((marker) => JSON.stringify(marker))), new Set([JSON.stringify(nativeMarker)]), label);
+    assert.equal(countMarkers(short.tools), 1, label);
+    // Claude Code's own system markers stay where they are; with the snapshot, the
+    // leading system prompt keeps one on its last block.
+    assert.deepEqual(
+      short.system.map((block) => block.cache_control),
+      scenario.initial ? [undefined, undefined, cacheMarker] : [undefined, cacheMarker, cacheMarker],
+      label,
+    );
+    // The tail and the previous query boundary Pi places.
+    if (scenario.initial) {
+      assert.deepEqual(lastBlockMarker(short.messages.at(-1)), cacheMarker, label);
+      assert.deepEqual(lastBlockMarker(short.messages[3]), cacheMarker, label);
+      assert.deepEqual(
+        short.messages.flatMap((message, index) => (blockMarkers(message.content).length ? [index] : [])),
+        [3, 6],
+        label,
+      );
+    }
+
+    // The retention only changes the TTL, never where the breakpoints are.
+    const asLong = JSON.parse(
+      JSON.stringify(short, (key, value) => (key === "cache_control" && value?.ttl === undefined ? nativeMarker : value)),
+    );
+    assert.deepEqual(asLong, long, label);
+
+    // "none" sends no marker at all, and otherwise the same request.
+    assert.deepEqual(blockMarkers(none), [], label);
+    assert.deepEqual(withoutMarkers(none), withoutMarkers(short), label);
+
+    // A tool's own `cache_control` argument is left as it was.
+    for (const request of [short, long, none]) {
+      const uses = request.messages.flatMap((message) =>
+        Array.isArray(message.content) ? (message.content as Block[]).filter((block) => block.type === "tool_use") : [],
+      );
+      for (const use of uses) assert.deepEqual(use.input, input, label);
+    }
+  }
+});
+
 test("never sends more than four breakpoints", () => {
-  const marked = (block: Block): Block => ({ ...block, cache_control: cacheMarker });
+  const marked = (block: Block): Block => ({ ...block, cache_control: nativeMarker });
   for (const users of [1, 2, 3, 4]) {
     for (const initial of [undefined, environment()]) {
       for (const injections of [undefined, [], projectUpdate]) {
@@ -1109,7 +1245,8 @@ test("drops replayed thinking so warm and fresh workers send the same prefix", (
 });
 
 test("loads the deferred advisor with a tool reference, as Claude Code does", () => {
-  const cache = { type: "ephemeral", ttl: "1h" };
+  const native = { type: "ephemeral", ttl: "1h" };
+  const cache = { type: "ephemeral" };
   const advisorReference = { type: "tool_addition", tool: { type: "tool_reference", name: "advisor" } };
   const frames: NativeFrame[] = [{ type: "user", message: { role: "user", content: [text("hi")] } }];
   const send = (messages: unknown[], tools: unknown[], atStart = true) =>
@@ -1120,7 +1257,7 @@ test("loads the deferred advisor with a tool reference, as Claude Code does", ()
     };
   const environment = () => ({
     role: "system",
-    content: [{ ...text("# Environment"), cache_control: cache }],
+    content: [{ ...text("# Environment"), cache_control: native }],
     output_config: { effort: "high" },
   });
   const piTool = { name: "mcp__pi__codemode", description: "c", input_schema: { type: "object", properties: {} } };

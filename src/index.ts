@@ -9,6 +9,16 @@ import { formatSelfCheck, runSelfCheck } from "./self-check.ts";
 export default function claudeCodeExtension(pi: ExtensionAPI): void {
   pi.registerProvider(createClaudeCodeProvider());
   registerClaudeCodeMode(pi);
+
+  // GitHub Copilot bills per premium request (`X-Initiator: user`) rather than by cached
+  // tokens, so idle cache warming can charge premium requests for no quota savings.
+  pi.on("cache_warming_decision", (_event, ctx) => {
+    if (ctx.model?.provider === "github-copilot" && isClaudeModel(ctx.model)) {
+      return { action: "stop" };
+    }
+    return undefined;
+  });
+
   const modeOn = (ctx: { model?: Parameters<typeof isClaudeModel>[0] }) =>
     isClaudeModel(ctx.model) && pi.getActiveTools().some(isKnownClaudeCodeToolName);
   // Claude Code's prompts call its tools by name, so they run only in Claude Code mode.

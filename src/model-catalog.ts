@@ -117,6 +117,8 @@ function fallbackModel(info: DiscoveredClaudeModel, id: string): ClaudeCodeModel
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     input: ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    // Anthropic's prompt cache lifetimes, in seconds, for Pi's "short" and "long" retention.
+    promptCache: { short: 300, long: 3600 },
     contextWindow: /\b1M context\b/iu.test(info.description) ? 1_000_000 : 200_000,
     maxTokens: 64_000,
   };
