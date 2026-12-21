@@ -744,16 +744,18 @@ function contentText(content: unknown): string {
     .join("");
 }
 
-function setCacheBreakpoint(message: NativeRequestMessage): void {
+/** Mark a message's last block. False when it has no block that can carry a marker. */
+function setCacheBreakpoint(message: NativeRequestMessage): boolean {
   if (typeof message.content === "string") {
+    if (!message.content) return false;
     message.content = [
       { type: "text", text: message.content, cache_control: { type: "ephemeral", ttl: "1h" } },
     ];
-    return;
+    return true;
   }
-  if (!Array.isArray(message.content) || message.content.length === 0) return;
+  if (!Array.isArray(message.content) || message.content.length === 0) return false;
   const last = message.content.at(-1);
-  if (!last || typeof last !== "object") return;
+  if (!last || typeof last !== "object") return false;
   // One breakpoint per message: Claude Code may already have marked an earlier
   // block (e.g. a trailing date-reminder system message), and a second marker
   // here would exceed Anthropic's four-breakpoint limit.
@@ -761,24 +763,105 @@ function setCacheBreakpoint(message: NativeRequestMessage): void {
     if (block && typeof block === "object") delete (block as Record<string, unknown>).cache_control;
   }
   (last as Record<string, unknown>).cache_control = { type: "ephemeral", ttl: "1h" };
+  return true;
 }
 
-function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
+/** Anthropic rejects a request with more than this many `cache_control` blocks. */
+const MAX_CACHE_BREAKPOINTS = 4;
+
+/** Markers on top-level entries: tools and system blocks are the only places they apply. */
+function countCacheBreakpoints(entries: unknown): number {
+  return Array.isArray(entries) ? entries.filter((entry) => isBlock(entry) && entry.cache_control).length : 0;
+}
+
+/**
+ * Remove block markers from a message, including those inside tool results, without
+ * touching tool inputs (a tool's own argument may be named `cache_control`).
+ */
+function stripMessageCacheControl(message: NativeRequestMessage): void {
+  for (const block of messageBlocks(message, true)) delete block.cache_control;
+}
+
+/** A message's blocks, and with `nested` also those inside its tool results. */
+function messageBlocks(message: NativeRequestMessage, nested = false): ContentBlock[] {
+  if (!Array.isArray(message.content)) return [];
+  return message.content.filter(isBlock).flatMap((block) =>
+    nested && block.type === "tool_result" && Array.isArray(block.content)
+      ? [block, ...block.content.filter(isBlock)]
+      : [block],
+  );
+}
+
+function countMessageBreakpoints(messages: NativeRequestMessage[]): number {
+  return messages.reduce(
+    (sum, message) => sum + messageBlocks(message, true).filter((block) => block.cache_control).length,
+    0,
+  );
+}
+
+/**
+ * Own every message-level cache breakpoint, within the `budget` the tools and system
+ * prompt leave of Anthropic's four. Claude Code marks its own last message, and
+ * restoreCanonicalUserContent keeps that marker, so once Pi appends or drops trailing
+ * system messages the stale marker can be one too many: every message marker is
+ * cleared, then placed again by priority.
+ *
+ * 1. The tail: the last message that can carry a marker, so each request writes the
+ *    cache the next one reads.
+ * 2. The anchor. Once a prior queried user exists, the exact previous query boundary,
+ *    which avoids relying on automatic lookback (notably unreliable with images); the
+ *    native environment marker moves there. Before that, the last existing marker
+ *    ahead of the first assistant turn (the native environment marker).
+ * 3. Any budget left keeps other existing markers (the last one per message) where
+ *    they were, latest first.
+ */
+function setReplayCacheBreakpoints(messages: NativeRequestMessage[], budget: number): void {
   const userIndexes = messages
     .map((message, index) => (message.role === "user" ? index : -1))
     .filter((index) => index >= 0);
-  if (userIndexes.length >= 3) {
-    // Claude permits four cache breakpoints. Its two system-prompt markers
-    // consume half of them, so once a prior queried user exists, move the
-    // native environment marker to that exact previous query boundary. This
-    // avoids relying on automatic lookback (notably unreliable with images).
-    for (const message of messages) {
-      if (message.role === "system") message.content = withoutCacheControl(message.content);
-    }
-    setCacheBreakpoint(messages[userIndexes.at(-2)!]!);
+  const replayed = userIndexes.length >= 3;
+
+  let tail = messages.length - 1;
+  while (tail >= 0 && !hasMarkableContent(messages[tail]!)) tail -= 1;
+
+  // The last marked block of each message, before markers are cleared.
+  const existing = messages.flatMap((message, index) => {
+    const blocks = messageBlocks(message);
+    const block = blocks.findLast((candidate) => candidate.cache_control);
+    return block ? [{ index, position: (message.content as unknown[]).indexOf(block), marker: block.cache_control }] : [];
+  });
+  const firstAssistant = messages.findIndex((message) => message.role === "assistant");
+  const end = firstAssistant < 0 ? messages.length : firstAssistant;
+  const anchorIndex = replayed
+    ? userIndexes.at(-2)!
+    : existing.findLast((entry) => entry.index < end && entry.index !== tail)?.index;
+  const extras = existing.filter(
+    (entry) =>
+      entry.index !== tail &&
+      entry.index !== anchorIndex &&
+      !(replayed && messages[entry.index]!.role === "system"),
+  );
+
+  for (const message of messages) {
+    if (message.role === "system") message.content = withoutCacheControl(message.content);
+    else stripMessageCacheControl(message);
   }
-  const final = messages.at(-1);
-  if (final) setCacheBreakpoint(final);
+  const restore = (entry: (typeof existing)[number]) => {
+    ((messages[entry.index]!.content as unknown[])[entry.position] as ContentBlock).cache_control = entry.marker;
+  };
+
+  let remaining = budget;
+  if (remaining > 0 && tail >= 0 && setCacheBreakpoint(messages[tail]!)) remaining -= 1;
+  if (remaining > 0 && anchorIndex !== undefined && anchorIndex !== tail) {
+    if (!replayed) restore(existing.find((entry) => entry.index === anchorIndex)!);
+    if (!replayed || setCacheBreakpoint(messages[anchorIndex]!)) remaining -= 1;
+  }
+  for (const entry of extras.reverse().slice(0, Math.max(0, remaining))) restore(entry);
+}
+
+function hasMarkableContent(message: NativeRequestMessage): boolean {
+  if (typeof message.content === "string") return message.content.length > 0;
+  return Array.isArray(message.content) && isBlock(message.content.at(-1));
 }
 
 type ContentBlock = Record<string, unknown>;
@@ -1082,7 +1165,12 @@ export function rewriteInitialRequest(
     payload.messages = messages;
     normalizeLeadingSystemCache(payload.system);
   }
-  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
+  // Without a snapshot or injections Claude Code's own markers go through unchanged,
+  // unless they would exceed the limit.
+  const budget = MAX_CACHE_BREAKPOINTS - countCacheBreakpoints(payload.tools) - countCacheBreakpoints(payload.system);
+  if (initialSystemMessages?.length || nativeSystemInjections || countMessageBreakpoints(messages!) > budget) {
+    setReplayCacheBreakpoints(messages!, budget);
+  }
   if (effortPlan) payload.messages = insertEffortMessages(payload.messages!, effortPlan);
 
   return Buffer.from(JSON.stringify(payload));
