@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { closeClaudeProcesses } from "../src/claude-cli.ts";
+import { cachedClaudeProcessCount, closeClaudeProcesses } from "../src/claude-cli.ts";
 import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
 import { clearSessionOptions, updateSessionOptions } from "../src/claude-session-options.ts";
 import { ADVISOR_REVIEWED, advisorForRequest, advisorModelName, advisorOutcome, streamClaudeCode } from "../src/stream.ts";
@@ -71,6 +71,123 @@ for await (const line of input) {
   }
 });
 
+
+test("replays a cache-warming request on a one-shot process and keeps the session's warm one", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-claude-code-stream-"));
+  const executable = join(root, "fake-claude.mjs");
+  const processLog = join(root, "processes.log");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
+  process.exit(0);
+}
+const cap = process.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS ?? "";
+appendFileSync(process.env.PROCESS_LOG, process.pid + " " + cap + "\\n");
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+let turn = 0;
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type === "control_request" && frame.request?.subtype === "initialize") {
+    console.log(JSON.stringify({type: "control_response", response: {subtype: "success", request_id: frame.request_id, response: {models: []}}}));
+    continue;
+  }
+  if (frame.type !== "user") continue;
+  if (frame.shouldQuery === false) {
+    console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, num_turns: 0, usage: {input_tokens: 0, output_tokens: 0}}));
+    continue;
+  }
+  turn += 1;
+  const id = "m_" + process.pid + "_" + turn;
+  const capped = cap === "1";
+  const usage = {input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 4000, cache_creation_input_tokens: 0};
+  const text = capped ? "O" : "reply " + turn;
+  const stop = capped ? "max_tokens" : "end_turn";
+  const events = [
+    {type: "message_start", message: {id, role: "assistant", content: [], usage}},
+    {type: "content_block_start", index: 0, content_block: {type: "text", text: ""}},
+    {type: "content_block_delta", index: 0, delta: {type: "text_delta", text}},
+    {type: "content_block_stop", index: 0},
+    {type: "message_delta", delta: {stop_reason: stop}, usage},
+    {type: "message_stop"}
+  ];
+  for (const event of events) console.log(JSON.stringify({type: "stream_event", event}));
+  console.log(JSON.stringify({type: "assistant", message: {id, role: "assistant", content: [{type: "text", text}], stop_reason: stop, usage}}));
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+
+  const sessionId = "cache-warming-session";
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const spawned = async () =>
+    (await readFile(processLog, "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => {
+        const [pid, cap] = line.split(" ");
+        return { pid: Number(pid), cap: cap ?? "" };
+      });
+
+  try {
+    const model = CLAUDE_CODE_MODELS.find((candidate) => candidate.id === "claude-opus-5-5")!;
+    const options = { env: { PI_CLAUDE_CODE_COMMAND: executable, PROCESS_LOG: processLog }, timeoutMs: 5_000, sessionId };
+    const first = { role: "user", content: [{ type: "text", text: "hello" }], timestamp: 0 };
+    const context = (messages: unknown[]) => ({ systemPrompt: "system", messages }) as never;
+
+    const answer = await streamClaudeCode(model, context([first]), options as never).result();
+    assert.equal(answer.stopReason, "stop", answer.errorMessage);
+    assert.equal(cachedClaudeProcessCount(), 1);
+    const [warm] = await spawned();
+
+    // Pi's CacheWarmer: the same request with a one-token cap and continuation disabled.
+    const refresh = await streamClaudeCode(model, context([first]), {
+      ...options,
+      maxTokens: 1,
+      maxRetries: 0,
+      disableContinuation: true,
+    } as never).result();
+    assert.equal(refresh.stopReason, "length", refresh.errorMessage);
+    assert.deepEqual(refresh.content, [{ type: "text", text: "O" }]);
+    assert.equal(refresh.usage.input, 2);
+    assert.equal(refresh.usage.output, 1);
+    assert.equal(refresh.usage.cacheRead, 4000);
+    assert.ok(refresh.usage.cost.total > 0);
+
+    const afterRefresh = await spawned();
+    assert.equal(afterRefresh.length, 2);
+    assert.equal(afterRefresh[1]!.cap, "1");
+    // The one-shot process is gone; the session's warm process is untouched.
+    assert.equal(alive(afterRefresh[1]!.pid), false);
+    assert.equal(alive(warm!.pid), true);
+    assert.equal(cachedClaudeProcessCount(), 1);
+
+    // The next real request continues on the warm process.
+    const next = await streamClaudeCode(
+      model,
+      context([first, answer, { role: "user", content: [{ type: "text", text: "again" }], timestamp: 1 }]),
+      options as never,
+    ).result();
+    assert.equal(next.stopReason, "stop", next.errorMessage);
+    assert.deepEqual(next.content, [{ type: "text", text: "reply 2" }]);
+    assert.equal((await spawned()).length, 2);
+  } finally {
+    await closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 test("shows the server-side advisor as Claude Code does, and replays it natively", async () => {
   updateSessionOptions("advisor-display-test", { advisorModel: "opus" });

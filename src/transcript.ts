@@ -13,6 +13,7 @@ import {
   type Tool,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
+import { cacheControlFor, type CacheRetention } from "./cache-retention.ts";
 import { supportsAdaptiveThinking, supportsDisabledThinking, supportsEffortMessages } from "./model-catalog.ts";
 import type { NativeContentBlock, NativeFrame, NativeMessage } from "./native-types.ts";
 
@@ -441,6 +442,7 @@ export function prepareNativeTranscript(
   supported: boolean,
   claudeTools: ReadonlySet<string> = new Set(),
   advisor = false,
+  cacheRetention: CacheRetention = "short",
 ): NativeTranscriptPlan | undefined {
   const initial = getInitialSystemMessage(messages);
   const initialTools = initial?.toolsAdded ?? [];
@@ -456,7 +458,8 @@ export function prepareNativeTranscript(
   );
   const initialNames = new Set(initialTools.map((tool) => tool.name));
   const initialNative = initialTools.map((tool) => structuredClone(nativeByName.get(tool.name)!));
-  initialNative.at(-1)!.cache_control = { type: "ephemeral", ttl: "1h" };
+  const marker = cacheControlFor(cacheRetention);
+  if (marker) initialNative.at(-1)!.cache_control = marker;
   const laterNative = declared
     .filter((tool) => !initialNames.has(tool.name))
     .map((tool) => ({ ...structuredClone(nativeByName.get(tool.name)!), defer_loading: true }));

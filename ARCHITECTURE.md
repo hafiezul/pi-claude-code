@@ -51,7 +51,19 @@ Linear conversations may reuse a warm Claude Code process. Only exact linear
 continuations reuse one. Branches, edits, configuration changes, errors, and
 tool-use boundaries fall back to a fresh process, which replays Pi's full
 conversation. At most two processes are retained, and no process is retained
-for more than five minutes.
+for more than five minutes. A request without caching (`cacheRetention: "none"`)
+or with `disableContinuation` (Pi's cache warming, which replays the last
+request with `maxTokens: 1`) always runs on a one-shot process, so it never
+replaces the session's warm one; warm replays also skip pending typed command
+turns (`takeCommandTurn`).
+
+The relay sets every block-level `cache_control` marker (tools, system blocks,
+messages, tool-result blocks; never tool inputs) to Pi's resolved retention
+(`src/cache-retention.ts`): `{type:"ephemeral"}` for `short`, with
+`ttl:"1h"` for `long`, and removes them all for `none`. In `src/index.ts`, a
+`cache_warming_decision` handler returns `{ action: "stop" }` for GitHub
+Copilot Claude models (`provider === "github-copilot"`), since Copilot bills by
+`X-Initiator: user` premium requests rather than cached token cost.
 
 ## Local turn relay
 

@@ -154,7 +154,17 @@ test("builds cache-stable native tool declarations and chronological system chan
       [`${TOOL_PREFIX}beta`, true],
     ],
   );
-  assert.deepEqual(plan.requestTools[0]?.cache_control, { type: "ephemeral", ttl: "1h" });
+  assert.deepEqual(plan.requestTools[0]?.cache_control, { type: "ephemeral" });
+  // Pi's cache retention sets the TTL of the tool marker, or leaves it out; nothing else changes.
+  const withoutCache = (value: unknown) =>
+    JSON.parse(JSON.stringify(value, (key, child) => (key === "cache_control" ? undefined : child)));
+  assert.deepEqual(prepareNativeTranscript(messages, true, undefined, false, "short"), plan);
+  const long = prepareNativeTranscript(messages, true, undefined, false, "long")!;
+  assert.deepEqual(long.requestTools[0]?.cache_control, { type: "ephemeral", ttl: "1h" });
+  assert.deepEqual(withoutCache(long), withoutCache(plan));
+  const uncached = prepareNativeTranscript(messages, true, undefined, false, "none")!;
+  assert.equal(JSON.stringify(uncached).includes("cache_control"), false);
+  assert.deepEqual(uncached, withoutCache(plan));
   assert.equal(plan.systemInjections[0]?.beforeAssistant, 0);
   assert.deepEqual(plan.systemInjections[0]?.content, [
     { type: "text", text: "beta is available" },

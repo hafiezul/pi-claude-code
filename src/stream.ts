@@ -18,6 +18,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { describeUsageCreditsRejection } from "./billing.ts";
 import { hasCapturedDefinition, isClaudeCodeTool } from "./claude-tools/names.ts";
+import { resolveCacheRetention } from "./cache-retention.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
 import { takeCommandTurn } from "./command-reply.ts";
 import { settingOn } from "./env.ts";
@@ -462,6 +463,14 @@ export function normalizeError(error: unknown): string {
   return message;
 }
 
+/**
+ * Pi's `disableContinuation` (newer pi-ai `StreamOptions`): the request must not continue
+ * or replace the conversation's provider-side state.
+ */
+function disablesContinuation(options: SimpleStreamOptions | undefined): boolean {
+  return (options as { disableContinuation?: boolean } | undefined)?.disableContinuation === true;
+}
+
 export function streamClaudeCode(
   model: Model<any>,
   sourceContext: TranscriptContext,
@@ -482,8 +491,11 @@ export function streamClaudeCode(
   void (async () => {
     try {
       // A typed command answers its own turn without a request (see command-reply.ts):
-      // first with the tool call that runs it, then with its result.
-      const commandTurn = takeCommandTurn(options?.sessionId, sourceContext.messages);
+      // first with the tool call that runs it, then with its result. Cache warming
+      // replays a request and must not answer or consume the session's pending commands.
+      const commandTurn = disablesContinuation(options)
+        ? undefined
+        : takeCommandTurn(options?.sessionId, sourceContext.messages);
       if (commandTurn) {
         stream.push({ type: "start", partial: output });
         if ("reply" in commandTurn) {
@@ -520,12 +532,14 @@ export function streamClaudeCode(
       // system message that later turns it off can remove it, and the prefix holds.
       const advisorHistory = advisorTimeline(context.messages);
       const nativeAdvisor = sessionOpts.advisorModel ?? (advisorHistory.ever ? sessionOpts.lastAdvisorModel : undefined);
+      const cacheRetention = resolveCacheRetention(options?.cacheRetention, options?.env);
       const nativeTranscript = declaredClaudeTools.every(hasCapturedDefinition)
         ? prepareNativeTranscript(
             context.messages,
             supportsNativeToolChanges(model.id),
             new Set(declaredClaudeTools.map((tool) => tool.name)),
             !!nativeAdvisor,
+            cacheRetention,
           )
         : undefined;
       const claudeToolDefinitions = nativeTranscript
@@ -614,7 +628,11 @@ export function streamClaudeCode(
         ...(advisorModel && !injectAdvisorInExtraBody ? { advisorModel } : {}),
         advisorAtStart,
         keepThinking,
-        sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
+        cacheRetention,
+        // A warm process continues the session's conversation. Without caching, or for a
+        // request that must not continue it (Pi's cache warming replays the last request
+        // with `maxTokens: 1`), use a one-shot process and leave the warm one alone.
+        sessionId: cacheRetention === "none" || disablesContinuation(options) ? undefined : options?.sessionId,
         onEvent: (event) => translator.event(event),
       });
       translator.finish(response.message, response.usage, response.initialSystemMessages);

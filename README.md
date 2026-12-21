@@ -270,5 +270,6 @@ Prompt cache:
 | Variable | Effect |
 | - | - |
 | `PI_CLAUDE_CODE_KEEP_THINKING=0` | Drop thinking from earlier turns instead of keeping it. Requests read less input, but Claude loses that reasoning. |
+| `PI_CACHE_RETENTION=long` | Pi's own setting, read as Pi's Anthropic provider reads it (a request's `cacheRetention` option wins). Every cache marker in the request gets Pi's retention: 5 minutes by default (`short`), 1 hour with `long`, none with `cacheRetention: "none"`. Claude Code itself always asks for 1 hour. Pi's cache warming replays the request on a one-shot process and leaves the session's warm Claude Code process alone, and is stopped on GitHub Copilot Claude models so idle warm pings don't spend Copilot premium requests. |
 
 For how these features work internally, see [ARCHITECTURE.md](ARCHITECTURE.md).
