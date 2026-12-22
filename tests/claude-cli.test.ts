@@ -136,8 +136,8 @@ test("stabilizes Claude Code's native replay reminders and cache breakpoint", ()
     withoutMarkers(rewritten.filter((message) => message.role !== "system")),
     withoutMarkers(canonical),
   );
-  assert.deepEqual((rewritten[5]?.content as Block[]).at(-1)?.cache_control, { type: "ephemeral" });
-  assert.deepEqual((rewritten.at(-1)?.content as Block[]).at(-1)?.cache_control, { type: "ephemeral" });
+  assert.deepEqual((rewritten[5]?.content as Block[]).at(-1)?.cache_control, { type: "ephemeral", ttl: "1h" });
+  assert.deepEqual((rewritten.at(-1)?.content as Block[]).at(-1)?.cache_control, { type: "ephemeral", ttl: "1h" });
 });
 
 test("strips reminders when the first user message carries none (issue #27)", () => {
@@ -399,10 +399,10 @@ test("injects native system history at assistant boundaries", () => {
     "tool_removal",
   );
   assert.equal((rewritten.system[0] as Record<string, unknown>).cache_control, undefined);
-  assert.deepEqual((rewritten.system[1] as Record<string, unknown>).cache_control, { type: "ephemeral" });
+  assert.deepEqual((rewritten.system[1] as Record<string, unknown>).cache_control, { type: "ephemeral", ttl: "1h" });
   assert.deepEqual(
     (rewritten.messages.at(-1)?.content as Array<Record<string, unknown>>).at(-1)?.cache_control,
-    { type: "ephemeral" },
+    { type: "ephemeral", ttl: "1h" },
   );
 });
 
@@ -442,16 +442,16 @@ test("keeps one breakpoint in a pre-marked multi-block final message (issue #10)
   assert.ok(countMarkers(rewritten) <= 4, `found ${countMarkers(rewritten)} cache_control markers`);
   const final = rewritten.messages.at(-1).content as Array<Record<string, unknown>>;
   assert.equal(final[0]?.cache_control, undefined);
-  assert.deepEqual(final.at(-1)?.cache_control, { type: "ephemeral" });
+  assert.deepEqual(final.at(-1)?.cache_control, { type: "ephemeral", ttl: "1h" });
 });
 
 // Claude Code marks its own last message, here the last user message. A Pi system
 // update injected after it (a CLAUDE.md edit, a tool change) used to
 // leave that marker beside the new tail's: five breakpoints, which Anthropic rejects.
-// Claude Code marks its tools, system prompt and last message with a 1-hour TTL; the relay
-// sends every marker with Pi's retention, 5 minutes by default.
+// Claude Code marks its system prompt and last message with a 1-hour TTL on a subscription.
+// The relay keeps that unless Pi's retention asks for another.
 const nativeMarker = { type: "ephemeral", ttl: "1h" };
-const cacheMarker = { type: "ephemeral" };
+const shortMarker = { type: "ephemeral" };
 const claudeSystem = () => [
   { type: "text", text: "billing" },
   { type: "text", text: "identity", cache_control: nativeMarker },
@@ -471,6 +471,7 @@ const rewriteRequest = (
   injections?: Parameters<typeof rewriteInitialRequest>[3],
   canonical = withoutMarkers(body.messages) as WireMessage[],
   cacheRetention?: CacheRetention,
+  sessionPrompt?: string,
 ): RewrittenRequest =>
   JSON.parse(
     rewriteInitialRequest(
@@ -482,6 +483,7 @@ const rewriteRequest = (
       undefined,
       false,
       cacheRetention,
+      sessionPrompt,
     ).toString("utf8"),
   );
 
@@ -513,11 +515,11 @@ test("keeps four breakpoints when a system update follows a marked user after se
   assert.deepEqual(rewritten.messages.map((message) => message.role), ["user", "system", "assistant", "user", "assistant", "user", "system"]);
   assert.equal(countMarkers(rewritten), 4);
   assert.equal(countMarkers(rewritten.tools), 1);
-  assert.deepEqual(rewritten.system.map((block) => block.cache_control), [undefined, undefined, cacheMarker]);
+  assert.deepEqual(rewritten.system.map((block) => block.cache_control), [undefined, undefined, nativeMarker]);
   // The previous query boundary and the new tail; not the stale marker on the last user.
   assert.deepEqual(markedMessages(rewritten.messages), [3, 6]);
-  assert.deepEqual(lastBlockMarker(rewritten.messages[3]), cacheMarker);
-  assert.deepEqual(lastBlockMarker(rewritten.messages[6]), cacheMarker);
+  assert.deepEqual(lastBlockMarker(rewritten.messages[3]), nativeMarker);
+  assert.deepEqual(lastBlockMarker(rewritten.messages[6]), nativeMarker);
 });
 
 test("keeps four breakpoints when a system update follows a marked user on the second query", () => {
@@ -547,9 +549,9 @@ test("keeps four breakpoints when a system update follows a marked user on the s
   assert.equal(countMarkers(rewritten.system), 1);
   // The environment marker stays where earlier requests wrote the cache; the tail moves.
   assert.deepEqual(markedMessages(rewritten.messages), [1, 4]);
-  assert.deepEqual(rewritten.messages[1]?.content, [{ ...text("environment"), cache_control: cacheMarker }]);
+  assert.deepEqual(rewritten.messages[1]?.content, [{ ...text("environment"), cache_control: nativeMarker }]);
   assert.deepEqual(rewritten.messages[3]?.content, [text("second")]);
-  assert.deepEqual(lastBlockMarker(rewritten.messages[4]), cacheMarker);
+  assert.deepEqual(lastBlockMarker(rewritten.messages[4]), nativeMarker);
 });
 
 test("fits a trailing Claude Code system message into the breakpoints Claude Code's system prompt leaves", () => {
@@ -578,7 +580,7 @@ test("fits a trailing Claude Code system message into the breakpoints Claude Cod
   const later = rewriteRequest({ system: claudeSystem(), messages: third }, environment());
   assert.equal(countMarkers(later), 4);
   assert.deepEqual(markedMessages(later.messages), [3, 6]);
-  assert.deepEqual(lastBlockMarker(later.messages[6]), cacheMarker);
+  assert.deepEqual(lastBlockMarker(later.messages[6]), nativeMarker);
 
   // A marked tool leaves room only for the tail.
   const tight = rewriteRequest({ system: claudeSystem(), tools: piTools(), messages: third }, environment());
@@ -609,8 +611,8 @@ test("clears stray message markers without touching tool inputs", () => {
   assert.deepEqual(rewritten.messages[1]?.content, [{ type: "tool_use", id: "t1", name: "mcp__pi__bash", input }]);
   assert.equal(countMarkers(rewritten) - 1, 4);
   assert.deepEqual(markedMessages(rewritten.messages), [1, 2, 5]);
-  assert.deepEqual(lastBlockMarker(rewritten.messages[2]), cacheMarker);
-  assert.deepEqual(lastBlockMarker(rewritten.messages[5]), cacheMarker);
+  assert.deepEqual(lastBlockMarker(rewritten.messages[2]), nativeMarker);
+  assert.deepEqual(lastBlockMarker(rewritten.messages[5]), nativeMarker);
 });
 
 test("keeps Claude Code's own message markers where the breakpoints allow", () => {
@@ -637,7 +639,7 @@ test("keeps Claude Code's own message markers where the breakpoints allow", () =
   );
   assert.equal(countMarkers(second), 4);
   assert.deepEqual(markedMessages(second.messages), [1, 3, 4]);
-  assert.deepEqual(lastBlockMarker(second.messages[3]), cacheMarker);
+  assert.deepEqual(lastBlockMarker(second.messages[3]), nativeMarker);
 
   const several = rewriteRequest(
     {
@@ -729,40 +731,43 @@ test("sends every cache marker with Pi's retention and never touches tool inputs
   ];
 
   for (const scenario of scenarios) {
-    const send = (retention?: CacheRetention) =>
+    const send = (retention?: CacheRetention, system: Block[] = claudeSystem()) =>
       rewriteRequest(
-        { system: claudeSystem(), tools: piTools(), messages: structuredClone(scenario.messages) },
+        { system, tools: piTools(), messages: structuredClone(scenario.messages) },
         structuredClone(scenario.initial),
         scenario.injections,
         structuredClone(scenario.canonical),
         retention,
       );
-    const fallback = send();
+    const native = send();
     const short = send("short");
     const long = send("long");
     const none = send("none");
     const label = scenario.label;
 
-    // "short" is the default.
-    assert.deepEqual(fallback, short, label);
+    // Without a retention Claude Code decides: 1 hour within the plan's limits, 5 minutes
+    // for a turn charged to usage credits.
+    assert.deepEqual(native, long, label);
+    const charged = claudeSystem().map((block) => (block.cache_control ? { ...block, cache_control: shortMarker } : block));
+    assert.deepEqual(send(undefined, charged), short, label);
 
     // Every marker on tools, system blocks and messages carries the retention's TTL.
     assert.ok(blockMarkers(short).length > 0, label);
     assert.ok(blockMarkers(short).length <= 4, label);
-    assert.deepEqual(new Set(blockMarkers(short).map((marker) => JSON.stringify(marker))), new Set([JSON.stringify(cacheMarker)]), label);
+    assert.deepEqual(new Set(blockMarkers(short).map((marker) => JSON.stringify(marker))), new Set([JSON.stringify(shortMarker)]), label);
     assert.deepEqual(new Set(blockMarkers(long).map((marker) => JSON.stringify(marker))), new Set([JSON.stringify(nativeMarker)]), label);
     assert.equal(countMarkers(short.tools), 1, label);
     // Claude Code's own system markers stay where they are; with the snapshot, the
     // leading system prompt keeps one on its last block.
     assert.deepEqual(
       short.system.map((block) => block.cache_control),
-      scenario.initial ? [undefined, undefined, cacheMarker] : [undefined, cacheMarker, cacheMarker],
+      scenario.initial ? [undefined, undefined, shortMarker] : [undefined, shortMarker, shortMarker],
       label,
     );
     // The tail and the previous query boundary Pi places.
     if (scenario.initial) {
-      assert.deepEqual(lastBlockMarker(short.messages.at(-1)), cacheMarker, label);
-      assert.deepEqual(lastBlockMarker(short.messages[3]), cacheMarker, label);
+      assert.deepEqual(lastBlockMarker(short.messages.at(-1)), shortMarker, label);
+      assert.deepEqual(lastBlockMarker(short.messages[3]), shortMarker, label);
       assert.deepEqual(
         short.messages.flatMap((message, index) => (blockMarkers(message.content).length ? [index] : [])),
         [3, 6],
@@ -870,9 +875,9 @@ for await (const line of input) {
 
   // Every Claude Code marker reached Anthropic, with the 5-minute TTL and within the limit.
   assert.ok(relayed, "the relay forwarded the request");
-  assert.deepEqual(relayed.system.map((block) => block.cache_control), [undefined, cacheMarker, cacheMarker]);
-  assert.deepEqual(relayed.tools[0]?.cache_control, cacheMarker);
-  assert.deepEqual(lastBlockMarker(relayed.messages.at(-1)), cacheMarker);
+  assert.deepEqual(relayed.system.map((block) => block.cache_control), [undefined, shortMarker, shortMarker]);
+  assert.deepEqual(relayed.tools[0]?.cache_control, shortMarker);
+  assert.deepEqual(lastBlockMarker(relayed.messages.at(-1)), shortMarker);
   assert.equal(countMarkers(relayed), 4);
 });
 
@@ -905,13 +910,44 @@ test("never sends more than four breakpoints", () => {
             // The last message that can carry a marker keeps one whenever Pi places them.
             if (initial || injections) {
               const tail = rewritten.messages.findLast((message) => countMarkers(message.content) > 0 || (message.content as Block[]).length > 0);
-              assert.deepEqual(lastBlockMarker(tail), cacheMarker, label);
+              assert.deepEqual(lastBlockMarker(tail), nativeMarker, label);
             }
+
+            // Splitting the system prompt moves a marker; it doesn't add one.
+            const split = rewriteRequest({ system: claudeSystem(), tools, messages: wire }, initial, injections, canonical, undefined, "mpt");
+            assert.ok(countMarkers(split) <= 4, `${label}: found ${countMarkers(split)} markers with a split prompt`);
+            assert.deepEqual(split.system.map((block) => block.cache_control), [undefined, undefined, nativeMarker, nativeMarker], label);
           }
         }
       }
     }
   }
+});
+
+test("caches what sessions share of the system prompt apart from the session's own part", () => {
+  const session = (cwd: string, injections?: typeof projectUpdate, end = `<cwd>\n${cwd}\n</cwd>`) => {
+    const system = [...claudeSystem().slice(0, 2), { ...text(`Claude Code's prompt\n\ntool documentation\n\n${end}`), cache_control: nativeMarker }];
+    const messages: WireMessage[] = [{ role: "user", content: [text("hi")] }];
+    const sessionPrompt = `<cwd>\n${cwd}\n</cwd>`;
+    return { system, rewritten: rewriteRequest({ system, tools: piTools(), messages }, environment(), injections, messages, undefined, sessionPrompt) };
+  };
+  for (const injections of [undefined, [], projectUpdate]) {
+    const one = session("/work/one", injections);
+    const two = session("/work/two", injections);
+    const joined = (blocks: Block[]) => blocks.map((block) => block.text).join("");
+    assert.equal(joined(one.rewritten.system), joined(one.system), "the prompt's text doesn't change");
+    // Up to the first system breakpoint, tools included, both sessions send the same.
+    const shared = ({ rewritten }: typeof one) => ({ tools: rewritten.tools, system: rewritten.system.slice(0, 3) });
+    assert.deepEqual(shared(one), shared(two));
+    assert.deepEqual(one.rewritten.system[2], { ...text("Claude Code's prompt\n\ntool documentation\n\n"), cache_control: nativeMarker });
+    assert.deepEqual(one.rewritten.system[3], { ...text("<cwd>\n/work/one\n</cwd>"), cache_control: nativeMarker });
+    assert.equal(countMarkers(one.rewritten.tools), 0, "the tools are part of the shared prefix");
+  }
+
+  // Claude Code added something after Pi's prompt: leave the request as it is.
+  const changed = session("/work/one", projectUpdate, "<cwd>\n/work/one\n</cwd>\n\nmore");
+  assert.deepEqual(changed.rewritten.system.map((block) => block.cache_control), [undefined, undefined, nativeMarker]);
+  assert.equal(countMarkers(changed.rewritten.tools), 1);
 });
 
 const userFrame = (text: string) => ({

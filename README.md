@@ -39,8 +39,9 @@ This fork adds four things:
    gets all 29 of Claude Code's built-in tools, its system prompt and its
    instruction files, and Pi still runs every tool call. Other providers stay
    on normal Pi.
-3. **[Prompt cache fixes](#prompt-cache-fixes)**: earlier thinking and tools
-   added mid-session no longer break the cache.
+3. **[Prompt cache fixes](#prompt-cache-fixes)**: the cache lives as long as
+   Claude Code's own, new sessions share it, and earlier thinking and tools
+   added mid-session no longer break it.
 4. **[Claude Code's commands](#claude-codes-commands)**: `/code-review`,
    `/simplify`, `/security-review`, `/init`, `/loop`, `/verify`, `/batch`
    and `/debug` (plus Claude Code's other built-in skills via `Skill`), run by Pi.
@@ -108,6 +109,23 @@ please open an issue.
 
 On this extension's provider:
 
+- **The cache lives as long as Claude Code's own.** On a subscription Claude
+  Code keeps a conversation cached for one hour, and for five minutes in
+  subagents and on usage credits
+  ([docs](https://code.claude.com/docs/en/prompt-caching#which-ttl-each-request-gets)).
+  The extension now leaves that choice to Claude Code instead of applying Pi's
+  five minutes to everything, so coming back after a short break no longer
+  processes the whole conversation again. Claude Code's environment variables for it
+  (`CLAUDE_CODE_PROMPT_CACHE_TTL`, `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`,
+  `FORCE_PROMPT_CACHING_5M`, `ENABLE_PROMPT_CACHING_1H`) work here too; `promptCacheTtl`
+  in its settings files doesn't, since the extension loads none of them. Pi's cache
+  warming knows the real lifetime, so it no longer re-sends requests every few
+  minutes to keep an entry that lives for an hour.
+- **New sessions share the cached prompt.** Pi puts the working directory in
+  the middle of its system prompt, ahead of the long tool documentation, so
+  every new folder, worktree or commit paid for all of it again. What belongs to
+  one session (folder, project instructions, git status) now comes last, with a
+  cache breakpoint before it. No text is added or removed.
 - **Earlier thinking is kept.** Claude Code keeps a replayed turn's thinking
   only when the turn names its model, which Pi's replay did not. A fresh
   Claude Code process dropped all earlier thinking, while a reused one kept
@@ -120,7 +138,20 @@ On this extension's provider:
   Claude Code's tool definitions are captured, Pi sends its full tool list,
   and later tools go in as mid-conversation additions.
 
-**Results** (Haiku 5.5, Claude Code 2.1.348, small samples): after a
+**Results.** Real requests (Haiku 5.5, Claude Code 2.1.355): the first request in a
+new folder wrote about 1,025 tokens to the cache instead of 12,005 (4 folders each),
+and a follow-up after a 6-minute pause wrote 17 instead of 33,409 (3 runs each).
+Counting the higher price of one-hour writes (2x the input price instead of 1.25x),
+those requests cost 79% and 92% less input. Replaying the numbers of 153 real sessions
+(6,777 requests), requests that found their cache expired fell from 168 to 25, and
+the tokens processed again for them by 88%. All input together got only about 3%
+cheaper at API prices, since most of it is re-reading the conversation, and a session
+that finds nothing cached costs more than before. How plan limits count cached tokens
+isn't published.
+`npx tsx bench/cache.ts` shows the effect with your own setup, without sending
+anything to Anthropic.
+
+Earlier (Haiku 5.5, Claude Code 2.1.348, small samples): after a
 `tool_search` load, cache writes for that request fell from ~25.6k tokens to
 ~5.9k. Sessions that resumed a reused Claude Code process kept a matching
 prefix in 7 of 7 runs, against 1 break in 2 runs before.
@@ -136,8 +167,8 @@ and Claude Code's tools and commands are inactive (a stray call to one is
 blocked, and a `/code-review` queued just before switching models is replaced
 by a "didn't run" note). Switching to another model restores Pi's setup.
 
-The extension runs your local `claude` once per model and folder to read
-Claude Code's tool definitions, without sending that request anywhere (Claude
+The extension runs your local `claude` once per model and Claude Code version
+(again after a week) to read Claude Code's tool definitions, without sending that request anywhere (Claude
 Code talks only to a local recorder), so Pi's tool declarations carry Claude
 Code's own text and tools added mid-session keep the prompt cache. If that
 fails, the turn still runs, with Claude Code's own tool list.
@@ -278,7 +309,7 @@ Claude Code mode:
 | `PI_CLAUDE_CODE_OUTPUT_STYLE` | Start sessions with `/output-style` set (e.g. `Concise`). |
 | `PI_CLAUDE_CODE_SYSTEM_PROMPT` | `claude` (default while Claude Code mode is on) or `pi` (default when `PI_CLAUDE_CODE_TOOLS=0`). |
 | `PI_CLAUDE_CODE_DEFER_TOOLS=0` | Keep all 28 usable tools active even with codemode or `tool_search`. |
-| `PI_CLAUDE_CODE_PROMPT_CACHE=0` | Disable the on-disk prompt capture cache (`~/.cache/pi-claude-code/prompts`). |
+| `PI_CLAUDE_CODE_PROMPT_CACHE=0` | Disable the on-disk cache of Claude Code's tool definitions (`~/.cache/pi-claude-code/prompts`). |
 | `PI_CLAUDE_CODE_EFFORT_TOOL=1` | Add a `change_reasoning` tool so Claude can change its own effort (only on models with per-message effort). |
 
 Provider (unchanged from upstream):
@@ -295,6 +326,6 @@ Prompt cache:
 | Variable | Effect |
 | - | - |
 | `PI_CLAUDE_CODE_KEEP_THINKING=0` | Drop thinking from earlier turns instead of keeping it. Requests read less input, but Claude loses that reasoning. |
-| `PI_CACHE_RETENTION=long` | Pi's own setting, read as Pi's Anthropic provider reads it (a request's `cacheRetention` option wins). Every cache marker in the request gets Pi's retention: 5 minutes by default (`short`), 1 hour with `long`. Claude Code itself always asks for 1 hour. `cacheRetention: "none"` runs the turn on a one-shot Claude Code process but keeps Claude Code's cache markers on the wire (as `short`, within Anthropic's four breakpoints): stripping them would make Anthropic recompute the whole prompt on every flat-rate subscription turn. Pi's cache warming works normally: it replays the request on a one-shot process and leaves the session's warm Claude Code process alone. |
+| `PI_CACHE_RETENTION` | Pi's own setting (a request's `cacheRetention` option wins). Not needed: unset, Claude Code chooses, which is 1 hour within your plan's limits and 5 minutes in subagents or on usage credits. `long` asks for 1 hour everywhere, `short` for 5 minutes. `cacheRetention: "none"` runs the turn on a one-shot Claude Code process but keeps Claude Code's cache markers on the wire (as `short`, within Anthropic's four breakpoints): stripping them would make Anthropic recompute the whole prompt on every flat-rate subscription turn. Pi's cache warming works normally: it replays the request on a one-shot process and leaves the session's warm Claude Code process alone. |
 
 For how these features work internally, see [ARCHITECTURE.md](ARCHITECTURE.md).

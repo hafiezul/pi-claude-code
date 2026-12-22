@@ -3,10 +3,8 @@ import {
   collapseSystemMessages,
   createAssistantMessageEventStream,
   getDeclaredTools,
-  getCurrentSystemPrompt,
   getCurrentTools,
   getInitialSystemMessage,
-  getSystemMessageText,
   type AssistantMessage,
   type AssistantMessageEventStream,
   type Model,
@@ -25,6 +23,7 @@ import { settingOn } from "./env.ts";
 import { FAST_MODE_BETA, getSessionOptions } from "./claude-session-options.ts";
 import { modelRoute, supportsFastMode, supportsNativeToolChanges } from "./model-catalog.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
+import { layoutSystemPrompt } from "./system-prompt.ts";
 import {
   buildExtraBody,
   getInitialSystemMessages,
@@ -467,12 +466,7 @@ export function streamClaudeCode(
         nativeTranscript ? declaredClaudeTools.map((tool) => tool.name) : claudeTools,
       );
       const transcript = nativeTranscript ? context : collapseSystemMessages(context);
-      const initialSystem = getInitialSystemMessage(transcript.messages);
-      const systemPrompt = nativeTranscript
-        ? initialSystem
-          ? getSystemMessageText(initialSystem)
-          : ""
-        : getCurrentSystemPrompt(transcript.messages);
+      const systemPrompt = layoutSystemPrompt(getInitialSystemMessage(transcript.messages));
       const tools = getCurrentTools(transcript.messages);
       const keepThinking = settingOn(KEEP_THINKING_ENV, true);
       const frames = prepareFrames(transcript.messages, replayNames, keepThinking);
@@ -499,7 +493,8 @@ export function streamClaudeCode(
         model: modelRoute(model),
         cwd: process.cwd(),
         frames,
-        systemPrompt,
+        systemPrompt: systemPrompt.text,
+        sessionPrompt: systemPrompt.sessionPart,
         manifest: preparedTools.manifest,
         extraBody,
         claudeTools,
@@ -517,7 +512,7 @@ export function streamClaudeCode(
         // A warm process continues the session's conversation. Without caching, or for a
         // request that must not continue it (Pi's cache warming replays the last request
         // with `maxTokens: 1`), use a one-shot process and leave the warm one alone.
-        // "none" still keeps Claude Code's cache markers on the wire (relayCacheRetention).
+        // "none" still keeps Claude Code's cache markers on the wire (relayCacheControl).
         sessionId: cacheRetention === "none" || disablesContinuation(options) ? undefined : options?.sessionId,
         onEvent: (event) => translator.event(event),
       });

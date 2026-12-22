@@ -22,7 +22,7 @@ import {
   hydrateSessionOptions,
   resolveOutputStylePrompt,
 } from "./claude-session-options.ts";
-import { captureClaudeCodePrompt, claudeCodeModelId, type ClaudeCodePrompt } from "./claude-prompt.ts";
+import { claudeCodeModelId, claudeCodeTools } from "./claude-prompt.ts";
 import {
   CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS,
   CLAUDE_CODE_DEFERRED_TOOL_NAMES,
@@ -52,7 +52,7 @@ import { PROVIDER_ID, resolvedModelId, supportsEffortMessages } from "./model-ca
  * extension registers no request, header or system-prompt hooks for them.
  *
  * On `claude-code` models the extension reads Claude Code's tool definitions from
- * the user's `claude` once per model and folder (claude-prompt.ts, against a local
+ * the user's `claude` once per model and version (claude-prompt.ts, against a local
  * recorder) and re-registers Pi's tool definitions with them, so direct mode,
  * codemode `on`, and codemode `only` all see Claude Code's exact schemas and
  * descriptions, and the provider can send Pi's full tool list so tools added
@@ -298,26 +298,22 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   let gitStatusSnapshot: Promise<string | undefined> | undefined;
   let ultrathinkRestore: string | undefined;
 
-  // Claude Code's prompt and tool definitions, cached by Claude Code model id and folder.
-  let prompts = new Map<string, Promise<ClaudeCodePrompt>>();
-  const promptKey = (model: Model<Api>, cwd: string) => JSON.stringify([claudeCodeModelId(resolvedModelId(model)), cwd]);
-  const claudeCodePrompt = (model: Model<Api>, cwd: string): Promise<ClaudeCodePrompt> => {
-    const key = promptKey(model, cwd);
-    let prompt = prompts.get(key);
-    if (!prompt) {
-      prompt = captureClaudeCodePrompt({ model: claudeCodeModelId(resolvedModelId(model)), cwd }).then((captured) => {
-        // Re-register Pi's tool definitions with Claude Code's exact captured descriptions
-        // and schemas so direct mode, codemode `on`, and codemode `only` all see them.
-        registrar.applyCapturedDefinitions(captured.tools);
-        return captured;
-      });
-      prompts.set(key, prompt);
+  // Claude Code's tool definitions, once applied to Pi's tools, by Claude Code model id.
+  let definitions = new Map<string, Promise<void>>();
+  const applyClaudeCodeTools = (model: Model<Api>, cwd: string): Promise<void> => {
+    const id = claudeCodeModelId(resolvedModelId(model));
+    let applied = definitions.get(id);
+    if (!applied) {
+      // Re-register Pi's tool definitions with Claude Code's exact captured descriptions
+      // and schemas so direct mode, codemode `on`, and codemode `only` all see them.
+      applied = claudeCodeTools({ model: id, cwd }).then((tools) => registrar.applyCapturedDefinitions(tools));
+      definitions.set(id, applied);
       // A failed attempt is retried on the next turn, for example after `claude auth login`.
-      prompt.catch(() => {
-        if (prompts.get(key) === prompt) prompts.delete(key);
+      applied.catch(() => {
+        if (definitions.get(id) === applied) definitions.delete(id);
       });
     }
-    return prompt;
+    return applied;
   };
 
   const wanted = (ctx: ExtensionContext) => modeEnabled && isClaudeModel(ctx.model);
@@ -381,7 +377,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     // Start reading Claude Code's prompt & tool definitions now, so the first turn doesn't wait for it.
     // They let the provider send Pi's full tool list, so tools added later (tool_search,
     // MCP servers) keep the prompt cache (see stream.ts).
-    if (want && model) claudeCodePrompt(model, ctx.cwd).catch(() => undefined);
+    if (want && model) applyClaudeCodeTools(model, ctx.cwd).catch(() => undefined);
   };
 
   // Once per process, and not in subagents: they inherit the variable but have no UI.
@@ -398,7 +394,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     loadedFolders = new Set();
     loadedRules = new Set();
     gitStatusSnapshot = undefined;
-    prompts = new Map();
+    definitions = new Map();
     sync(ctx);
     noticeRemovedAdvisor(ctx);
   });
@@ -425,7 +421,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     if (!wanted(ctx) || !ctx.model) return { action: "continue" as const };
     // Best-effort: declarations then carry Claude Code's definitions, and later tool
     // additions keep the prompt cache. Without it the provider keeps Claude Code's own list.
-    await claudeCodePrompt(ctx.model, ctx.cwd).catch(() => undefined);
+    await applyClaudeCodeTools(ctx.model, ctx.cwd).catch(() => undefined);
     return { action: "continue" as const };
   });
 
@@ -435,7 +431,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     // notifications, programmatic sends): wait for the in-flight/disk-cached capture
     // so Turn 1 starts with Claude Code's real definitions and keeps the prompt cache.
     if (state.on && ctx.model) {
-      await claudeCodePrompt(ctx.model, ctx.cwd).catch(() => undefined);
+      await applyClaudeCodeTools(ctx.model, ctx.cwd).catch(() => undefined);
     }
     const options = event.systemPromptOptions;
     // Keep Pi's loaded skills available for the Skill tool.
