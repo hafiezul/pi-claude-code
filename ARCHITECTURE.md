@@ -14,8 +14,9 @@ message format.
 Everything the extension adds applies to that provider only: it registers no
 request, header, system-prompt or cache-warming hooks, so every other
 provider, Claude models included, stays on normal Pi. (Its one `context` hook
-only replaces its own queued `/code-review` prompt with a "didn't run" note if
-that turn lands on another provider; see
+only rewrites its own commands: on this provider to what Claude Code sends, without
+the `<skill>` block Pi shows them in, and a queued `/code-review` whose turn lands
+on another provider to a "didn't run" note; see
 [Claude Code's commands](#claude-codes-commands).)
 
 Pi remains responsible for conversation history, approvals, compaction, and tool
@@ -208,7 +209,7 @@ current tool state and may lose prompt-cache reuse.
 ## Claude Code mode
 
 `src/claude-mode.ts` swaps Pi's tools for Pi-side versions of Claude Code's
-29 built-in tools (`src/claude-tools/`) while a model from this extension's
+32 built-in tools (`src/claude-tools/`) while a model from this extension's
 `claude-code` provider is selected (`isClaudeModel` checks
 `model.provider === "claude-code"` and nothing else). Claude models on every
 other provider or API (`anthropic-messages`, `bedrock-converse-stream`,
@@ -225,7 +226,7 @@ stray call to one of these tools there is blocked.
   (fallback or captured, ignoring text codemode appends).
 - One file per area: `core.ts` (Read, Edit, Write, Bash), `search.ts`,
   `notebook.ts`, `skill.ts`, `web.ts`, `tasks.ts`, `monitor.ts`,
-  `schedule.ts`, `worktree.ts`, `agents.ts`, `misc.ts`.
+  `schedule.ts`, `worktree.ts`, `agents.ts`, `plan.ts`, `misc.ts`.
 - `state.ts` keeps per-session state, keyed by session id: which files were
   read (path, mtime, size) for the Read-before-Edit rule, the shell's working
   directory, background tasks and their output files under
@@ -267,6 +268,71 @@ summarizes the page with a Haiku from the session's provider, or the session's
 model; it never picks another provider's model. `Agent`'s `resolveAgentModel`
 resolves `model` aliases the same way, within the session's provider.
 
+### Subagents and background work
+
+Claude Code runs subagents inside its own process. Here each is a `pi --mode json -p`,
+so `subagent-env.ts` passes on what Claude Code keeps in memory: how deep it is
+(`PI_CLAUDE_CODE_SUBAGENT_DEPTH`), whether its parent waits
+(`..._SUBAGENT_BACKGROUND`), and the file its messages arrive in
+(`..._SUBAGENT_INBOX`). `withheldTools` derives the tools it doesn't get from the
+first two.
+
+- **Waiting (`background.ts`).** Pi's print and JSON modes dispose the session once
+  its run settles, which stops all background work. An `agent_before_settle`
+  handler, which Pi awaits, holds the run open instead; a notification sent
+  meanwhile is queued as steering, so Pi continues the run with it. Cron jobs and
+  wakeups fire during that wait (`sessionIdle`), although Pi doesn't count as idle.
+  Subagents are JSON runs, so nested ones are waited for by the same code. In Pi's
+  terminal and RPC mode the session lives on and a notification starts a turn.
+- **Interim reports.** A background subagent that answers while only its own commands
+  run on appends a `claude-code-subagent-interim` entry before it waits. The parent
+  reads it from the JSON output and notifies Claude at once, then again if another
+  answer follows.
+- **Outcome.** Pi's JSON mode exits with 0 after a failed request, so `runPiSubagent`
+  goes by the last assistant message's stop reason.
+- **Stopping** sends SIGTERM to the subagent, whose Pi disposes its session and so
+  stops its own children, which are in process groups of their own. SIGKILL follows
+  after five seconds; sent first, it would orphan them.
+- **Limits.** The Agent tool registers a subagent before it awaits anything, since
+  calls in one message run at the same time and each must count.
+- **Reports** go through `scanSubagentReport`, Claude Code's documented scan for text
+  that imitates its own output.
+- **Plan mode (`plan.ts`)** takes Claude Code's instructions from a capture run with
+  `--permission-mode plan`, plan file path included. `guardPlanMode`, called from the
+  `tool_call` hook, asks the user before another file is edited. The three tools are
+  registered as hidden unless `ctx.hasUI`, and never offered to subagents. A capture
+  holds their definitions because it passes `--permission-prompt-tool stdio`.
+
+### Workflows
+
+`workflow-script.ts` reads and runs a script, `workflow.ts` does what its calls ask for.
+
+- **Availability.** Claude Code decides: captures get the user's `enableWorkflows`,
+  `disableWorkflows` and `workflowSizeGuideline` (`workflow-settings.ts`, part of the cache
+  key), and `Workflow` is registered as hidden unless the captured tools include it.
+- **Checking.** `meta` is read by a small literal parser, never evaluated. Node's own parser
+  finds syntax errors; `export` is blanked out, so lines and columns stay those of the file.
+- **Running.** The body runs in a `vm` context inside a worker thread: a loop that never
+  yields can't block Pi, and stopping a run ends the worker. The context has no Node
+  globals, `eval` is off, and values cross as JSON. That keeps scripts repeatable; it is no
+  security boundary, which Claude's Bash tool wouldn't respect anyway.
+- **Agents** go through `runPiSubagent`. With a `schema` the child gets a
+  `StructuredOutput` tool (`structured-output.ts`): schema and answer pass through files, an
+  accepted call ends the run, and a child about to end without one is reminded once.
+  Agents with the same model, effort, type and schema wait for the first one's answer to
+  begin, so they read its prompt cache instead of each paying for it.
+- **Resuming.** Each call is known by its place in the script's structure (which
+  `pipeline()` item, which stage), carried by `AsyncLocalStorage`, because the order in
+  which stages finish differs from run to run. `journal.jsonl` holds the results.
+
+### Files Claude has seen
+
+`file-state.ts` keeps, for each file, its content hash and which lines Claude has seen,
+from Read, Write and simple commands such as `cat` and `head`. Edit and Write follow Claude
+Code's rules with it: up to Opus 4.6, Sonnet 4.5 and Haiku 4.5 a file must be read first;
+newer models may edit one unread and are shown the lines around the edit. A file changed
+since it was read can still be edited where the text matches, but not overwritten.
+
 ### Prompt capture
 
 `src/claude-prompt.ts` reads Claude Code's system prompt and tool definitions
@@ -280,7 +346,7 @@ from the local `claude` for `claude-code` models:
 - `parseCapturedRequest` keeps the system blocks except the billing header,
   cuts the main prompt at a random marker passed with
   `--append-system-prompt-file`, drops `<total_tokens>`, keeps the
-  `# Environment` system message and the tool definitions (all 29 names go
+  `# Environment` system message and the tool definitions (all names go
   in `--tools`; only `Read`, `Edit`, `Write` and `Bash` are required). The user
   message, whose reminders carry the account's e-mail, is never read.
 - `claudeCodeTools` returns only the tool definitions, from an on-disk cache under
@@ -317,7 +383,7 @@ When the current tools include them, the provider:
 - while the request keeps Claude Code's tool list (before the capture, see
   the next item), adds the ones Claude Code leaves out of its request
   (`Monitor`, `PushNotification` and `DesignSync` under
-  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`; `Workflow` always) in the relay,
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`; `Workflow` unless it is turned on) in the relay,
   from Pi's definitions, at their sorted place (`addMissingClaudeTools`), so
   the list is the same every turn and the cache holds. Pi's full list already
   has them;
@@ -376,7 +442,8 @@ and nothing is renamed in the relay.
   `--exclude-tools`, persists each subagent in a temporary Pi session JSONL
   file so `SendMessage` resumes structured history, and forks the parent
   branch (stripping any in-flight unanswered `toolCall`) for
-  `subagent_type: "fork"`.
+  `subagent_type: "fork"`. See
+  [Subagents and background work](#subagents-and-background-work).
 
 ### Claude Code's commands
 
@@ -411,6 +478,15 @@ and for code-review the level and flags, so nothing is bundled:
   Claude Code sends an unknown command as the typed text, which counts as a
   failure. When one of a command's `!` lines fails (security-review's
   `git log origin/HEAD...` without an origin), the error names that line.
+- The capture runs with `--effort` set to Pi's level, since code-review's prompt
+  depends on it. The recorded request says which effort Claude Code would use (the
+  typed level, if any), and the review runs at that one. `review-arguments.ts` keeps
+  the last level and limit the user typed, in Pi's agent folder.
+- `/code-review ultra` is refused before anything runs: `claude -p` would launch the
+  cloud review and exit without its findings.
+- `/debug` turns on `debug-log.ts`, this extension's log of the Pi session, and
+  `debugPromptForPi` points Claude Code's prompt at it. The prompt names the log of the
+  process that expanded it, which holds nothing of the session.
 - Code-review runs as a subagent inside Claude Code, and so it does here
   (`src/claude-code-review.ts`): `runReviewSubagent` gives the expanded prompt
   to a Pi subagent (`runPiSubagent`, as the `Agent` tool uses) on the session's
@@ -422,8 +498,12 @@ and for code-review the level and flags, so nothing is bundled:
   therefore replays the command through `replayClaudeCodeRequest`: the
   recorder answers the review request with the subagent's text (streamed or
   not, as asked) and every other request with 400, and the result event is
-  what the user sees. If that fails, the raw text is shown. On this extension's
-  provider, with the `Skill` tool active, the typed command is a turn of its
+  what the user sees. If that fails, the raw text is shown, and print mode always
+  shows it, as `claude -p` does. In Pi's terminal the typed command starts the review
+  in the background (`startBackgroundReview`), with the hidden message Claude Code
+  keeps of such a command, and its raw findings arrive as a notification. In other
+  hosts, or while a review runs there already, on this extension's
+  provider with the `Skill` tool active, the typed command is a turn of its
   own, so hosts show the review as work and its findings as a normal reply
   (a custom message shows as a notice: Pi's terminal boxed, T3 Code collapsed;
   work done before a turn shows nowhere). The command sends a hidden
@@ -447,14 +527,23 @@ and for code-review the level and flags, so nothing is bundled:
   `Skill "code-review" completed (forked execution).\n\nResult:\n` and the raw
   answer, and `forkedSkillResult` returns the same.
 - The command sends the text as a user message inside a `<skill>` block, which
-  Pi shows collapsed, as it does for `/skill:name`. The `Skill` tool delivers
-  it as a skill-instructions message, as for other skills. Claude chooses the
-  `Skill` tool's arguments and a command's `!` lines may use them, so
-  `skillArguments` lets through only code-review's level, `--fix`,
-  `--max-findings` with a count, and a target that can't read as an option.
-  `ultra` (a review in Anthropic's cloud) and `--comment` (posting on the pull
-  request) are left for the user to type. Commands refuse outside Claude Code
-  mode, since the prompts call Claude Code's tools by name.
+  Pi shows collapsed, as it does for `/skill:name`; the `context` hook takes the
+  block off again before the request.
+- For the `Skill` tool, `launchClaudeCodeSkill` has Claude Code load the skill itself:
+  the recorder answers its first request with a `Skill` call, and the next request holds
+  the tool result and the instructions, or Claude Code's refusal. That differs from a
+  typed command's text, and follows the version's own rules on what Claude may start.
+  `USER_ONLY_SKILLS` answers for the known ones without starting Claude Code. The
+  instructions go in as a skill-instructions message, as for other skills. Claude
+  chooses the arguments and a command's `!` lines may use them, so `skillArguments`
+  lets through only what can't read as an option or a shell expansion, and leaves
+  `--comment` (posting on the pull request) to the user. Commands refuse outside Claude
+  Code mode, since the prompts call Claude Code's tools by name.
+- `scheduled-prompt.ts` expands what a cron job or wakeup holds when it fires, so
+  `/loop check it` enters the loop again. Commands Claude may not start, and unknown
+  ones, stay text. The autonomous loop's instructions come from an expanded bare
+  `/loop` (which includes `loop.md`): in full the first time and after a compaction or
+  an edit, else as a short reminder.
 - A typed command expands in the active primary folder (the worktree after
   EnterWorktree), as the `Skill` tool does. It doesn't use the running turn's
   abort signal, so stopping that turn doesn't drop it; in Pi's terminal it
@@ -482,5 +571,10 @@ Anthropic, and none is part of the published package.
   the requests to the local model and refuses any other request to Anthropic. It
   reports to the benchmark when it loads, and without that report no prompt is run:
   the standalone `pi` binary would ignore the preload and send real requests.
+
+- `npx tsx bench/parity.ts` answers `claude -p` and `pi -p` with the same scripted
+  model and compares what each tells Claude, the effort it asks for and what it prints:
+  subagents, background work, skills and typed commands. Run it after a Claude Code
+  update. `BENCH_ROOT` set to an older checkout shows what changed.
 
 `BENCH_ROOT=/path/to/checkout` runs any of them against another checkout.

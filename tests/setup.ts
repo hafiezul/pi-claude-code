@@ -16,4 +16,12 @@ for (const name of Object.keys(process.env)) {
 // Captures of the tests' fake `claude` don't belong in the developer's own cache.
 const cache = mkdtempSync(join(tmpdir(), "pi-claude-code-test-cache-"));
 process.env.XDG_CACHE_HOME = cache;
-process.on("exit", () => rmSync(cache, { recursive: true, force: true }));
+// Nor do the choices /code-review remembers belong in their Pi folder, or their own Claude Code
+// rules, agents and settings in the tests.
+const home = mkdtempSync(join(tmpdir(), "pi-claude-code-test-home-"));
+process.env.PI_CODING_AGENT_DIR = join(home, "agent");
+process.env.CLAUDE_CONFIG_DIR = join(home, "claude");
+process.on("exit", () => {
+  rmSync(cache, { recursive: true, force: true });
+  rmSync(home, { recursive: true, force: true });
+});

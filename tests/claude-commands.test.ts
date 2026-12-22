@@ -14,6 +14,7 @@ import {
   skillArguments,
 } from "../src/claude-commands.ts";
 import { formatCodeReview, setReviewSubagentRunner, type ReviewSubagentInput } from "../src/claude-code-review.ts";
+import { NO_SUBAGENT_OUTPUT } from "../src/claude-tools/agents.ts";
 import { claudeSkillTool } from "../src/claude-tools/skill.ts";
 import { queueCommand, queuedCommandCall, takeCommandTurn, withUnrunCommands } from "../src/command-reply.ts";
 import { bindToolRuntime, disposeSessionState, getSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "../src/claude-tools/state.ts";
@@ -149,7 +150,8 @@ test("lets Claude start code-review with its level, flags and a target, and the 
   // Free-text skills (/loop, /batch, /debug) accept prompts and reject shell-expansion syntax.
   assert.deepEqual(skillArguments("loop", "5m   check CI"), { args: "5m check CI" });
   assert.match(skillArguments("loop", "5m !`id`").error ?? "", /shell-expansion/u);
-  assert.match(skillArguments("claude-api", "extra").error ?? "", /takes no arguments/u);
+  assert.deepEqual(skillArguments("claude-api", "migrate"), { args: "migrate" });
+  assert.match(skillArguments("fewer-permission-prompts", "extra").error ?? "", /takes no arguments/u);
 });
 
 async function fakeClaude(
@@ -194,6 +196,19 @@ const body = {
 };
 const response = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {method: "POST", body: JSON.stringify(body)});
 if (!response.ok) process.exit(response.status === 400 ? 1 : 2);
+if (args[args.indexOf("--max-turns") + 1] === "2") {
+  // Asked to call the Skill tool: Claude Code answers it in the next request.
+  const {id, input} = (await response.json()).content[0];
+  const refused = input.skill === "schedule";
+  const content = [
+    {type: "tool_result", tool_use_id: id, is_error: refused, content: refused ? "<tool_use_error>Skill schedule cannot be used</tool_use_error>" : "Launching skill: " + input.skill},
+    {type: "text", text: "<system-reminder>The user's email address is x@y.z</system-reminder>"},
+    ...(refused ? [] : [{type: "text", text: "Loaded " + input.skill + (input.args ? " " + input.args : "")}]),
+  ];
+  const next = {...body, messages: [...body.messages, {role: "assistant", content: [{type: "tool_use", id, name: "Skill", input}]}, {role: "user", content}]};
+  await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {method: "POST", body: JSON.stringify(next)});
+  process.exit(1);
+}
 // Replayed: read the streamed answer and print it the way \`claude -p --output-format stream-json\` ends.
 let answer = "";
 for (const line of (await response.text()).split("\\n")) {
@@ -397,7 +412,7 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
   await commands.get("code-review").handler("", otherCtx);
   assert.equal(posted.length, 1);
   assert.deepEqual(notes.at(-1), ["/code-review's subagent failed: Subagent failed (exit 1): no model", "error"]);
-  setReviewSubagentRunner(async () => ({ report: "(no output)", exitCode: 0 }));
+  setReviewSubagentRunner(async () => ({ report: NO_SUBAGENT_OUTPUT, exitCode: 0 }));
   await commands.get("code-review").handler("", otherCtx);
   assert.equal(posted.length, 1);
   assert.deepEqual(notes.at(-1), ["/code-review's subagent finished without an answer", "error"]);
@@ -541,14 +556,22 @@ test("the Skill tool loads Claude Code's built-in commands", async (t) => {
   const result = await claudeSkillTool.execute("1", { skill: "security-review" }, undefined, undefined, ctx);
   assert.equal((result.content[0] as { text: string }).text, "Launching skill: security-review");
   assert.equal(sent[0].m.customType, SKILL_INSTRUCTIONS_MESSAGE);
-  assert.equal(sent[0].m.content, "<command-name>/security-review</command-name>\nExpanded /security-review");
+  assert.equal(sent[0].m.content, "Loaded security-review", "what Claude Code tells Claude, without its reminders");
   await assert.rejects(claudeSkillTool.execute("2", { skill: "nonexistent-builtin" }, undefined, undefined, ctx), /Unknown skill/u);
   // Built-in skills advertised by Claude Code (loop, claude-api, doctor, ...) and aliases expand too.
   const loopRes = await claudeSkillTool.execute("2b", { skill: "proactive", args: "5m check tests" }, undefined, undefined, ctx);
-  assert.equal((loopRes.content[0] as { text: string }).text, "Launching skill: loop");
-  assert.equal(sent.at(-1).m.content, "<command-name>/loop</command-name>\nExpanded /loop 5m check tests");
+  assert.equal((loopRes.content[0] as { text: string }).text, "Launching skill: proactive");
+  assert.equal(sent.at(-1).m.content, "Loaded proactive 5m check tests");
   const apiRes = await claudeSkillTool.execute("2c", { skill: "claude-api" }, undefined, undefined, ctx);
   assert.equal((apiRes.content[0] as { text: string }).text, "Launching skill: claude-api");
+  // What only the user may start is refused in Claude Code's words, whether this extension knows of it or Claude Code says so.
+  for (const skill of ["verify", "batch", "debug", "run-skill-generator", "doctor", "checkup"]) {
+    await assert.rejects(
+      claudeSkillTool.execute("2d", { skill, args: "x" }, undefined, undefined, ctx),
+      new RegExp(`^Error: <tool_use_error>Skill ${skill} cannot be used with Skill tool due to disable-model-invocation\\. Ask the user to run /${skill} themselves`, "u"),
+    );
+  }
+  await assert.rejects(claudeSkillTool.execute("2e", { skill: "schedule" }, undefined, undefined, ctx), /^Error: <tool_use_error>Skill schedule cannot be used<\/tool_use_error>$/u);
   // Claude's arguments are checked before they reach Claude Code.
   await assert.rejects(
     claudeSkillTool.execute("3", { skill: "/code-review", args: "high --output=/tmp/x" }, undefined, undefined, ctx),

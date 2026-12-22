@@ -22,6 +22,7 @@ import {
   type ClaudeCodeToolName,
 } from "./claude-tools/names.ts";
 import { claudeConfigDir } from "./claude-md.ts";
+import { workflowSettings } from "./workflow-settings.ts";
 import { envFlagEnabled } from "./env.ts";
 
 /**
@@ -147,6 +148,8 @@ export const PROMPT_CACHE_ENV = "PI_CLAUDE_CODE_PROMPT_CACHE";
 export interface CaptureInput {
   /** Claude Code model id; Claude Code's default model when left out. */
   model?: string;
+  /** Effort level; Claude Code's default when left out. Some commands' prompts depend on it. */
+  effort?: string;
   cwd: string;
   env?: Record<string, string | undefined>;
   signal?: AbortSignal;
@@ -154,10 +157,19 @@ export interface CaptureInput {
 }
 
 /** Claude Code's command line for a run against the local recorder. */
-function recorderArgs(input: { model?: string; extraArgs: string[]; settingsPath: string; prompt: string }): string[] {
+function recorderArgs(input: {
+  model?: string;
+  effort?: string;
+  extraArgs: string[];
+  settingsPath: string;
+  prompt: string;
+  permissionMode?: string;
+  maxTurns?: number;
+}): string[] {
   return [
     "-p",
     ...(input.model ? ["--model", input.model] : []),
+    ...(input.effort ? ["--effort", input.effort] : []),
     "--tools",
     CLAUDE_CODE_ACTIVE_TOOL_NAMES.join(","),
     ...input.extraArgs,
@@ -167,30 +179,38 @@ function recorderArgs(input: { model?: string; extraArgs: string[]; settingsPath
     "",
     "--strict-mcp-config",
     "--max-turns",
-    "1",
+    String(input.maxTurns ?? 1),
     "--permission-mode",
-    "dontAsk",
+    input.permissionMode ?? "dontAsk",
     "--no-session-persistence",
     input.prompt,
   ];
 }
 
-/** A model's whole answer of `text`, streamed when the request asked for a stream. */
-function answerWith(response: http.ServerResponse, payload: Record<string, unknown>, text: string): void {
+/** What the recorder answers a request with, as the model's whole answer. */
+export type RecorderAnswer = { type: "text"; text: string } | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> };
+
+/** Answer a request with one block, streamed when the request asked for a stream. */
+function answerWith(response: http.ServerResponse, payload: Record<string, unknown>, block: RecorderAnswer): void {
   const model = typeof payload.model === "string" ? payload.model : "claude";
   const usage = { input_tokens: 0, output_tokens: 0 };
   const message = { id: `msg_pi_${randomBytes(8).toString("hex")}`, type: "message", role: "assistant", model };
+  const stop_reason = block.type === "text" ? "end_turn" : "tool_use";
   if (payload.stream !== true) {
-    const body = Buffer.from(JSON.stringify({ ...message, content: [{ type: "text", text }], stop_reason: "end_turn", stop_sequence: null, usage }));
+    const body = Buffer.from(JSON.stringify({ ...message, content: [block], stop_reason, stop_sequence: null, usage }));
     response.writeHead(200, { "content-type": "application/json", "content-length": body.length }).end(body);
     return;
   }
+  const [start, delta] =
+    block.type === "text"
+      ? [{ type: "text", text: "" }, { type: "text_delta", text: block.text }]
+      : [{ ...block, input: {} }, { type: "input_json_delta", partial_json: JSON.stringify(block.input) }];
   const events: Array<[string, unknown]> = [
     ["message_start", { type: "message_start", message: { ...message, content: [], stop_reason: null, stop_sequence: null, usage } }],
-    ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }],
-    ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }],
+    ["content_block_start", { type: "content_block_start", index: 0, content_block: start }],
+    ["content_block_delta", { type: "content_block_delta", index: 0, delta }],
     ["content_block_stop", { type: "content_block_stop", index: 0 }],
-    ["message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 0 } }],
+    ["message_delta", { type: "message_delta", delta: { stop_reason, stop_sequence: null }, usage: { output_tokens: 0 } }],
     ["message_stop", { type: "message_stop" }],
   ];
   response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
@@ -223,7 +243,7 @@ export async function replayClaudeCodeRequest(
 
   try {
     const settingsPath = join(root, "settings.json");
-    await writeFile(settingsPath, JSON.stringify(input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES])), "utf8");
+    await writeFile(settingsPath, JSON.stringify({ ...(input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES])), ...workflowSettings(input.cwd ?? process.cwd()) }), "utf8");
 
     let answered = false;
     server = http.createServer((request, response) => {
@@ -243,7 +263,7 @@ export async function replayClaudeCodeRequest(
         }
         if (!answered && isRecord(payload) && input.accept(payload)) {
           answered = true;
-          answerWith(response, payload, input.reply);
+          answerWith(response, payload, { type: "text", text: input.reply });
           return;
         }
         response.writeHead(400, { "content-type": "application/json", "content-length": CAPTURE_REJECTION.length }).end(CAPTURE_REJECTION);
@@ -257,7 +277,7 @@ export async function replayClaudeCodeRequest(
 
     const env = { ...captureEnvironment(input.env), ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}${prefix}` };
     // Claude Code formats code-review's findings in its stream-json result; its plain json result keeps the raw text.
-    const args = recorderArgs({ model: input.model, extraArgs: ["--output-format", "stream-json", "--verbose"], settingsPath, prompt: input.prompt });
+    const args = recorderArgs({ model: input.model, effort: input.effort, extraArgs: ["--output-format", "stream-json", "--verbose"], settingsPath, prompt: input.prompt });
     child = spawnCommand(command, args, {
       cwd: input.cwd,
       env,
@@ -328,8 +348,10 @@ export async function replayClaudeCodeRequest(
 /**
  * Run Claude Code once with `prompt` against a local server that records its
  * requests and answers each with an error, and return what `parse` reads from
- * the first request it accepts (Claude Code may retry in another shape). Nothing
- * reaches Anthropic. `what` names the result in error messages.
+ * the first request it accepts (Claude Code may retry in another shape). With
+ * `answer`, the first request it takes gets that as the model's answer instead, so
+ * `parse` can read what Claude Code makes of it. Nothing reaches Anthropic. `what`
+ * names the result in error messages.
  */
 export async function captureClaudeCodeRequest<T>(
   input: CaptureInput & {
@@ -340,6 +362,8 @@ export async function captureClaudeCodeRequest<T>(
     args?: (root: string) => Promise<string[]>;
     /** Claude Code settings; by default every Claude Code tool call is denied. */
     settings?: Record<string, unknown>;
+    permissionMode?: string;
+    answer?: (payload: Record<string, unknown>) => RecorderAnswer | undefined;
   },
 ): Promise<T> {
   const command = await readyClaudeCommand({ ...process.env, ...input.env }, input.signal);
@@ -354,13 +378,14 @@ export async function captureClaudeCodeRequest<T>(
   try {
     const settingsPath = join(root, "settings.json");
     // Claude Code gets no answer, so it never calls a tool; the deny rules hold anyway.
-    const settings = input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES]);
+    const settings = { ...(input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES])), ...workflowSettings(input.cwd ?? process.cwd()) };
     await writeFile(settingsPath, JSON.stringify(settings), "utf8");
     const extraArgs = (await input.args?.(root)) ?? [];
 
     let resolveCapture!: (value: T) => void;
     let lastError: unknown;
     const captured = new Promise<T>((resolve) => (resolveCapture = resolve));
+    let answered = false;
     server = http.createServer((request, response) => {
       const url = new URL(request.url ?? "/", "http://127.0.0.1");
       if (request.method !== "POST" || url.pathname !== `${prefix}/v1/messages` || request.headers.origin) {
@@ -370,12 +395,25 @@ export async function captureClaudeCodeRequest<T>(
       const chunks: Buffer[] = [];
       request.on("data", (chunk: Buffer) => chunks.push(chunk));
       request.on("end", () => {
+        let payload: unknown;
+        try {
+          payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        } catch (error) {
+          lastError = error;
+        }
+        const answer = !answered && isRecord(payload) ? input.answer?.(payload) : undefined;
+        if (answer) {
+          answered = true;
+          answerWith(response, payload as Record<string, unknown>, answer);
+          return;
+        }
         response
           .writeHead(400, { "content-type": "application/json", "content-length": CAPTURE_REJECTION.length })
           .end(CAPTURE_REJECTION);
+        if (payload === undefined) return;
         // Claude Code may retry in another shape after the error; the first full request wins.
         try {
-          resolveCapture(input.parse(JSON.parse(Buffer.concat(chunks).toString("utf8"))));
+          resolveCapture(input.parse(payload));
         } catch (error) {
           lastError = error;
         }
@@ -388,7 +426,16 @@ export async function captureClaudeCodeRequest<T>(
     const { port } = server.address() as AddressInfo;
 
     const env = { ...captureEnvironment(input.env), ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}${prefix}` };
-    const args = recorderArgs({ model: input.model, extraArgs, settingsPath, prompt: input.prompt });
+    const args = recorderArgs({
+      model: input.model,
+      effort: input.effort,
+      extraArgs,
+      settingsPath,
+      prompt: input.prompt,
+      permissionMode: input.permissionMode,
+      // The turn after the answer is the one to read.
+      maxTurns: input.answer ? 2 : 1,
+    });
     child = spawnCommand(command, args, {
       // Claude Code's environment note names its working directory.
       cwd: input.cwd,
@@ -450,7 +497,8 @@ export async function captureClaudeCodePrompt(input: CaptureInput & { model: str
     args: async (root) => {
       const appendPath = join(root, "append.md");
       await writeFile(appendPath, marker, "utf8");
-      return ["--append-system-prompt-file", appendPath];
+      // Claude Code leaves out the tools that ask the user something unless something can answer.
+      return ["--append-system-prompt-file", appendPath, "--permission-prompt-tool", "stdio"];
     },
   });
 }
@@ -495,7 +543,7 @@ function toolTextSettings(env: Record<string, string | undefined>): Array<[strin
  * date: those only appear in Claude Code's prompt, never in its tool definitions.
  */
 async function toolsCacheFile(
-  input: { model: string; cacheDir?: string; signal?: AbortSignal },
+  input: { model: string; cwd?: string; cacheDir?: string; signal?: AbortSignal },
   env: Record<string, string | undefined>,
 ): Promise<{ dir: string; name: string } | undefined> {
   if (!promptCacheEnabled(env)) return undefined;
@@ -514,6 +562,7 @@ async function toolsCacheFile(
       CLAUDE_CODE_ACTIVE_TOOL_NAMES,
       toolTextSettings(env),
       claudeConfigDir(env),
+      workflowSettings(input.cwd ?? process.cwd()),
       await claudeAccount(env, input.signal),
     ];
     const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");

@@ -1,8 +1,10 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerClaudeCodeCommands } from "./claude-commands.ts";
 import { isClaudeModel, registerClaudeCodeMode } from "./claude-mode.ts";
+import { registerDebugLog } from "./debug-log.ts";
 import { registerClaudeSessionCommands } from "./claude-session-options.ts";
 import { isKnownClaudeCodeToolName } from "./claude-tools/names.ts";
+import { registerWorkflowsCommand } from "./claude-tools/workflow.ts";
 import { claudeCodeEnv } from "./env.ts";
 import { createClaudeCodeProvider } from "./provider.ts";
 import { formatSelfCheck, runSelfCheck } from "./self-check.ts";
@@ -11,10 +13,12 @@ import { formatSelfCheck, runSelfCheck } from "./self-check.ts";
  * The extension only serves its own `claude-code` provider (the user's Claude Code
  * subscription). It registers no request, header, system-prompt or cache-warming hooks,
  * so other providers stay on normal Pi. (Its one `context` hook only rewrites its own
- * queued /code-review prompt if that turn lands on another provider; see claude-commands.ts.)
+ * commands: as Claude Code sends them on this provider, and a queued /code-review as not
+ * run if that turn lands on another one; see claude-commands.ts.)
  */
 export default function claudeCodeExtension(pi: ExtensionAPI): void {
   pi.registerProvider(createClaudeCodeProvider());
+  registerDebugLog(pi);
   registerClaudeCodeMode(pi);
 
   const modeOn = (ctx: { model?: Parameters<typeof isClaudeModel>[0] }) =>
@@ -22,6 +26,7 @@ export default function claudeCodeExtension(pi: ExtensionAPI): void {
   // Claude Code's prompts call its tools by name, so they run only in Claude Code mode.
   registerClaudeCodeCommands(pi, modeOn);
   registerClaudeSessionCommands(pi, modeOn);
+  registerWorkflowsCommand(pi);
 
   pi.registerCommand("claude-code-status", {
     description: "Check that Claude Code and this extension are set up and working",

@@ -6,12 +6,14 @@ import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   createBashToolDefinition,
+  createLocalBashOperations,
   createReadToolDefinition,
   defineTool,
   getShellConfig,
   resizeImage,
   withFileMutationQueue,
   type AgentToolResult,
+  type BashOperations,
   type ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -27,14 +29,30 @@ import {
   getSessionState,
   isPathWithin,
 } from "./state.ts";
+import {
+  changedSince,
+  editSurroundings,
+  fileRecord,
+  followOwnFiles,
+  hasSeen,
+  MODIFIED_SINCE_READ,
+  mustReadFirst,
+  NOT_READ,
+  recordFileState,
+  replaceAt,
+  shiftSeen,
+  viewedFile,
+} from "./file-state.ts";
+import { backgroundTasksDisabled, isForegroundSubagent } from "./subagent-env.ts";
 
 const execFileAsync = promisify(execFile);
 
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]);
-const MAX_LINE_CHARS = 2_000;
 const READ_MAX_FILE_BYTES = 256 * 1024;
-/** ~25,000 tokens (~4 bytes/token) default Read response budget, matching Claude Code. */
-const READ_DEFAULT_MAX_BYTES = 100_000;
+/** What a Read may return unless Claude asks for more, in tokens of about 4 characters. */
+const READ_MAX_TOKENS = 25_000;
+/** A page stays this far below the limit, since the token count is an estimate. */
+const READ_PAGE_SHARE = 0.85;
 const PDF_MAX_PAGES_PER_REQUEST = 20;
 const PDF_DEFAULT_MAX_PAGES = 10;
 const BASH_DEFAULT_TIMEOUT_MS = 120_000;
@@ -60,39 +78,61 @@ export interface NumberedText {
  * Format file text with `cat -n` style line numbers (`<n>\t<line>`), starting at
  * line 1, as Claude Code's Read tool description says its output looks.
  */
-export function numberLines(
-  content: string,
-  options: { offset?: number; limit?: number; allowLarge?: boolean } = {},
-): NumberedText {
+export function numberLines(content: string, options: { offset?: number; limit?: number } = {}): NumberedText {
   const lines = content.split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
   const totalLines = lines.length;
   const firstLine = Math.max(1, Math.floor(options.offset ?? 1));
   if (firstLine > totalLines) {
     throw new Error(`offset ${options.offset} is past the end of the file, which has ${totalLines} lines`);
   }
-  const maxLines = options.limit !== undefined ? Math.max(1, Math.floor(options.limit)) : Infinity;
-  const maxBytes = options.allowLarge ? Infinity : READ_DEFAULT_MAX_BYTES;
-
-  const output: string[] = [];
-  let bytes = 0;
-  let lineNumber = firstLine;
-  for (; lineNumber <= totalLines && output.length < maxLines; lineNumber++) {
-    let line = lines[lineNumber - 1]!;
-    if (!options.allowLarge && line.length > MAX_LINE_CHARS) {
-      line = `${line.slice(0, MAX_LINE_CHARS)}… [line cut at ${MAX_LINE_CHARS} characters]`;
-    }
-    const entry = `${lineNumber}\t${line}`;
-    const size = Buffer.byteLength(entry, "utf8") + 1;
-    if (output.length > 0 && bytes + size > maxBytes) break;
-    output.push(entry);
-    bytes += size;
-  }
-  const lastLine = lineNumber - 1;
-  let text = output.join("\n");
-  if (lastLine < totalLines) {
-    text += `\n\n[Showed lines ${firstLine}-${lastLine} of ${totalLines}. Use offset=${lastLine + 1} to read more.]`;
-  }
+  const lastLine = options.limit === undefined ? totalLines : Math.min(totalLines, firstLine + Math.max(1, Math.floor(options.limit)) - 1);
+  const text = lines
+    .slice(firstLine - 1, lastLine)
+    .map((line, index) => `${firstLine + index}\t${line}`)
+    .join("\n");
   return { text, firstLine, lastLine, totalLines };
+}
+
+const READ_ANYWAY =
+  "To read it anyway, up to what still fits in your context, call Read again with allow_large: true — only if you genuinely need all of it or the user asked for the whole file.";
+
+/**
+ * A file's text within Read's limit: without a range a longer file comes as its first page, and
+ * a range that is too long is refused with one that isn't.
+ */
+export function readWithinLimit(content: string, path: string, range: { offset?: number; limit?: number }): NumberedText {
+  const tokensOf = (text: string) => Math.round(text.length / 4);
+  const pageChars = READ_MAX_TOKENS * 4 * READ_PAGE_SHARE;
+  const lines = content.split("\n");
+  const whole = range.offset === undefined && range.limit === undefined;
+  const first = Math.max(1, Math.floor(range.offset ?? 1));
+  const asked = whole ? lines : lines.slice(first - 1, range.limit === undefined ? undefined : first - 1 + Math.max(1, Math.floor(range.limit)));
+  const tokens = tokensOf(whole ? content : asked.join("\n"));
+  if (tokens <= READ_MAX_TOKENS) return numberLines(content, range);
+  if (!whole) {
+    let fitting = 0;
+    for (let chars = 0; fitting < asked.length; fitting++) {
+      chars += asked[fitting]!.length + 1;
+      if (chars > pageChars) break;
+    }
+    const advice = fitting ? `With this offset, set limit to ${fitting} or less, or search for specific content.` : "Its lines are very long: search for specific content.";
+    throw new Error(`File content (${tokens} tokens) exceeds maximum allowed tokens (${READ_MAX_TOKENS}). That count is for the range asked for. ${advice} ${READ_ANYWAY}`);
+  }
+  const page = Math.floor(((lines.length * READ_MAX_TOKENS) / tokens) * READ_PAGE_SHARE);
+  if (page < 1) {
+    const shown = content.slice(0, pageChars);
+    const text =
+      `${numberLines(shown).text}\n\n[Truncated: PARTIAL view — ${path}: showing the first ${shown.length} of ${content.length} characters (${tokens} tokens, cap ${READ_MAX_TOKENS}); this file has very long lines and cannot be paginated by line. ` +
+      `Use Grep to find a specific section, or Read with offset/limit to page through it. ${READ_ANYWAY} Do NOT answer from this excerpt alone if the answer may be elsewhere in the file.]`;
+    return { text, firstLine: 1, lastLine: 0, totalLines: lines.length };
+  }
+  const numbered = numberLines(content, { limit: page });
+  return {
+    ...numbered,
+    text:
+      `${numbered.text}\n\n[Truncated: PARTIAL view — ${path}: showing lines 1-${page} of ${lines.length} total (${tokens} tokens, cap ${READ_MAX_TOKENS}). ` +
+      `Call Read with offset=${page + 1} limit=${page} for the next page, or Grep to find a specific section. ${READ_ANYWAY} Do NOT answer from this page alone if the answer may be further in the file.]`,
+  };
 }
 
 function looksBinary(buffer: Buffer): boolean {
@@ -100,23 +140,13 @@ function looksBinary(buffer: Buffer): boolean {
 }
 
 function formatByteSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/u, "")}MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/u, "")}KB`;
   return `${bytes}B`;
 }
 
 function textResult(text: string): AgentToolResult<undefined> {
   return { content: [{ type: "text", text }], details: undefined };
-}
-
-async function recordFileState(ctx: Partial<ExtensionToolContext>, filePath: string, partial = false): Promise<void> {
-  const info = await stat(filePath).catch(() => undefined);
-  if (!info) return;
-  getSessionState(ctx).readFiles.set(resolve(filePath), {
-    mtimeMs: info.mtimeMs,
-    size: info.size,
-    partial,
-  });
 }
 
 // ---------------------------------------------------------------- Jupyter notebooks
@@ -321,12 +351,12 @@ export const claudeReadTool = defineTool({
     const extension = extname(path).toLowerCase();
     if (extension === ".pdf" || params.pages !== undefined) {
       const result = await readPdfFile(path, info.size, params.pages, signal);
-      await recordFileState(ctx, path, params.pages !== undefined);
+      await recordFileState(ctx, path, params.pages !== undefined ? { seen: [] } : {});
       return result;
     }
     if (IMAGE_EXTENSIONS.has(extension)) {
       const result = await createReadToolDefinition(cwd).execute(toolCallId, { path }, signal, onUpdate as never, ctx);
-      await recordFileState(ctx, path, false);
+      await recordFileState(ctx, path);
       return result;
     }
     const buffer = await readFile(path);
@@ -339,14 +369,14 @@ export const claudeReadTool = defineTool({
     if (extension === ".ipynb") {
       try {
         const blocks = formatNotebookCells(buffer.toString("utf8"));
-        await recordFileState(ctx, path, false);
+        await recordFileState(ctx, path);
         return { content: blocks, details: undefined };
       } catch {
         // Fall through to plain text if the .ipynb isn't valid JSON.
       }
     }
     if (buffer.length === 0) {
-      await recordFileState(ctx, path, false);
+      await recordFileState(ctx, path);
       return textResult("<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>");
     }
     if (
@@ -365,22 +395,28 @@ export const claudeReadTool = defineTool({
     const text = buffer.toString("utf8");
     const totalLines = text.split("\n").length;
     if (params.offset !== undefined && Math.floor(params.offset) > totalLines) {
-      await recordFileState(ctx, path, true);
+      await recordFileState(ctx, path, { seen: [] });
       return textResult(
         `<system-reminder>Warning: the file exists but is shorter than the provided offset (${params.offset}). The file has ${totalLines} lines.</system-reminder>`,
       );
     }
-    const numbered = numberLines(text, {
-      offset: params.offset,
-      limit: params.limit,
-      allowLarge: params.allow_large,
-    });
-    await recordFileState(ctx, path, numbered.firstLine > 1 || numbered.lastLine < numbered.totalLines);
+    const range = { ...(params.offset === undefined ? {} : { offset: params.offset }), ...(params.limit === undefined ? {} : { limit: params.limit }) };
+    const numbered = params.allow_large ? numberLines(text, range) : readWithinLimit(text, path, range);
+    const whole = numbered.firstLine === 1 && numbered.lastLine === numbered.totalLines;
+    await recordFileState(ctx, path, whole ? {} : { seen: [...((await stillKnown(ctx, path))?.seen ?? []), [numbered.firstLine, numbered.lastLine]] });
     return textResult(numbered.text);
   },
 });
 
 // ---------------------------------------------------------------- Edit
+
+const STATE_IS_CURRENT = " (file state is current in your context — no need to Read it back)";
+
+/** What Claude has seen of a file, unless the file has changed since. */
+async function stillKnown(ctx: Partial<ExtensionToolContext>, path: string) {
+  const record = fileRecord(ctx, path);
+  return record && !(await changedSince(record, path)) ? record : undefined;
+}
 
 /** Replace every occurrence of `oldString`. Exported for tests. */
 export function replaceAll(content: string, oldString: string, newString: string): { content: string; count: number } {
@@ -405,61 +441,60 @@ export const claudeEditTool = defineTool({
     if (params.old_string === "") {
       // An empty old_string creates a new file, as in Claude Code.
       if (await stat(path).catch(() => undefined)) {
-        throw new Error(`<tool_use_error>${path} already exists. Give the text to replace in old_string, or use Write.</tool_use_error>`);
+        throw new Error("<tool_use_error>Cannot create new file - file already exists.</tool_use_error>");
       }
       return withFileMutationQueue(path, async () => {
         signal?.throwIfAborted();
         await mkdir(dirname(path), { recursive: true });
         await writeFile(path, params.new_string, "utf8");
-        await recordFileState(ctx, path, false);
-        return textResult(
-          `The file ${path} has been updated successfully. (file state is current in your context — no need to Read it back)`,
-        );
+        await recordFileState(ctx, path, { own: true });
+        return textResult(`The file ${params.file_path} has been updated successfully.${STATE_IS_CURRENT}`);
       });
     }
 
     return withFileMutationQueue(path, async () => {
       signal?.throwIfAborted();
       const info = await stat(path).catch(() => undefined);
-      if (!info) throw new Error(`<tool_use_error>File does not exist: ${path}</tool_use_error>`);
-      const prev = getSessionState(ctx).readFiles.get(resolve(path));
-      if (!prev) {
-        throw new Error("<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>");
-      }
-      const modifiedOnDisk = info.mtimeMs !== prev.mtimeMs || info.size !== prev.size;
+      if (!info) throw new Error(`<tool_use_error>File does not exist. Note: your current working directory is ${cwd}.</tool_use_error>`);
+      const record = fileRecord(ctx, path);
+      if (!record && mustReadFirst(ctx.model?.id)) throw new Error(NOT_READ);
+      const modified = !!record && (await changedSince(record, path));
 
       const original = await readFile(path, "utf8");
-      const parts = original.split(params.old_string);
-      const count = parts.length - 1;
-      if (count === 0) {
+      // Text that is deleted takes the line break after it along.
+      const lineGoes = params.new_string === "" && !params.old_string.endsWith("\n") && original.includes(`${params.old_string}\n`);
+      const oldText = lineGoes ? `${params.old_string}\n` : params.old_string;
+      const offsets: number[] = [];
+      for (let at = original.indexOf(oldText); at >= 0; at = original.indexOf(oldText, at + oldText.length)) offsets.push(at);
+      if (!offsets.length) {
+        if (modified) throw new Error(MODIFIED_SINCE_READ);
         throw new Error(`<tool_use_error>String to replace not found in file.\nString: ${params.old_string}</tool_use_error>`);
       }
-      if (count > 1 && !params.replace_all) {
+      if (offsets.length > 1 && !params.replace_all) {
         throw new Error(
-          `<tool_use_error>Found ${count} matches of the string to replace, but replace_all is false. ` +
+          `<tool_use_error>Found ${offsets.length} matches of the string to replace, but replace_all is false. ` +
             "To replace all occurrences, set replace_all to true. To replace only one occurrence, please provide more context to uniquely identify the instance.\n" +
             `String: ${params.old_string}</tool_use_error>`,
         );
       }
 
-      const next = params.replace_all
-        ? parts.join(params.new_string)
-        : parts[0]! + params.new_string + parts.slice(1).join(params.old_string);
+      const { next, regions } = replaceAt(original, offsets, oldText, params.new_string);
       await writeFile(path, next, "utf8");
-      await recordFileState(ctx, path, false);
+      const seen = hasSeen(record, regions);
+      // Others' changes are somewhere in the file, so what Claude read no longer counts.
+      const known = modified ? [] : record?.seen ? shiftSeen(record.seen, regions) : record ? undefined : [];
+      await recordFileState(ctx, path, { own: true, ...(known ? { seen: known } : {}) });
 
-      if (modifiedOnDisk) {
-        return textResult(
-          `The file ${path} has been updated successfully. (note: the file had been modified on disk since you last read it — ` +
-            "the edit applied cleanly, but the file contains other changes not in your context. Read it before edits that depend on surrounding content.)",
-        );
-      }
-      if (params.replace_all) {
-        return textResult(
-          `The file ${path} has been updated. All occurrences were successfully replaced. (file state is current in your context — no need to Read it back)`,
-        );
-      }
-      return textResult(`The file ${path} has been updated successfully.`);
+      let text = params.replace_all
+        ? `The file ${params.file_path} has been updated. All occurrences were successfully replaced.`
+        : `The file ${params.file_path} has been updated successfully.`;
+      if (modified) {
+        text +=
+          " (note: the file had been modified on disk since you last read it — the edit applied cleanly, but the file contains other changes not in your context. " +
+          "Read it before edits that depend on surrounding content.)";
+      } else if (record && !record.seen) text += STATE_IS_CURRENT;
+      if (!seen) text += `\n\n${editSurroundings(next, regions)}`;
+      return textResult(text);
     });
   },
 });
@@ -478,19 +513,18 @@ export const claudeWriteTool = defineTool({
     return withFileMutationQueue(path, async () => {
       signal?.throwIfAborted();
       const existing = await stat(path).catch(() => undefined);
-      if (existing && !getSessionState(ctx).readFiles.has(resolve(path))) {
-        throw new Error("<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>");
+      if (existing) {
+        const record = fileRecord(ctx, path);
+        if (!record && mustReadFirst(ctx.model?.id)) throw new Error(NOT_READ);
+        if (record && (await changedSince(record, path))) throw new Error(MODIFIED_SINCE_READ);
       }
       await mkdir(dirname(path), { recursive: true });
       await writeFile(path, params.content, "utf8");
-      await recordFileState(ctx, path, false);
-      if (existing) {
-        return textResult(
-          `The file ${path} has been updated successfully. (file state is current in your context — no need to Read it back)`,
-        );
-      }
+      await recordFileState(ctx, path, { own: true });
       return textResult(
-        `File created successfully at: ${path} (file state is current in your context — no need to Read it back)`,
+        existing
+          ? `The file ${params.file_path} has been updated successfully.${STATE_IS_CURRENT}`
+          : `File created successfully at: ${params.file_path}${STATE_IS_CURRENT}`,
       );
     });
   },
@@ -513,21 +547,95 @@ function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/gu, "'\\''")}'`;
 }
 
+/** `1m 30s`, `10m`, `1s`, as Claude Code writes durations. */
+export function formatDuration(ms: number): string {
+  if (ms < 60_000) return `${Math.floor(ms / 1_000)}s`;
+  const seconds = Math.round(ms / 1_000);
+  const parts = [
+    [Math.floor(seconds / 3_600), "h"],
+    [Math.floor((seconds % 3_600) / 60), "m"],
+    [seconds % 60, "s"],
+  ] as const;
+  return parts.flatMap(([value, unit]) => (value ? [`${value}${unit}`] : [])).join(" ");
+}
+
+const BACKGROUND_LIMIT_NOTE =
+  "If the work in progress still needs it, start it again with `run_in_background` and a longer `timeout`. If it already had the longest `timeout` allowed, do not restart it. " +
+  "Either way, report that it was stopped. The user can raise the longest `timeout` allowed with BASH_MAX_TIMEOUT_MS in Claude Code's environment or settings; exporting it in a shell command has no effect.";
+
+interface BackgroundCommand {
+  taskId: string;
+  toolCallId: string;
+  command: string;
+  description?: string;
+  outputFile: string;
+  maxMs: number;
+  /** Settles with the command's exit code. */
+  running: Promise<{ exitCode: number | null }>;
+  kill: () => void;
+}
+
+/** Follow a command that runs in the background, and tell Claude when it ends. */
+function trackBackgroundCommand(ctx: ExtensionToolContext, input: BackgroundCommand): void {
+  const { taskId, toolCallId, command, outputFile, maxMs, kill } = input;
+  const label = input.description?.trim() || command;
+  const state = getSessionState(ctx);
+  let finished = false;
+  const finish = (status: "completed" | "failed" | "stopped", notice?: { status: "completed" | "failed" | "killed"; summary: string; note?: string }) => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    const entry = state.bgTasks.get(taskId);
+    if (entry) entry.status = status;
+    if (notice) emitTaskNotification({ taskId, toolUseId: toolCallId, outputFile, ...notice });
+  };
+  const timer = setTimeout(() => {
+    finish("stopped", {
+      status: "killed",
+      summary: `Background command "${label}" was stopped after reaching its background time limit`,
+      note: BACKGROUND_LIMIT_NOTE,
+    });
+    kill();
+  }, maxMs);
+  timer.unref();
+  input.running.then(
+    ({ exitCode }) => {
+      if (exitCode === 0) finish("completed", { status: "completed", summary: `Background command "${label}" completed (exit code 0)` });
+      else finish("failed", { status: "failed", summary: `Background command "${label}" failed with exit code ${exitCode ?? 1}` });
+    },
+    (error: Error) => finish("failed", { status: "failed", summary: `Background command "${label}" failed to start: ${error.message}` }),
+  );
+  state.bgTasks.set(taskId, {
+    id: taskId,
+    toolUseId: toolCallId,
+    type: "local_bash",
+    command,
+    ...(input.description?.trim() ? { description: input.description.trim() } : {}),
+    outputFile,
+    status: "running",
+    stop: () => {
+      finish("stopped");
+      kill();
+    },
+  });
+}
+
+const FOREGROUND_SUBAGENT_NOTICE =
+  "If it exits while you are still working you will be notified, but it is terminated when you give your final response and no notification can follow that — so do not end your turn to wait for it; if you need its result, wait for it before giving your final response. ";
+const CHECK_OUTPUT = "To check interim output, use Read on that file path.";
+
 async function runBackgroundBash(
   toolCallId: string,
-  command: string,
-  timeoutMs: number | undefined,
+  { command, description, timeout: timeoutMs }: { command: string; description?: string; timeout?: number },
   ctx: ExtensionToolContext,
 ): Promise<AgentToolResult<undefined>> {
   const taskId = generateTaskId("b");
   const outputFile = await ensureTaskOutputPath(ctx, taskId);
-  const cwd = activeShellCwd(ctx);
-  const maxMs = bashBackgroundTimeoutMs(timeoutMs);
   const shellConfig = getShellConfig();
   const outStream = createWriteStream(outputFile, { flags: "w" });
 
   const child = spawn(shellConfig.shell, [...shellConfig.args, command], {
-    cwd,
+    cwd: activeShellCwd(ctx),
     env: process.env,
     detached: process.platform !== "win32",
     windowsHide: true,
@@ -535,66 +643,25 @@ async function runBackgroundBash(
   });
   child.stdout?.pipe(outStream, { end: false });
   child.stderr?.pipe(outStream, { end: false });
-
-  const state = getSessionState(ctx);
-  let finished = false;
-  let timedOut = false;
-
-  const finish = (status: "completed" | "failed" | "stopped", summary: string, notify: boolean) => {
-    if (finished) return;
-    finished = true;
-    clearTimeout(timer);
-    outStream.end();
-    const entry = state.bgTasks.get(taskId);
-    if (entry) entry.status = status;
-    if (notify) {
-      emitTaskNotification({
-        taskId,
-        toolUseId: toolCallId,
-        outputFile,
-        status: status === "completed" ? "completed" : "failed",
-        summary,
-      });
-    }
-  };
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    killProcessTree(child);
-    finish("failed", `Background command "${command}" timed out after ${Math.round(maxMs / 1000)}s`, true);
-  }, maxMs);
-  timer.unref();
-
-  child.once("error", (error) => {
-    finish("failed", `Background command "${command}" failed to start: ${error.message}`, true);
-  });
-
-  child.once("close", (code) => {
-    if (timedOut) return;
-    const exitCode = code ?? 1;
-    if (exitCode === 0) {
-      finish("completed", `Background command "${command}" completed (exit code 0)`, true);
-    } else {
-      finish("failed", `Background command "${command}" failed with exit code ${exitCode}`, true);
-    }
-  });
-
-  state.bgTasks.set(taskId, {
-    id: taskId,
-    toolUseId: toolCallId,
-    type: "local_bash",
+  const running = new Promise<{ exitCode: number | null }>((done, failed) => {
+    child.once("error", failed);
+    child.once("close", (exitCode) => done({ exitCode }));
+  }).finally(() => outStream.end());
+  trackBackgroundCommand(ctx, {
+    taskId,
+    toolCallId,
     command,
+    ...(description ? { description } : {}),
     outputFile,
-    status: "running",
-    stop: () => {
-      finish("stopped", `Background command "${command}" stopped`, false);
-      killProcessTree(child);
-    },
+    maxMs: bashBackgroundTimeoutMs(timeoutMs),
+    running,
+    kill: () => killProcessTree(child),
   });
 
   const text =
     `Command running in background with ID: ${taskId}. Output is being written to: ${outputFile}. ` +
-    "You will be notified when it completes. To check interim output, use Read on that file path.";
+    (isForegroundSubagent() ? FOREGROUND_SUBAGENT_NOTICE : "You will be notified when it completes. ") +
+    CHECK_OUTPUT;
   return {
     content: [{ type: "text", text }],
     details: undefined,
@@ -605,6 +672,85 @@ async function runBackgroundBash(
       wall_time_seconds: 0,
     },
   } as AgentToolResult<undefined>;
+}
+
+/** Output of a running command kept to go into its file, should it move to the background. */
+const MAX_KEPT_BYTES = 8 * 1024 * 1024;
+
+interface TimedShell {
+  operations: BashOperations;
+  /** Set when the command ran into its timeout: what Claude is told about that. */
+  outcome: { moved?: string; killedOutput?: string };
+}
+
+/**
+ * Pi's shell, except that a command that reaches its timeout goes on in the background, as in
+ * Claude Code, unless background tasks are off: then it is stopped.
+ */
+function timedShell(ctx: ExtensionToolContext, call: { toolCallId: string; command: string; description?: string; timeoutMs: number }): TimedShell {
+  const outcome: TimedShell["outcome"] = {};
+  const local = createLocalBashOperations();
+  const exec: BashOperations["exec"] = (command, cwd, options) => {
+    const control = new AbortController();
+    const forward = () => control.abort();
+    options.signal?.addEventListener("abort", forward, { once: true });
+    if (options.signal?.aborted) forward();
+    let kept: Buffer[] = [];
+    let keptBytes = 0;
+    let sink = (data: Buffer) => {
+      kept.push(data);
+      keptBytes += data.length;
+      while (keptBytes > MAX_KEPT_BYTES && kept.length > 1) keptBytes -= kept.shift()!.length;
+      options.onData(data);
+    };
+    const running = local.exec(command, cwd, { ...options, timeout: undefined, signal: control.signal, onData: (data) => sink(data) });
+    return new Promise((done, failed) => {
+      const moveToBackground = async () => {
+        const taskId = generateTaskId("b");
+        const outputFile = await ensureTaskOutputPath(ctx, taskId);
+        options.signal?.removeEventListener("abort", forward);
+        const outStream = createWriteStream(outputFile, { flags: "w" });
+        const hadOutput = keptBytes > 0;
+        for (const data of kept) outStream.write(data);
+        kept = [];
+        sink = (data) => void outStream.write(data);
+        const maxMs = BASH_BG_DEFAULT_TIMEOUT_MS;
+        trackBackgroundCommand(ctx, {
+          taskId,
+          toolCallId: call.toolCallId,
+          command: call.command,
+          ...(call.description ? { description: call.description } : {}),
+          outputFile,
+          maxMs,
+          running: running.finally(() => outStream.end()),
+          kill: forward,
+        });
+        outcome.moved =
+          `Command did not complete within its ${formatDuration(call.timeoutMs)} timeout and was moved to the background (ID: ${taskId}). Output is being written to: ${outputFile}. ` +
+          (isForegroundSubagent()
+            ? FOREGROUND_SUBAGENT_NOTICE
+            : `You will be notified when it completes. If it is still running after ${formatDuration(maxMs)} in the background, it will be stopped and you will be notified. `) +
+          "It is running now: do not start a second copy while it runs. " +
+          (hadOutput
+            ? ""
+            : "No output had been read from it when it was moved. A program that buffers its output, or a pipe into one such as tail, can keep the output file empty until the command finishes. ") +
+          CHECK_OUTPUT;
+        done({ exitCode: 0 });
+      };
+      const timer = setTimeout(() => {
+        if (options.signal?.aborted) return;
+        if (backgroundTasksDisabled()) {
+          outcome.killedOutput = Buffer.concat(kept).toString("utf8").trim();
+          forward();
+        } else moveToBackground().catch(failed);
+      }, call.timeoutMs);
+      running.then(done, failed).finally(() => {
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", forward);
+      });
+    });
+  };
+  return { operations: { exec }, outcome };
 }
 
 const bashOutputSchema = createBashToolDefinition(process.cwd()).outputSchema;
@@ -619,14 +765,21 @@ export const claudeBashTool = defineTool({
   outputSchema: bashOutputSchema,
   defaultActive: false,
   async execute(toolCallId, params, signal, onUpdate, ctx) {
-    if (params.run_in_background) {
-      return runBackgroundBash(toolCallId, params.command, params.timeout, ctx);
+    if (params.run_in_background && !backgroundTasksDisabled()) {
+      return runBackgroundBash(toolCallId, params, ctx);
     }
 
     const state = getSessionState(ctx);
     const primaryCwd = await realpath(activePrimaryCwd(ctx)).catch(() => resolve(activePrimaryCwd(ctx)));
     const runCwd = activeShellCwd(ctx);
-    const timeoutSeconds = bashTimeoutSeconds(params.timeout);
+    const timeoutMs = bashTimeoutSeconds(params.timeout) * 1_000;
+    const shell = timedShell(ctx, {
+      toolCallId,
+      command: params.command,
+      ...(params.description ? { description: params.description } : {}),
+      timeoutMs,
+    });
+    const followFiles = await followOwnFiles(ctx);
 
     // Track persistent `cd` on POSIX shells inside the private 0700 session folder without altering exit code.
     let pwdFile: string | undefined;
@@ -638,13 +791,14 @@ export const claudeBashTool = defineTool({
     }
 
     try {
-      const result = await createBashToolDefinition(runCwd).execute(
-        toolCallId,
-        { command: wrappedCommand, timeout: timeoutSeconds },
-        signal,
-        onUpdate as never,
-        { ...ctx, cwd: runCwd },
-      );
+      const result = await createBashToolDefinition(runCwd, { operations: shell.operations })
+        .execute(toolCallId, { command: wrappedCommand }, signal, onUpdate as never, { ...ctx, cwd: runCwd })
+        .catch((error: unknown) => {
+          if (shell.outcome.killedOutput === undefined) throw error;
+          const output = shell.outcome.killedOutput;
+          throw new Error(`Exit code 143\n${output ? `${output}\n` : ""}Command timed out after ${formatDuration(timeoutMs)}`);
+        });
+      await followFiles();
 
       const structured = (result as { structuredContent?: { exit_code?: number; output?: string } }).structuredContent;
       const exitCode = structured?.exit_code ?? ((result as { isError?: boolean }).isError ? 1 : 0);
@@ -670,7 +824,7 @@ export const claudeBashTool = defineTool({
 
       if (exitCode !== 0) {
         // Strip Pi's trailing "Command exited with code N" so we match Claude Code's "Exit code N\n..." format.
-        const body = rawText.replace(/\n*Command exited with code \d+\s*$/u, "").trim();
+        const body = rawText.replace(/\n*Command exited with code \d+\s*$/u, "").trim().replace(/^\(no output\)$/u, "");
         const formatted = body ? `Exit code ${exitCode}\n${body}` : `Exit code ${exitCode}`;
         return {
           ...result,
@@ -680,8 +834,16 @@ export const claudeBashTool = defineTool({
       }
 
       const trimmed = rawText === "(no output)" ? "" : rawText;
+      const viewed = trimmed ? viewedFile(params.command) : undefined;
+      if (viewed) {
+        const path = resolveToolPath(runCwd, viewed.path);
+        const known = await stillKnown(ctx, path);
+        if (!viewed.seen) await recordFileState(ctx, path);
+        else if (!known || known.seen) await recordFileState(ctx, path, { seen: [...(known?.seen ?? []), ...viewed.seen] });
+      }
       let formatted: string;
-      if (trimmed && cwdResetNote) formatted = `${trimmed}\n${cwdResetNote}`;
+      if (shell.outcome.moved) formatted = trimmed ? `${trimmed.trimEnd()}\n${shell.outcome.moved}` : shell.outcome.moved;
+      else if (trimmed && cwdResetNote) formatted = `${trimmed}\n${cwdResetNote}`;
       else if (trimmed) formatted = trimmed;
       else if (cwdResetNote) formatted = cwdResetNote;
       else formatted = "(Bash completed with no output)";

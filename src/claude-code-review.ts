@@ -1,6 +1,6 @@
 import { parseCapturedCommand, commandSettings } from "./claude-commands.ts";
 import { replayClaudeCodeRequest, type CaptureInput } from "./claude-prompt.ts";
-import { NO_SUBAGENT_OUTPUT, runPiSubagent } from "./claude-tools/agents.ts";
+import { NO_SUBAGENT_OUTPUT, runPiSubagent, type SubagentResult, type SubagentRunInput } from "./claude-tools/agents.ts";
 
 /**
  * Claude Code's /code-review, run as Claude Code runs it.
@@ -28,13 +28,18 @@ export interface ReviewSubagentInput {
   signal?: AbortSignal;
 }
 
-export type ReviewSubagentRunner = (input: ReviewSubagentInput) => Promise<{ report: string; exitCode: number }>;
+export type ReviewSubagentRunner = (input: ReviewSubagentInput & SubagentRunInput) => Promise<SubagentResult>;
 
 let runner: ReviewSubagentRunner = runPiSubagent;
 
 /** Tests replace the Pi subagent; no argument restores it. */
 export function setReviewSubagentRunner(next?: ReviewSubagentRunner): void {
   runner = next ?? runPiSubagent;
+}
+
+/** What runs a review's subagent: a Pi subagent, or a test's stand-in. */
+export function reviewSubagentRunner(): ReviewSubagentRunner {
+  return runner;
 }
 
 /** Run the expanded review prompt in a Pi subagent with a fresh context, and return its final text. */

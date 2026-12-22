@@ -27,11 +27,17 @@ import {
   CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS,
   CLAUDE_CODE_DEFERRED_TOOL_NAMES,
   CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
+  CLAUDE_CODE_INTERACTIVE_TOOL_NAMES,
   CLAUDE_CODE_TOOL_NAMES,
   isKnownClaudeCodeToolName,
   PI_TO_CLAUDE_TOOL,
 } from "./claude-tools/names.ts";
 import { SUBAGENT_DIRECT_TOOLS_ENV, SUBAGENT_TOOLS_ENV } from "./claude-tools/agents.ts";
+import { registerBackgroundWait } from "./claude-tools/background.ts";
+import { guardPlanMode } from "./claude-tools/plan.ts";
+import { isSubagent } from "./claude-tools/subagent-env.ts";
+import { registerStructuredOutput } from "./claude-tools/structured-output.ts";
+import { registerSubagentInbox } from "./claude-tools/subagent-inbox.ts";
 import { activePrimaryCwd, disposeSessionState, emitSteerMessage, getSessionState } from "./claude-tools/state.ts";
 import { registerClaudeCodeTools, type DeferredExposureMode } from "./claude-tools/tools.ts";
 import { claudeCodeToolsMode, settingOn } from "./env.ts";
@@ -122,6 +128,10 @@ export interface PlanActiveToolsOptions {
    * `ReportFindings` inside a `/code-review` subagent).
    */
   directTools?: string[];
+  /** Whether someone can answer Claude: adds plan mode and questions. */
+  interactive?: boolean;
+  /** Whether Claude Code offers Workflow with this plan and these settings. */
+  workflows?: boolean;
 }
 
 /**
@@ -164,7 +174,8 @@ export function planActiveTools(
             "Glob",
             "Grep",
             ...CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
-            ...(defer ? [] : CLAUDE_CODE_DEFERRED_TOOL_NAMES),
+            ...(defer ? [] : CLAUDE_CODE_DEFERRED_TOOL_NAMES.filter((name) => name !== "Workflow" || options.workflows)),
+            ...(options.interactive ? CLAUDE_CODE_INTERACTIVE_TOOL_NAMES : []),
           ]
       : [];
     const forcedDirect = (options.directTools ?? []).filter(isKnownClaudeCodeToolName);
@@ -301,7 +312,8 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   // Claude Code's tool definitions by Claude Code model id: they differ between models.
   let definitions = new Map<string, Promise<CapturedClaudeCodeTools>>();
   let wantedDefinitions: string | undefined;
-  const applyClaudeCodeTools = async (model: Model<Api>, cwd: string): Promise<void> => {
+  /** Returns whether the list of offered tools changed with them. */
+  const applyClaudeCodeTools = async (model: Model<Api>, cwd: string): Promise<boolean> => {
     const id = claudeCodeModelId(resolvedModelId(model));
     wantedDefinitions = id;
     let captured = definitions.get(id);
@@ -318,7 +330,9 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     // schemas so direct mode, codemode `on`, and codemode `only` all see them. Every time,
     // since another model's may be registered now; definitions already in place are skipped.
     // Not when the user has switched models during the capture.
-    if (wantedDefinitions === id) registrar.applyCapturedDefinitions(tools);
+    if (wantedDefinitions !== id) return false;
+    registrar.applyCapturedDefinitions(tools);
+    return registrar.setWorkflows("Workflow" in tools);
   };
 
   const wanted = (ctx: ExtensionContext) => modeEnabled && isClaudeModel(ctx.model);
@@ -353,11 +367,15 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
           ? "deferred"
           : "direct";
     registrar.setDeferredMode(nextDeferredMode, want ? (directTools ?? []) : []);
+    const interactive = want && profile === "full" && ctx.hasUI === true && !isSubagent();
+    registrar.setInteractive(interactive);
 
     const next = planActiveTools(active, state, want, {
       effortTool: effortTool && effortMessages,
       deferTools,
       profile,
+      interactive,
+      workflows: registrar.offersWorkflows,
       ...(explicitTools?.length ? { explicitTools } : {}),
       ...(directTools?.length ? { directTools } : {}),
     });
@@ -376,13 +394,20 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
         state.on = false;
         state.removed = [];
         registrar.setDeferredMode("hidden");
+        registrar.setInteractive(false);
         pi.setActiveTools(active);
       }
     }
     // Start reading Claude Code's prompt & tool definitions now, so the first turn doesn't wait for it.
     // They let the provider send Pi's full tool list, so tools added later (tool_search,
     // MCP servers) keep the prompt cache (see stream.ts).
-    if (want && model) applyClaudeCodeTools(model, ctx.cwd).catch(() => undefined);
+    if (want && model) {
+      applyClaudeCodeTools(model, ctx.cwd)
+        .then((changed) => {
+          if (changed && ctx.isIdle()) sync(ctx);
+        })
+        .catch(() => undefined);
+    }
   };
 
   // Once per process, and not in subagents: they inherit the variable but have no UI.
@@ -392,6 +417,15 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     advisorNoticeShown = true;
     ctx.ui.notify(`${ADVISOR_ENV} no longer has any effect. ${ADVISOR_REMOVED}`, "warning");
   };
+
+  // A subagent's messages come before it settles or waits for work of its own.
+  registerSubagentInbox(pi);
+  registerBackgroundWait(pi, () => state.on);
+  registerStructuredOutput(pi);
+  // Compaction may have taken the loop's instructions out of the conversation.
+  pi.on("session_compact", (_event, ctx) => {
+    getSessionState(ctx).autonomousLoopSent = undefined;
+  });
 
   pi.on("session_start", (_event, ctx) => {
     disposeSessionState(ctx);
@@ -426,7 +460,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     if (!wanted(ctx) || !ctx.model) return { action: "continue" as const };
     // Best-effort: declarations then carry Claude Code's definitions, and later tool
     // additions keep the prompt cache. Without it the provider keeps Claude Code's own list.
-    await applyClaudeCodeTools(ctx.model, ctx.cwd).catch(() => undefined);
+    if (await applyClaudeCodeTools(ctx.model, ctx.cwd).catch(() => false)) sync(ctx);
     return { action: "continue" as const };
   });
 
@@ -436,7 +470,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     // notifications, programmatic sends): wait for the in-flight/disk-cached capture
     // so Turn 1 starts with Claude Code's real definitions and keeps the prompt cache.
     if (state.on && ctx.model) {
-      await applyClaudeCodeTools(ctx.model, ctx.cwd).catch(() => undefined);
+      if (await applyClaudeCodeTools(ctx.model, ctx.cwd).catch(() => false)) sync(ctx);
     }
     const options = event.systemPromptOptions;
     // Keep Pi's loaded skills available for the Skill tool.
@@ -486,6 +520,8 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     if (!state.on && isKnownClaudeCodeToolName(event.toolName)) {
       return { block: true, reason: `This tool is only available with ${PROVIDER_ID} models.` };
     }
+    const planned = state.on ? await guardPlanMode(event.toolName, event.input as Record<string, unknown>, ctx) : undefined;
+    if (planned) return planned;
     if (state.on && settingOn(HOOKS_ENV, false)) {
       const hookResult = await runClaudeToolHooks({
         event: "PreToolUse",

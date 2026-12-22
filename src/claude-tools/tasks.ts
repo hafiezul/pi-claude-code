@@ -264,17 +264,18 @@ export const claudeTaskStopTool = defineTool({
       const agent = [...state.agents.values()].find((a) => a.name === id || a.id === id);
       if (agent) bg = state.bgTasks.get(agent.id);
     }
-    if (!bg) {
+    // One that has ended is gone, as in Claude Code.
+    if (!bg || bg.status !== "running") {
       throw new Error(`<tool_use_error>No task found with ID: ${id}</tool_use_error>`);
     }
-    if (bg.status === "running") {
-      await bg.stop();
-      bg.status = "stopped";
-    }
+    await bg.stop("claude");
+    bg.status = "stopped";
+    // Claude Code counts a Monitor as a shell.
+    const type = { agent: "local_agent", workflow: "local_workflow", monitor: "local_bash", local_bash: "local_bash" }[bg.type];
     const payload = {
       message: `Successfully stopped task: ${bg.id} (${bg.command})`,
       task_id: bg.id,
-      task_type: bg.type,
+      task_type: type,
       command: bg.command,
     };
     return { content: [{ type: "text", text: JSON.stringify(payload) }], details: payload };

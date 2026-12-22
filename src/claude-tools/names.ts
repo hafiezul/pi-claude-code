@@ -41,6 +41,9 @@ export const CLAUDE_CODE_TOOL_NAMES = [
   "PushNotification",
   "ReportFindings",
   "DesignSync",
+  "EnterPlanMode",
+  "ExitPlanMode",
+  "AskUserQuestion",
 ] as const;
 
 export type ClaudeCodeToolName = (typeof CLAUDE_CODE_TOOL_NAMES)[number];
@@ -53,6 +56,14 @@ export type ClaudeCodeToolName = (typeof CLAUDE_CODE_TOOL_NAMES)[number];
 export const CLAUDE_CODE_UNAVAILABLE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "DesignSync",
 ]);
+
+/**
+ * Tools that ask the user something, so Claude Code only has them where someone can answer:
+ * not in `claude -p`, and never in subagents. `/batch` plans with all three.
+ */
+export const CLAUDE_CODE_INTERACTIVE_TOOL_NAMES = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"] as const;
+
+const INTERACTIVE_SET = new Set<string>(CLAUDE_CODE_INTERACTIVE_TOOL_NAMES);
 
 /** Every usable Claude Code tool (excludes permanently unavailable tools like DesignSync). */
 export const CLAUDE_CODE_ACTIVE_TOOL_NAMES: readonly ClaudeCodeToolName[] = CLAUDE_CODE_TOOL_NAMES.filter(
@@ -110,13 +121,15 @@ export const CLAUDE_CODE_DIRECT_EXTRA_TOOLS = [
 /**
  * Tools Claude Code leaves out of its request on this extension's provider (Monitor,
  * PushNotification and DesignSync under CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
- * Workflow always), so their definitions are never captured and Pi's are sent.
+ * Workflow unless the plan or its settings turn it on; the interactive ones in `-p`), so Pi's definitions are sent. A capture
+ * may still hold Claude Code's own text for them, which Pi's then carry.
  */
 export const CLAUDE_CODE_UNCAPTURED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "Monitor",
   "PushNotification",
   "DesignSync",
   "Workflow",
+  ...CLAUDE_CODE_INTERACTIVE_TOOL_NAMES,
 ]);
 
 export const CLAUDE_CODE_NAMESPACE: ToolNamespace = {
@@ -125,7 +138,7 @@ export const CLAUDE_CODE_NAMESPACE: ToolNamespace = {
   description:
     "Claude Code built-in tools: NotebookEdit, WebFetch, WebSearch, TaskCreate/Get/List/Update/Stop, " +
     "Monitor, CronCreate/Delete/List, ScheduleWakeup, EnterWorktree, ExitWorktree, SendMessage, ListAgents, " +
-    "Workflow, PushNotification, ReportFindings.",
+    "PushNotification, ReportFindings, and Workflow where workflows are turned on.",
 };
 
 export interface ClaudeCodeToolSpec {
@@ -143,6 +156,8 @@ export interface ClaudeCodeToolSpec {
   deferred: boolean;
   /** Whether this tool cannot work in local Pi and stays hidden by default. */
   unavailable?: boolean;
+  /** Whether this tool needs someone to answer it. */
+  interactive?: boolean;
 }
 
 /**
@@ -193,6 +208,9 @@ export const CLAUDE_CODE_TOOL_DESCRIPTIONS: Record<ClaudeCodeToolName, string> =
   Workflow: "Executes a workflow script in the background and notifies on completion.",
   PushNotification: "Sends a short notification to the user.",
   ReportFindings: "Reports verified code-review findings as a structured list.",
+  EnterPlanMode: "Switches into plan mode, to explore the code and write a plan for the user's approval before changing anything.",
+  ExitPlanMode: "Presents the plan written in plan mode to the user for approval, and leaves plan mode once approved.",
+  AskUserQuestion: "Asks the user one to four multiple-choice questions; the user can always answer in their own words.",
   DesignSync: "Reads and updates claude.ai/design design-system projects (requires Claude Design authorization).",
 };
 
@@ -232,6 +250,7 @@ export const CLAUDE_CODE_TOOL_REGISTRY: Record<ClaudeCodeToolName, ClaudeCodeToo
       ...(SCOPED_DENY_RULES[name] ? { denyRule: SCOPED_DENY_RULES[name] } : {}),
       deferred: DEFERRED_SET.has(name),
       ...(CLAUDE_CODE_UNAVAILABLE_TOOL_NAMES.has(name) ? { unavailable: true } : {}),
+      ...(INTERACTIVE_SET.has(name) ? { interactive: true } : {}),
     },
   ]),
 ) as Record<ClaudeCodeToolName, ClaudeCodeToolSpec>;
