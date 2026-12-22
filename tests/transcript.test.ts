@@ -5,6 +5,7 @@ import type { NativeContentBlock } from "../src/native-types.ts";
 import {
   buildExtraBody,
   getInitialSystemMessages,
+  hasRecentInitialSystemMessages,
   makeReplayDiagnostic,
   normalizeInputSchema,
   planEffortMessages,
@@ -478,5 +479,57 @@ test("leaves out an interrupted turn that holds only thinking, as Claude Code do
       prepareNativeTranscript(messages, true)!.systemInjections.map((injection) => injection.beforeAssistant),
       [null],
     );
+  }
+});
+
+test("stores Claude Code's initial system messages every tenth turn and still finds them", () => {
+  const environment = [{ role: "system", content: [{ type: "text", text: "environment" }] }];
+  const messages: Message[] = [];
+  const stored: number[] = [];
+  for (let turn = 0; turn < 25; turn++) {
+    messages.push({ role: "user", content: `question ${turn}`, timestamp: 0 });
+    const output = { role: "assistant", content: [{ type: "text", text: "ok" }], timestamp: 0, usage } as unknown as AssistantMessage;
+    const snapshot = hasRecentInitialSystemMessages(messages) ? undefined : environment;
+    if (snapshot) stored.push(turn);
+    const native = { role: "assistant" as const, content: [{ type: "text" as const, text: "ok" }] };
+    messages.push({ ...output, diagnostics: [makeReplayDiagnostic(native, output, snapshot) as never] });
+    assert.deepEqual(getInitialSystemMessages(messages), environment);
+  }
+  assert.deepEqual(stored, [0, 10, 20]);
+  // Compaction kept only turns without it: the next turn stores it again.
+  assert.equal(hasRecentInitialSystemMessages(messages.slice(-4)), false);
+});
+
+test("counts exactly the assistant turns that are replayed", () => {
+  const tools: Tool[] = [{ name: "a", description: "a", parameters: { type: "object", properties: {} } as never }];
+  const turn = (content: unknown[], native?: unknown[]): Message => {
+    const output = { role: "assistant", provider: "claude-code", api: "claude-code", model: "claude-opus-5-5", content, timestamp: 0, usage } as unknown as AssistantMessage;
+    return native ? { ...output, diagnostics: [makeReplayDiagnostic({ role: "assistant", content: native } as never, output) as never] } : output;
+  };
+  const text = { type: "text", text: "hi" };
+  const status = { type: "text", text: "Advising", advisor: true };
+  const signed = { type: "thinking", thinking: "hm", thinkingSignature: "c2ln" };
+  const cases: Array<[string, Message, number]> = [
+    ["text", turn([text]), 1],
+    ["text with native replay", turn([text], [text]), 1],
+    ["tool call", turn([{ type: "toolCall", id: "t", name: "a", arguments: {} }]), 1],
+    ["empty (failed turn)", turn([]), 0],
+    ["blank text", turn([{ type: "text", text: " " }]), 0],
+    ["only the advisor's status line", turn([status]), 0],
+    ["signed thinking alone", turn([signed]), 0],
+    ["thinking and the advisor's status line, with native replay", turn([signed, status], [{ type: "thinking", thinking: "hm", signature: "c2ln" }]), 0],
+    ["unsigned thinking alone", turn([{ type: "thinking", thinking: "hm" }]), 0],
+    ["native replay without content", turn([text], []), 0],
+  ];
+  for (const [name, message, count] of cases) {
+    const messages: Message[] = [
+      { role: "system", content: "s", toolsAdded: tools, timestamp: 0 } as never,
+      { role: "user", content: "one", timestamp: 0 },
+      message,
+      { role: "user", content: "two", timestamp: 0 },
+    ];
+    assert.equal(prepareFrames(messages).filter((frame) => frame.type === "assistant").length, count, name);
+    const plan = planEffortMessages({ id: "claude-opus-5-5", provider: "claude-code" } as Model<any>, messages, { reasoning: "high" });
+    assert.equal(plan?.history.length, count, name);
   }
 });

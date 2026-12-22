@@ -28,6 +28,7 @@ import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsa
 import {
   buildExtraBody,
   getInitialSystemMessages,
+  hasRecentInitialSystemMessages,
   makeReplayDiagnostic,
   EFFORT_MESSAGES_BETA,
   normalizeInputSchema,
@@ -110,6 +111,31 @@ function parseArguments(raw: string, fallback: ToolCall["arguments"]): ToolCall[
   }
 }
 
+/** Follows streamed JSON piece by piece to tell when its outermost object or array is closed. */
+export class JsonProgress {
+  private depth = 0;
+  private inString = false;
+  private escaped = false;
+  private opened = false;
+
+  /** Whether the JSON is closed after this piece. Each character is read once. */
+  closes(piece: string): boolean {
+    for (let index = 0; index < piece.length; index++) {
+      const code = piece.charCodeAt(index);
+      if (this.inString) {
+        if (this.escaped) this.escaped = false;
+        else if (code === 0x5c) this.escaped = true;
+        else if (code === 0x22) this.inString = false;
+      } else if (code === 0x22) this.inString = true;
+      else if (code === 0x7b || code === 0x5b) {
+        this.depth += 1;
+        this.opened = true;
+      } else if (code === 0x7d || code === 0x5d) this.depth -= 1;
+    }
+    return this.opened && this.depth <= 0 && !this.inString;
+  }
+}
+
 function updateUsage(output: AssistantMessage, model: Model<any>, usage: Partial<NativeUsage> | undefined): void {
   if (!usage) return;
   if (typeof usage.input_tokens === "number") output.usage.input = usage.input_tokens;
@@ -174,6 +200,7 @@ function nativeContent(content: NativeContentBlock[]): AssistantMessage["content
 
 class EventTranslator {
   private readonly nativeToContent = new Map<number, number>();
+  private readonly argumentProgress = new Map<number, JsonProgress>();
   private sawContentEvent = false;
 
   constructor(
@@ -287,9 +314,19 @@ class EventTranslator {
       block.thinkingSignature = (block.thinkingSignature ?? "") + delta.signature;
     } else if (delta.type === "input_json_delta" && block.type === "toolCall") {
       block.partialJson += delta.partial_json;
-      block.arguments = parseArguments(block.partialJson, block.arguments);
+      // Parsing on every delta rescans everything so far: over a second of CPU for a
+      // 200 KB Write. Until the object closes there is nothing to parse.
+      if (this.argumentsProgress(contentIndex).closes(delta.partial_json)) {
+        block.arguments = parseArguments(block.partialJson, block.arguments);
+      }
       this.stream.push({ type: "toolcall_delta", contentIndex, delta: delta.partial_json, partial: this.output });
     }
+  }
+
+  private argumentsProgress(contentIndex: number): JsonProgress {
+    let progress = this.argumentProgress.get(contentIndex);
+    if (!progress) this.argumentProgress.set(contentIndex, (progress = new JsonProgress()));
+    return progress;
   }
 
   private stopBlock(nativeIndex: number): void {
@@ -484,7 +521,11 @@ export function streamClaudeCode(
         sessionId: cacheRetention === "none" || disablesContinuation(options) ? undefined : options?.sessionId,
         onEvent: (event) => translator.event(event),
       });
-      translator.finish(response.message, response.usage, response.initialSystemMessages);
+      translator.finish(
+        response.message,
+        response.usage,
+        hasRecentInitialSystemMessages(context.messages) ? undefined : response.initialSystemMessages,
+      );
       output.providerThinkingLevel = options?.reasoning;
       output.diagnostics = [
         ...(output.diagnostics ?? []),

@@ -262,6 +262,18 @@ export async function getClaudeStatus(
   signal?: AbortSignal,
 ): Promise<ClaudeStatus> {
   const env = claudeEnvironment(envInput);
+  const status = await checkClaudeStatus(env, signal);
+  // Pi checks the login when it starts, so the first request needn't check again.
+  const key = readyStatusKey(env);
+  if (status.loggedIn && status.command) {
+    readyStatusCache.set(key, { command: status.command, expires: Date.now() + READY_STATUS_TTL_MS });
+  } else {
+    readyStatusCache.delete(key);
+  }
+  return status;
+}
+
+async function checkClaudeStatus(env: Record<string, string>, signal?: AbortSignal): Promise<ClaudeStatus> {
   const command = await resolveClaudeExecutable(env);
   if (!command) return { available: false, loggedIn: false, subscription: false, detail: INSTALL_HINT };
 
@@ -313,33 +325,32 @@ export async function getClaudeStatus(
 const READY_STATUS_TTL_MS = 300_000;
 const readyStatusCache = new Map<string, { command: string; expires: number }>();
 
-/**
- * Resolve a logged-in Claude Code executable. Successful checks are cached
- * briefly because a fresh worker is spawned after every tool call, and an
- * extra `claude auth status` process on each of those turns adds latency.
- */
-export async function readyClaudeCommand(
-  envInput: Record<string, string | undefined>,
-  signal?: AbortSignal,
-): Promise<string> {
-  const env = claudeEnvironment(envInput);
-  const key = JSON.stringify([
+function readyStatusKey(env: Record<string, string>): string {
+  return JSON.stringify([
     configuredCommand(env),
     envValue(env, "PATH"),
     envValue(env, "HOME") ?? envValue(env, "USERPROFILE"),
     env.CLAUDE_CONFIG_DIR,
     envValue(env, POWERSHELL_ENV),
   ]);
-  const cached = readyStatusCache.get(key);
+}
+
+/**
+ * Resolve a logged-in Claude Code executable. Successful checks (getClaudeStatus)
+ * are cached briefly because a fresh worker is spawned after every tool call, and
+ * an extra `claude auth status` process on each of those turns adds latency.
+ */
+export async function readyClaudeCommand(
+  envInput: Record<string, string | undefined>,
+  signal?: AbortSignal,
+): Promise<string> {
+  const env = claudeEnvironment(envInput);
+  const cached = readyStatusCache.get(readyStatusKey(env));
   if (cached && cached.expires > Date.now()) return cached.command;
 
   const status = await getClaudeStatus(env, signal);
   if (!status.available || !status.command) throw new Error(INSTALL_HINT);
-  if (!status.loggedIn) {
-    readyStatusCache.delete(key);
-    throw new Error(status.detail ?? LOGIN_HINT);
-  }
-  readyStatusCache.set(key, { command: status.command, expires: Date.now() + READY_STATUS_TTL_MS });
+  if (!status.loggedIn) throw new Error(status.detail ?? LOGIN_HINT);
   return status.command;
 }
 
@@ -1200,15 +1211,31 @@ function digest(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
-function frameHistoryHash(frames: NativeFrame[]): string {
-  // The model label only tells Claude Code whether to keep a turn's thinking; the
-  // warm process already holds its own turns, so it is left out of the comparison.
-  return digest(
-    frames.map((frame) => ({
-      type: frame.type,
-      message: { role: frame.message.role, content: frame.message.content },
-    })),
-  );
+/** A turn hashes its history before and after the response; nothing changes a frame in between. */
+const contentHashes = new WeakMap<NativeFrame["message"], string>();
+
+function contentHash(message: NativeFrame["message"]): string {
+  let hash = contentHashes.get(message);
+  if (!hash) {
+    // Plain JSON, not canonicalJson: both sides keep the key order Claude Code sent, and
+    // a difference would only cost a fresh replay.
+    hash = createHash("sha256").update(JSON.stringify(message.content)).digest("hex");
+    contentHashes.set(message, hash);
+  }
+  return hash;
+}
+
+/**
+ * The model label only tells Claude Code whether to keep a replayed turn's thinking. A
+ * warm process holds its own turns, so its label is left out of the comparison; a standby
+ * was given the turns by replay, so there it must match (`withModel`).
+ */
+function frameHistoryHash(frames: NativeFrame[], withModel = false): string {
+  const hash = createHash("sha256");
+  for (const { type, message } of frames) {
+    hash.update(JSON.stringify([type, message.role, contentHash(message), withModel ? (message.model ?? null) : null]));
+  }
+  return hash.digest("hex");
 }
 
 /**
@@ -1289,12 +1316,17 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
   };
 }
 
+const STREAM_EVENT_PREFIX = '{"type":"stream_event"';
+const RELAYED_STREAM_EVENT: NativeOutputEvent = { type: "relayed_stream_event" };
+
 class ClaudeProcess {
   busy = false;
   readonly createdAt = Date.now();
   lastUsed = this.createdAt;
 
   private tipHash?: string;
+  /** History replay started before the turn that needs it (see `prime`). */
+  private priming?: Promise<void>;
   private expiryTimer?: NodeJS.Timeout;
   private closed = false;
   private delivered = false;
@@ -1343,6 +1375,8 @@ class ClaudeProcess {
 
       relay = new TurnRelay(input.upstreamUrl ?? "https://api.anthropic.com", plan.timeoutMs);
       const env = { ...plan.env, ANTHROPIC_BASE_URL: await relay.start() };
+      // Nothing may go upstream before a turn begins: a standby waits here for a while.
+      relay.finishTurn();
       const mcp = {
         mcpServers: {
           // Standalone Pi is a Bun-compiled binary, so process.execPath is `pi`
@@ -1391,10 +1425,17 @@ class ClaudeProcess {
       });
       const queue = new AsyncQueue<NativeOutputEvent>();
       const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
+      const turnRelay = relay;
       const readTask = (async () => {
         try {
           for await (const line of reader) {
             if (!line.trim()) continue;
+            // The relay already streamed this event from the response itself. It still
+            // counts as activity for the stream timeout, but isn't worth parsing twice.
+            if (turnRelay.used && line.startsWith(STREAM_EVENT_PREFIX)) {
+              queue.push(RELAYED_STREAM_EVENT);
+              continue;
+            }
             try {
               queue.push(JSON.parse(line) as NativeOutputEvent);
             } catch (error) {
@@ -1430,7 +1471,44 @@ class ClaudeProcess {
 
   canContinue(input: RunClaudeInput): boolean {
     if (!this.tipHash || input.frames.length === 0) return false;
-    return frameHistoryHash(input.frames.slice(0, -1)) === this.tipHash;
+    return frameHistoryHash(input.frames.slice(0, -1), !!this.priming) === this.tipHash;
+  }
+
+  /**
+   * Replay the conversation up to and including `message` into this unused process, so
+   * the turn that brings its tool results only has to send those. The frames are the ones
+   * a fresh process would get then, and none of them makes Claude Code send a request.
+   */
+  prime(input: RunClaudeInput, message: NativeMessage): void {
+    const model = input.keepThinking && typeof message.model === "string" ? message.model : undefined;
+    const frames: NativeFrame[] = [
+      ...input.frames.map((frame) => (frame.type === "user" ? { ...frame, shouldQuery: false as const } : frame)),
+      { type: "assistant", message: { role: "assistant", content: message.content, ...(model ? { model } : {}) } },
+    ];
+    this.tipHash = frameHistoryHash(frames, true);
+    this.priming = this.replay(frames);
+    // The turn that uses this process reports the failure, or replays on a fresh one.
+    this.priming.catch(() => undefined);
+  }
+
+  /**
+   * Send history frames. Each replayed user frame waits for its zero-turn result before
+   * the next is written. Writing them all at once is faster but changes the request: with
+   * Claude Code 2.1.352, 40 replayed exchanges arrived upstream as 45 messages instead of
+   * 83. The wait costs about 1-2 ms per frame.
+   */
+  private async replay(frames: NativeFrame[], signal?: AbortSignal): Promise<void> {
+    for (const frame of frames) {
+      await writeFrame(this.child, frame);
+      if (frame.shouldQuery !== false) continue;
+      for (;;) {
+        const event = await this.queue.next(signal, this.timeoutMs);
+        if (!event) throw await this.exitError("Claude Code exited before acknowledging history replay");
+        if (event.type !== "result") continue;
+        if (event.num_turns !== 0 || event.is_error) throw new Error("Claude Code rejected zero-turn history replay");
+        break;
+      }
+    }
   }
 
   clearExpiryTimer(): void {
@@ -1507,28 +1585,12 @@ class ClaudeProcess {
     let rateLimit: RateLimitInfo | undefined;
 
     try {
-      const frames = continuation ? input.frames.slice(-1) : input.frames;
-      // Each replayed frame waits for its zero-turn result before the next is written.
-      // Writing them all at once is faster but changes the request: with Claude Code
-      // 2.1.352, 40 replayed exchanges arrived upstream as 45 messages instead of 83.
-      // The wait costs about 1-2 ms per frame.
-      for (const frame of frames) {
-        const uuid = await writeFrame(this.child, frame);
-        if (frame.shouldQuery === false) {
-          for (;;) {
-            const event = await this.queue.next(input.signal, this.timeoutMs);
-            if (!event) throw await this.exitError("Claude Code exited before acknowledging history replay");
-            if (event.type === "result") {
-              if (event.num_turns !== 0 || event.is_error) {
-                throw new Error("Claude Code rejected zero-turn history replay");
-              }
-              break;
-            }
-          }
-        } else {
-          turnUuid = uuid;
-        }
-      }
+      if (continuation) await this.priming;
+      else await this.replay(input.frames.slice(0, -1), input.signal);
+      // From here on this process holds its turns itself, like any warm one.
+      this.priming = undefined;
+      input.signal?.throwIfAborted();
+      turnUuid = await writeFrame(this.child, input.frames.at(-1)!);
 
       for (;;) {
         const event = await this.queue.next(input.signal, this.timeoutMs);
@@ -1672,6 +1734,55 @@ async function withManagerLock<T>(operation: () => Promise<T> | T): Promise<T> {
   }
 }
 
+const closing = new Set<Promise<void>>();
+
+/** Kill a process now and clean up after it in the background, so no turn waits for it. */
+function closeInBackground(worker: ClaudeProcess): void {
+  const closed = worker.close().catch(() => undefined);
+  closing.add(closed);
+  void closed.finally(() => closing.delete(closed));
+}
+
+function armExpiry(sessionId: string, worker: ClaudeProcess): void {
+  worker.armExpiryTimer(() => {
+    void expireProcess(sessionId, worker);
+  });
+}
+
+/**
+ * Replace a session's process after a tool call. The old one can't continue (see
+ * `commit`), so `standby`, started while the model was still writing the call, takes its
+ * place in the warm cache with the history already replayed. By the time the tool's result
+ * is in, Claude Code has usually started up. It is an ordinary warm process from then on:
+ * same limits, same expiry, and discarded if the next request doesn't match it.
+ */
+function handOver(
+  acquired: AcquiredProcess,
+  standby: Promise<ClaudeProcess | undefined>,
+  input: RunClaudeInput,
+  message: NativeMessage,
+): void {
+  const { worker } = acquired;
+  const sessionId = acquired.sessionId!;
+  closeInBackground(worker);
+  // Later requests and closes of this session queue behind the lock until this is done.
+  // The old process keeps its slot (it is still marked busy) until it is replaced here, so
+  // a session closed in the meantime is noticed and the number of processes stays bounded.
+  void withManagerLock(async () => {
+    const next = await standby;
+    if (processCache.get(sessionId) === worker) {
+      processCache.delete(sessionId);
+      if (next?.isAlive()) {
+        next.prime(input, message);
+        processCache.set(sessionId, next);
+        armExpiry(sessionId, next);
+        return;
+      }
+    }
+    if (next) closeInBackground(next);
+  });
+}
+
 async function expireProcess(sessionId: string, worker: ClaudeProcess): Promise<void> {
   const expired = await withManagerLock(() => {
     if (processCache.get(sessionId) !== worker || worker.busy || !worker.isExpired()) return false;
@@ -1708,7 +1819,7 @@ async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Pr
         return { worker: cached, retained: true, continuation: true, sessionId };
       }
       processCache.delete(sessionId!);
-      await cached.close();
+      closeInBackground(cached);
     }
 
     // A concurrent request must not mutate the cached conversation. It gets a
@@ -1721,7 +1832,7 @@ async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Pr
           .sort((left, right) => left[1].lastUsed - right[1].lastUsed)[0];
         if (!victim) break;
         processCache.delete(victim[0]);
-        await victim[1].close();
+        closeInBackground(victim[1]);
       }
     }
 
@@ -1745,12 +1856,12 @@ export async function closeClaudeProcesses(sessionId?: string): Promise<void> {
     processCache.clear();
     return all;
   });
-  await Promise.allSettled(workers.map((worker) => worker.close()));
+  await Promise.allSettled([...workers.map((worker) => worker.close()), ...closing]);
 }
 
 /** Test/debug visibility without exposing child processes themselves. */
 export function cachedClaudeProcessCount(): number {
-  return processCache.size;
+  return [...processCache.values()].filter((worker) => worker.isAlive()).length;
 }
 
 registerSessionResourceCleanup((sessionId) => {
@@ -1761,8 +1872,23 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
   input.signal?.throwIfAborted();
   const plan = launchPlan(input);
   const acquired = await acquireProcess(input, plan);
+  // A tool call means the next turn needs a new process: start it as soon as the model
+  // begins one. Only for processes the session keeps; one-shot ones have no next turn.
+  let standby: Promise<ClaudeProcess | undefined> | undefined;
+  const startStandby = () =>
+    (standby ??= ClaudeProcess.create({ ...input, signal: undefined }, plan).catch(() => undefined));
+  const onEvent = (event: AnthropicStreamEvent) => {
+    if (acquired.retained && event.type === "content_block_start" && event.content_block.type === "tool_use") {
+      void startStandby();
+    }
+    input.onEvent?.(event);
+  };
+  const dropStandby = () =>
+    void standby?.then((worker) => {
+      if (worker) closeInBackground(worker);
+    });
   try {
-    const output = await acquired.worker.run(input, acquired.continuation);
+    const output = await acquired.worker.run({ ...input, onEvent }, acquired.continuation);
     const stable = acquired.worker.commit(input, output.message);
     if (
       stable &&
@@ -1770,15 +1896,23 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
       acquired.sessionId &&
       processCache.get(acquired.sessionId) === acquired.worker
     ) {
+      dropStandby();
       acquired.worker.busy = false;
-      acquired.worker.armExpiryTimer(() => {
-        void expireProcess(acquired.sessionId!, acquired.worker);
-      });
+      armExpiry(acquired.sessionId, acquired.worker);
+    } else if (
+      !stable &&
+      acquired.retained &&
+      !input.signal?.aborted &&
+      processCache.get(acquired.sessionId!) === acquired.worker
+    ) {
+      handOver(acquired, startStandby(), input, output.message);
     } else {
+      dropStandby();
       await discardProcess(acquired);
     }
     return output;
   } catch (error) {
+    dropStandby();
     await discardProcess(acquired);
     // A warm process can hold stale hidden state. If it failed before streaming
     // or reaching the API, nothing was shown or charged, so replay once on a fresh process.

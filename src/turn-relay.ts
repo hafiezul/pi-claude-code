@@ -137,8 +137,8 @@ export class TurnRelay {
   /** The upstream request failed before Anthropic sent a response status. */
   upstreamFailed = false;
   errorBody = Buffer.alloc(0);
+  /** Claude Code's own request, kept until the turn ends. */
   originalRequestBody?: Buffer;
-  requestBody?: Buffer;
 
   private readonly upstream: URL;
   private readonly prefix = `/turn/${randomBytes(32).toString("base64url")}`;
@@ -195,16 +195,21 @@ export class TurnRelay {
     this.upstreamFailed = false;
     this.errorBody = Buffer.alloc(0);
     this.originalRequestBody = undefined;
-    this.requestBody = undefined;
     this.transformRequest = transformRequest;
     this.requestBetas = requestBetas;
     this.cancelled = false;
   }
 
-  /** Disarm the current turn without closing the worker-scoped HTTP server. */
+  /**
+   * Disarm the relay without closing the worker-scoped HTTP server: until the next
+   * `beginTurn` every request is refused, so an idle worker can't reach Anthropic.
+   */
   finishTurn(): void {
     if (this.cancelled) return;
     this.cancelled = true;
+    // An idle worker would otherwise hold the request and, through the closure, Pi's history.
+    this.originalRequestBody = undefined;
+    this.transformRequest = undefined;
     for (const socket of this.sockets) socket.destroy(new Error("Claude Code request aborted"));
     this.sockets.clear();
     this.server.closeAllConnections?.();
@@ -278,10 +283,9 @@ export class TurnRelay {
     let upstreamRequest: http.ClientRequest | undefined;
     try {
       let body = await this.readBody(request);
-      this.originalRequestBody = Buffer.from(body);
-      if (this.transformRequest) body = this.transformRequest(body);
-      this.requestBody = Buffer.from(body);
       if (this.cancelled) return;
+      this.originalRequestBody = body;
+      if (this.transformRequest) body = this.transformRequest(body);
 
       const headers: http.OutgoingHttpHeaders = {};
       for (const [name, value] of Object.entries(request.headers)) {

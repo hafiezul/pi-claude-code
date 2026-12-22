@@ -1,0 +1,226 @@
+/** The process prepared during a tool call for the turn that brings the tool's result. */
+import assert from "node:assert/strict";
+import * as http from "node:http";
+import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { cachedClaudeProcessCount, closeClaudeProcesses, getClaudeStatus, runClaudeRequest } from "../src/claude-cli.ts";
+import type { NativeFrame } from "../src/native-types.ts";
+
+type LogEntry = { pid: number; event: "auth" | "start" | "frame" | "probe"; frame?: NativeFrame; status?: number };
+
+const user = (text: string): NativeFrame => ({ type: "user", message: { role: "user", content: [{ type: "text", text }] } });
+const past = (frame: NativeFrame): NativeFrame => ({ ...frame, shouldQuery: false });
+const assistant = (content: unknown[]): NativeFrame => ({ type: "assistant", message: { role: "assistant", content } });
+const toolResult = (text: string): NativeFrame => ({
+  type: "user",
+  message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: text }] },
+});
+
+async function until(condition: () => boolean | Promise<boolean>, what: string): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  while (!(await condition())) {
+    if (Date.now() > deadline) assert.fail(`timed out waiting until ${what}`);
+    await new Promise((done) => setTimeout(done, 10));
+  }
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A fake Claude Code that sends its request through the relay, as the real one does, and
+ * logs what it was given. The fake upstream answers a prompt containing "tool" with a tool
+ * call, and one containing "hang" with a tool call it never finishes. With PROBE set, the
+ * fake also sends a request while history is replayed into it, which the relay must refuse.
+ */
+async function setup(t: TestContext) {
+  const upstreamBodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
+  const upstream = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const parsed = JSON.parse(body);
+    upstreamBodies.push(parsed);
+    const prompt = JSON.stringify(parsed.messages.at(-1).content);
+    const usage = { input_tokens: 1, output_tokens: 1 };
+    const send = (event: Record<string, unknown>) => response.write(`data: ${JSON.stringify(event)}\n\n`);
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    send({ type: "message_start", message: { id: `m${upstreamBodies.length}`, role: "assistant", model: "sonnet", content: [], usage } });
+    const tool = prompt.includes("use the tool") || prompt.includes("hang");
+    if (tool) {
+      send({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_1", name: "mcp__pi__echo", input: {} } });
+      if (prompt.includes("hang")) return;
+      send({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"value":"x"}' } });
+    } else {
+      send({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+      send({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } });
+    }
+    send({ type: "content_block_stop", index: 0 });
+    send({ type: "message_delta", delta: { stop_reason: tool ? "tool_use" : "end_turn" }, usage });
+    send({ type: "message_stop" });
+    response.end();
+  });
+  await new Promise<void>((done) => upstream.listen(0, "127.0.0.1", done));
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-standby-")));
+  const logPath = join(root, "log.jsonl");
+  await writeFile(logPath, "");
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+const log = (entry) => appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ pid: process.pid, ...entry }) + "\\n");
+if (process.argv.includes("auth")) {
+  log({ event: "auth" });
+  console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }));
+  process.exit(0);
+}
+log({ event: "start" });
+const post = (messages) =>
+  fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", { method: "POST", body: JSON.stringify({ messages }) });
+const history = [];
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const { uuid, ...frame } = JSON.parse(line);
+  if (frame.type !== "user" && frame.type !== "assistant") continue;
+  history.push(frame.message);
+  log({ event: "frame", frame });
+  if (frame.type === "assistant") continue;
+  if (frame.shouldQuery === false) {
+    if (process.env.PROBE) log({ event: "probe", status: (await post(history)).status });
+    console.log(JSON.stringify({ type: "result", num_turns: 0 }));
+    continue;
+  }
+  const body = await (await post(history.map(({ role, content }) => ({ role, content })))).text();
+  const tool = body.includes('"tool_use"');
+  history.push({ role: "assistant", content: [] });
+  console.log(JSON.stringify({ type: "result", subtype: tool ? "error_max_turns" : "success", is_error: tool, user_message_uuids: [uuid] }));
+}
+`,
+  );
+  await chmod(executable, 0o755);
+
+  t.after(async () => {
+    await closeClaudeProcesses();
+    upstream.closeAllConnections();
+    await new Promise<void>((done) => upstream.close(() => done()));
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const log = async (): Promise<LogEntry[]> =>
+    (await readFile(logPath, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const started = async () => (await log()).filter((entry) => entry.event === "start").map((entry) => entry.pid);
+  const framesOf = async (pid: number) => (await log()).flatMap((entry) => (entry.pid === pid && entry.frame ? [entry.frame] : []));
+  const env: Record<string, string> = { PI_CLAUDE_CODE_COMMAND: executable };
+  const ask = (frames: NativeFrame[], options: { sessionId?: string; signal?: AbortSignal } = {}) =>
+    runClaudeRequest({
+      model: "sonnet",
+      cwd: root,
+      frames,
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: {},
+      env,
+      upstreamUrl: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`,
+      timeoutMs: 5_000,
+      sessionId: "session",
+      ...options,
+    });
+  return { ask, env, framesOf, log, started, upstreamBodies };
+}
+
+test("a tool result goes to a process that already holds the conversation", async (t) => {
+  const { ask, env, framesOf, log, started, upstreamBodies } = await setup(t);
+  env.PROBE = "1";
+  const call = await ask([user("use the tool")]);
+  assert.equal(call.message.stop_reason, "tool_use");
+
+  // Before the result exists: the old process is gone and the next one has the history.
+  await until(async () => (await started()).length === 2, "the standby has started");
+  const [first, second] = (await started()) as [number, number];
+  await until(async () => (await framesOf(second)).length === 2, "the history is replayed");
+  await until(() => !alive(first), "the old process has exited");
+  assert.equal(cachedClaudeProcessCount(), 1);
+  assert.deepEqual(await framesOf(second), [past(user("use the tool")), assistant(call.message.content)]);
+
+  // It can't reach Anthropic while it waits.
+  await until(async () => (await log()).some((entry) => entry.event === "probe"), "the standby tried a request");
+  assert.deepEqual((await log()).flatMap((entry) => (entry.event === "probe" ? [entry.status] : [])), [400]);
+  assert.equal(upstreamBodies.length, 1);
+
+  const history = [past(user("use the tool")), assistant(call.message.content)];
+  const after = await ask([...history, toolResult("x")]);
+  assert.equal(after.message.stop_reason, "end_turn");
+  assert.equal((await started()).length, 2, "the prepared process ran the turn");
+  assert.deepEqual((await framesOf(second)).at(-1), toolResult("x"));
+  assert.deepEqual(upstreamBodies[1]!.messages, [...history, toolResult("x")].map((frame) => frame.message));
+
+  // From here it is an ordinary warm process.
+  await ask([...history, past(toolResult("x")), assistant(after.message.content), user("thanks")]);
+  assert.equal((await started()).length, 2);
+  assert.equal(upstreamBodies.length, 3);
+});
+
+test("a prepared process is dropped when the history changed during the tool call", async (t) => {
+  const { ask, framesOf, started, upstreamBodies } = await setup(t);
+  await ask([user("use the tool")]);
+  await until(async () => (await started()).length === 2, "the standby has started");
+  await ask([user("something else")]);
+  const [, standby, fresh] = (await started()) as [number, number, number];
+  assert.ok(fresh, "a fresh process ran the turn");
+  assert.deepEqual(await framesOf(fresh), [user("something else")]);
+  assert.deepEqual(upstreamBodies[1]!.messages, [user("something else").message]);
+  await until(() => !alive(standby), "the standby has exited");
+  assert.equal(cachedClaudeProcessCount(), 1);
+});
+
+test("an aborted tool call leaves no process behind", async (t) => {
+  const { ask, started } = await setup(t);
+  const controller = new AbortController();
+  const turn = ask([user("hang")], { signal: controller.signal });
+  turn.catch(() => undefined);
+  await until(async () => (await started()).length === 2, "the standby has started");
+  controller.abort();
+  await assert.rejects(turn);
+  const pids = await started();
+  await until(() => pids.every((pid) => !alive(pid)), "both processes have exited");
+  assert.equal(cachedClaudeProcessCount(), 0);
+});
+
+test("closing the session right after a tool call also closes the prepared process", async (t) => {
+  const { ask, started } = await setup(t);
+  for (const when of ["during", "after"]) {
+    const sessionId = `closed-${when}`;
+    const turn = ask([user("use the tool")], { sessionId }).catch(() => undefined);
+    if (when === "after") await turn;
+    else await until(async () => (await started()).length >= 1, "the turn has started");
+    await closeClaudeProcesses(sessionId);
+    await turn;
+    await until(async () => (await started()).every((pid) => !alive(pid)), `all processes have exited (${when})`);
+    assert.equal(cachedClaudeProcessCount(), 0);
+  }
+});
+
+test("a request without a session prepares nothing", async (t) => {
+  const { ask, started } = await setup(t);
+  await ask([user("use the tool")], { sessionId: undefined });
+  await new Promise((done) => setTimeout(done, 200));
+  assert.equal((await started()).length, 1);
+  assert.equal(cachedClaudeProcessCount(), 0);
+});
+
+test("the first request reuses the login check Pi made at startup", async (t) => {
+  const { ask, env, log } = await setup(t);
+  assert.equal((await getClaudeStatus({ ...process.env, ...env })).loggedIn, true);
+  await ask([user("hi")]);
+  assert.equal((await log()).filter((entry) => entry.event === "auth").length, 1);
+});

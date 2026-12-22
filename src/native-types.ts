@@ -63,6 +63,8 @@ export type NativeOutputEvent =
   | { type: "assistant"; message: NativeMessage; error?: unknown }
   | NativeResult
   | { type: "stream_event"; event: AnthropicStreamEvent }
+  /** Stands in for a `stream_event` whose content the relay already delivered. */
+  | { type: "relayed_stream_event" }
   | { type: "rate_limit_event"; rate_limit_info?: RateLimitInfo }
   | { type: "control_response"; response: JsonRecord };
 
