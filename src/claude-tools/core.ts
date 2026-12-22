@@ -43,7 +43,7 @@ import {
   shiftSeen,
   viewedFile,
 } from "./file-state.ts";
-import { backgroundTasksDisabled, isForegroundSubagent } from "./subagent-env.ts";
+import { backgroundTasksDisabled, isAttended, isForegroundSubagent } from "./subagent-env.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -59,6 +59,12 @@ const BASH_DEFAULT_TIMEOUT_MS = 120_000;
 const BASH_MAX_TIMEOUT_MS = 600_000;
 const BASH_BG_DEFAULT_TIMEOUT_MS = 600_000;
 const BASH_BG_MAX_TIMEOUT_MS = 7_200_000;
+
+/** Claude Code's `BASH_DEFAULT_TIMEOUT_MS` and `BASH_MAX_TIMEOUT_MS`, which it reads as whole milliseconds. */
+function timeoutSetting(name: "BASH_DEFAULT_TIMEOUT_MS" | "BASH_MAX_TIMEOUT_MS"): number {
+  const text = process.env[name]?.trim() ?? "";
+  return /^\d+$/u.test(text) ? Number(text) : 0;
+}
 
 /** Resolve a tool path the way Claude Code's tools accept it: absolute, `~/`, or relative to the working directory. */
 export function resolveToolPath(cwd: string, filePath: string): string {
@@ -532,15 +538,22 @@ export const claudeWriteTool = defineTool({
 
 // ---------------------------------------------------------------- Bash
 
+const givenTimeout = (timeoutMs: number | undefined) => (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : undefined);
+
 /** Claude Code's Bash timeout in milliseconds, as whole seconds for Pi's bash tool. */
 export function bashTimeoutSeconds(timeoutMs: number | undefined): number {
-  const requested = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : BASH_DEFAULT_TIMEOUT_MS;
-  return Math.ceil(Math.min(requested, BASH_MAX_TIMEOUT_MS) / 1_000);
+  const standard = timeoutSetting("BASH_DEFAULT_TIMEOUT_MS") || BASH_DEFAULT_TIMEOUT_MS;
+  const longest = Math.max(BASH_MAX_TIMEOUT_MS, standard, timeoutSetting("BASH_MAX_TIMEOUT_MS"));
+  return Math.ceil(Math.min(givenTimeout(timeoutMs) ?? standard, longest) / 1_000);
 }
 
-function bashBackgroundTimeoutMs(timeoutMs: number | undefined): number {
-  const requested = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : BASH_BG_DEFAULT_TIMEOUT_MS;
-  return Math.min(requested, BASH_BG_MAX_TIMEOUT_MS);
+/** How long a command may run in the background. Where someone works, as long as it likes. */
+function backgroundLimitMs(ctx: ExtensionToolContext, timeoutMs?: number): number | undefined {
+  if (isAttended(ctx.mode)) return undefined;
+  // Neither variable can shorten a limit.
+  const standard = Math.max(BASH_BG_DEFAULT_TIMEOUT_MS, timeoutSetting("BASH_DEFAULT_TIMEOUT_MS"));
+  const longest = Math.max(BASH_BG_MAX_TIMEOUT_MS, standard, timeoutSetting("BASH_MAX_TIMEOUT_MS"));
+  return Math.min(givenTimeout(timeoutMs) ?? standard, longest);
 }
 
 function shellSingleQuote(value: string): string {
@@ -569,7 +582,8 @@ interface BackgroundCommand {
   command: string;
   description?: string;
   outputFile: string;
-  maxMs: number;
+  /** Unset where commands may run on. */
+  maxMs?: number;
   /** Settles with the command's exit code. */
   running: Promise<{ exitCode: number | null }>;
   kill: () => void;
@@ -589,7 +603,7 @@ function trackBackgroundCommand(ctx: ExtensionToolContext, input: BackgroundComm
     if (entry) entry.status = status;
     if (notice) emitTaskNotification({ taskId, toolUseId: toolCallId, outputFile, ...notice });
   };
-  const timer = setTimeout(() => {
+  const timer = maxMs === undefined ? undefined : setTimeout(() => {
     finish("stopped", {
       status: "killed",
       summary: `Background command "${label}" was stopped after reaching its background time limit`,
@@ -597,7 +611,7 @@ function trackBackgroundCommand(ctx: ExtensionToolContext, input: BackgroundComm
     });
     kill();
   }, maxMs);
-  timer.unref();
+  timer?.unref();
   input.running.then(
     ({ exitCode }) => {
       if (exitCode === 0) finish("completed", { status: "completed", summary: `Background command "${label}" completed (exit code 0)` });
@@ -622,6 +636,7 @@ function trackBackgroundCommand(ctx: ExtensionToolContext, input: BackgroundComm
 
 const FOREGROUND_SUBAGENT_NOTICE =
   "If it exits while you are still working you will be notified, but it is terminated when you give your final response and no notification can follow that — so do not end your turn to wait for it; if you need its result, wait for it before giving your final response. ";
+const limited = (maxMs: number | undefined) => (maxMs === undefined ? {} : { maxMs });
 const CHECK_OUTPUT = "To check interim output, use Read on that file path.";
 
 async function runBackgroundBash(
@@ -653,15 +668,18 @@ async function runBackgroundBash(
     command,
     ...(description ? { description } : {}),
     outputFile,
-    maxMs: bashBackgroundTimeoutMs(timeoutMs),
+    ...limited(backgroundLimitMs(ctx, timeoutMs)),
     running,
     kill: () => killProcessTree(child),
   });
 
   const text =
     `Command running in background with ID: ${taskId}. Output is being written to: ${outputFile}. ` +
-    (isForegroundSubagent() ? FOREGROUND_SUBAGENT_NOTICE : "You will be notified when it completes. ") +
-    CHECK_OUTPUT;
+    (isForegroundSubagent()
+      ? `${FOREGROUND_SUBAGENT_NOTICE}${CHECK_OUTPUT}`
+      : isAttended(ctx.mode)
+        ? "You will be notified when it completes — do not poll that file or sleep while waiting. Read the file only if the user asks for progress, or if you need a line it prints before you can go on, such as a server's ready line or port."
+        : `You will be notified when it completes. ${CHECK_OUTPUT}`);
   return {
     content: [{ type: "text", text }],
     details: undefined,
@@ -714,14 +732,14 @@ function timedShell(ctx: ExtensionToolContext, call: { toolCallId: string; comma
         for (const data of kept) outStream.write(data);
         kept = [];
         sink = (data) => void outStream.write(data);
-        const maxMs = BASH_BG_DEFAULT_TIMEOUT_MS;
+        const maxMs = backgroundLimitMs(ctx);
         trackBackgroundCommand(ctx, {
           taskId,
           toolCallId: call.toolCallId,
           command: call.command,
           ...(call.description ? { description: call.description } : {}),
           outputFile,
-          maxMs,
+          ...limited(maxMs),
           running: running.finally(() => outStream.end()),
           kill: forward,
         });
@@ -729,7 +747,7 @@ function timedShell(ctx: ExtensionToolContext, call: { toolCallId: string; comma
           `Command did not complete within its ${formatDuration(call.timeoutMs)} timeout and was moved to the background (ID: ${taskId}). Output is being written to: ${outputFile}. ` +
           (isForegroundSubagent()
             ? FOREGROUND_SUBAGENT_NOTICE
-            : `You will be notified when it completes. If it is still running after ${formatDuration(maxMs)} in the background, it will be stopped and you will be notified. `) +
+            : `You will be notified when it completes. ${maxMs === undefined ? "" : `If it is still running after ${formatDuration(maxMs)} in the background, it will be stopped and you will be notified. `}`) +
           "It is running now: do not start a second copy while it runs. " +
           (hadOutput
             ? ""

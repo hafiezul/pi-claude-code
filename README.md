@@ -226,7 +226,7 @@ Pi's tools.
 | Search | `Glob`, `Grep` | Run on [ripgrep](https://github.com/BurntSushi/ripgrep), with a slower fallback for `Glob`. |
 | Web | `WebFetch`, `WebSearch` | No other extension needed. `WebSearch` uses Anthropic's server-side web search tool through Claude Code, on the subscription the session already uses. `WebFetch` sends an honest `pi-claude-code/0.1 (compatible; Pi coding agent)` User-Agent and summarizes pages with a model from the session's own provider. |
 | Tasks | `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Tasks are saved in the session. `TaskStop` also stops background shells, monitors, agents and workflows. |
-| Scheduling | `CronCreate`, `CronList`, `CronDelete`, `ScheduleWakeup` | Session-only. A job fires only while Pi is idle, spread out [as in Claude Code](https://code.claude.com/docs/en/scheduled-tasks#jitter), and a `/command` it holds runs if Claude may start it. |
+| Scheduling | `CronCreate`, `CronList`, `CronDelete`, `ScheduleWakeup` | A resumed session gets its jobs back. One you ask to keep is taken over by the project's next Pi session (saved in Pi's agent folder, not in Claude Code's file, so both don't run it). A job fires only while Pi is idle, spread out [as in Claude Code](https://code.claude.com/docs/en/scheduled-tasks#jitter), and a `/command` it holds runs if Claude may start it. |
 | Worktrees | `EnterWorktree`, `ExitWorktree` | Worktrees go in `.claude/worktrees/`. |
 | Plan and ask | `EnterPlanMode`, `ExitPlanMode`, `AskUserQuestion` | Only where someone can answer. The plan goes in Claude Code's own `~/.claude/plans/`; until you approve it, Pi asks you before Claude changes any other file. |
 | Agents | `Agent`, `ListAgents`, `SendMessage`, `Workflow` | See [Subagents and background work](#subagents-and-background-work). `Agent` runs a Pi subagent (`pi --mode json -p`), with built-in `Explore`, `Plan`, `claude-code-guide`, `statusline-setup` and `web-fetch` types, `.claude/agents/*.md` frontmatter (`model`, `effort`, `tools`, `disallowedTools`, `isolation`, `background`) and `isolation: "worktree"`. |
@@ -240,8 +240,11 @@ Differences from Claude Code:
 - On macOS and Linux, Claude Code leaves `Glob` and `Grep` out and newer models get
   no `TaskCreate`, `TaskGet`, `TaskList` or `TaskUpdate` unless you ask for them.
   Claude always has them here.
-- `ListAgents` lists the subagents of this session. Claude Code also lists your other
-  Claude Code sessions, which Pi can't message.
+- `ListAgents` and `SendMessage` reach this session's subagents and your other Pi
+  sessions with this extension. Your Claude Code sessions aren't reached: Pi has no
+  permission prompts, so they would hold its messages, and couldn't answer them. Set
+  `"crossSessionInbound"` to `"refuse"` or `"hold"` in Claude Code's settings to turn
+  incoming messages off, as in Claude Code.
 - Pi has no permission modes, so approving a plan offers one "Yes", and plan
   mode doesn't stop Claude's shell commands (its instructions do).
 - A background event that arrives in the middle of a turn reaches Claude as a
@@ -300,10 +303,14 @@ words ("use a workflow to ..."); Claude reads Claude Code's own reference for it
 - **Saved workflows** in `.claude/workflows/` and `~/.claude/workflows/` run by name.
 - `/workflows` shows this session's runs. Progress is in Pi's status line.
 
-Not there: the `ultracode` keyword, token targets (`budget.total` is always `null`), the
-built-in `deep-research` workflow, saved workflows as `/commands`, restarting an agent that
-stalls, and saving a run from `/workflows`. Each agent is a Pi process of its own, so many
-at once need more memory than in Claude Code.
+- **`/deep-research <question>`**, Claude Code's own workflow, and each workflow you saved
+  are commands. `/workflows` also stops a run, or saves its script as a command.
+- **`ultracode`** in a prompt asks for a workflow for that prompt. `/effort ultracode`
+  does so for every substantive task until `/effort ultracode off`.
+
+An agent whose model goes silent for 10 minutes is started again, up to five times
+(`stallMs`, `CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS`). Each agent is a Pi process of its own,
+so many at once need more memory than in Claude Code.
 
 ## Claude Code's commands
 
@@ -318,6 +325,8 @@ With Claude Code mode on, Claude Code's built-in commands work in Pi:
 | `/loop [interval] [prompt]` | Runs a prompt or command on a recurring interval (or self-paced with `ScheduleWakeup`). |
 | `/verify` | Exercises your code change end-to-end and reports whether it works. |
 | `/batch <instruction>` | Plans a large change, asks for your approval, and runs parallel worktree agents. |
+| `/goal <condition>` | Keeps Claude working until the condition is met. After each turn the small fast model (Haiku, or `ANTHROPIC_DEFAULT_HAIKU_MODEL`) judges it from the conversation, which uses your plan too. `/goal` shows where it stands, `/goal clear` ends it. |
+| `/effort [level]` | Sets how much Claude thinks (`low` to `max`), or `ultracode [on\|off]`. |
 | `/debug [issue]` | Turns on a log of this Pi session and diagnoses an issue from it. |
 | `/fast [on\|off]` | Toggles fast mode for the session, moving to Opus 5.5 if your model lacks it. On a plan it is paid with usage credits, so it needs `PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS=1`. |
 | `/output-style [style]` | Lists or switches output styles (built-in and `.claude/output-styles/*.md`). Saved to `.claude/settings.local.json`, as in Claude Code. |
@@ -368,13 +377,15 @@ Notes:
 - Commands your Claude Code version lacks report that instead of running.
 - Claude Code's other commands are not here. Some have a Pi counterpart (`/model`,
   `/compact`, `/resume`, `/tree`); others belong to its terminal, account or cloud
-  (`/usage`, `/plugin`, `/teleport`, `/ship`, `/goal`).
+  (`/usage`, `/plugin`, `/teleport`, `/ship`).
 - `npx tsx bench/parity.ts` runs the same scripted conversations through
   `claude -p` and `pi -p`, without sending anything to Anthropic, and shows where
   they differ (`LINES=1` prints only those lines). With Claude Code 2.1.355 all but two
   are the same: `/debug`, which reads the Pi session's log here, and `/fast`, which
-  `claude -p` doesn't have. It doesn't cover `WebFetch`, `WebSearch`, `PushNotification`,
-  `ListAgents`, plan mode or questions.
+  `claude -p` doesn't have. `npx tsx bench/parity-interactive.ts` does the same with
+  Claude Code's terminal UI (it needs tmux) and Pi's RPC mode, for plan mode, questions,
+  goals and `ultracode`. Neither covers search results, `PushNotification` or messages
+  between sessions.
 
 ## Environment variables
 

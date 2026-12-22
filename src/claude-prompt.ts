@@ -22,7 +22,7 @@ import {
   type ClaudeCodeToolName,
 } from "./claude-tools/names.ts";
 import { claudeConfigDir } from "./claude-md.ts";
-import { workflowSettings } from "./workflow-settings.ts";
+import { offeredWorkflows } from "./workflow-settings.ts";
 import { envFlagEnabled } from "./env.ts";
 
 /**
@@ -243,7 +243,7 @@ export async function replayClaudeCodeRequest(
 
   try {
     const settingsPath = join(root, "settings.json");
-    await writeFile(settingsPath, JSON.stringify({ ...(input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES])), ...workflowSettings(input.cwd ?? process.cwd()) }), "utf8");
+    await writeFile(settingsPath, JSON.stringify({ ...(input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES])), ...offeredWorkflows(input.cwd ?? process.cwd()) }), "utf8");
 
     let answered = false;
     server = http.createServer((request, response) => {
@@ -378,7 +378,7 @@ export async function captureClaudeCodeRequest<T>(
   try {
     const settingsPath = join(root, "settings.json");
     // Claude Code gets no answer, so it never calls a tool; the deny rules hold anyway.
-    const settings = { ...(input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES])), ...workflowSettings(input.cwd ?? process.cwd()) };
+    const settings = { ...(input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES])), ...offeredWorkflows(input.cwd ?? process.cwd()) };
     await writeFile(settingsPath, JSON.stringify(settings), "utf8");
     const extraArgs = (await input.args?.(root)) ?? [];
 
@@ -562,7 +562,7 @@ async function toolsCacheFile(
       CLAUDE_CODE_ACTIVE_TOOL_NAMES,
       toolTextSettings(env),
       claudeConfigDir(env),
-      workflowSettings(input.cwd ?? process.cwd()),
+      offeredWorkflows(input.cwd ?? process.cwd()),
       await claudeAccount(env, input.signal),
     ];
     const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");

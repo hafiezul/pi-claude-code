@@ -280,8 +280,8 @@ const PRELUDE = String.raw`(function (host, child, args, scope) {
   const reason = (error) => (error !== null && typeof error === "object" && typeof error.message === "string" ? error.message : String(error));
 
   const agent = async (prompt, options) => {
-    const { label, phase, schema, model, effort, isolation, agentType } = options !== null && typeof options === "object" ? options : {};
-    return request("agent", { prompt: String(prompt), at: scope.next(), phase: phase ?? phaseTitle, options: { label, schema, model, effort, isolation, agentType } });
+    const { label, phase, schema, model, effort, isolation, agentType, stallMs } = options !== null && typeof options === "object" ? options : {};
+    return request("agent", { prompt: String(prompt), at: scope.next(), phase: phase ?? phaseTitle, options: { label, schema, model, effort, isolation, agentType, stallMs } });
   };
   /** Runs each task by itself; one that throws becomes null, and the workflow's report names it. */
   const settle = (kind, tasks) => {

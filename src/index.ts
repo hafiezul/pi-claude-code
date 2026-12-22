@@ -1,9 +1,13 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerClaudeCodeCommands } from "./claude-commands.ts";
 import { isClaudeModel, registerClaudeCodeMode } from "./claude-mode.ts";
+import { registerEffort } from "./claude-effort.ts";
+import { registerGoal } from "./claude-goal.ts";
 import { registerDebugLog } from "./debug-log.ts";
 import { registerClaudeSessionCommands } from "./claude-session-options.ts";
 import { isKnownClaudeCodeToolName } from "./claude-tools/names.ts";
+import { registerScheduleRestore } from "./claude-tools/schedule.ts";
+import { registerPeers } from "./claude-tools/peers.ts";
 import { registerWorkflowsCommand } from "./claude-tools/workflow.ts";
 import { claudeCodeEnv } from "./env.ts";
 import { createClaudeCodeProvider } from "./provider.ts";
@@ -27,6 +31,11 @@ export default function claudeCodeExtension(pi: ExtensionAPI): void {
   registerClaudeCodeCommands(pi, modeOn);
   registerClaudeSessionCommands(pi, modeOn);
   registerWorkflowsCommand(pi);
+  registerPeers(pi, modeOn);
+  registerScheduleRestore(pi, modeOn);
+  registerEffort(pi, modeOn);
+  // After Claude Code mode, whose wait for background work comes before a goal's check.
+  registerGoal(pi, modeOn);
 
   pi.registerCommand("claude-code-status", {
     description: "Check that Claude Code and this extension are set up and working",

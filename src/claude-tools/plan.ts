@@ -8,7 +8,7 @@ import { captureClaudeCodeRequest } from "../claude-prompt.ts";
 import { commandCaptureInput } from "../claude-commands.ts";
 import { resolveToolPath } from "./core.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
-import { activePrimaryCwd, emitSteerMessage, getSessionState, type PlanModeState } from "./state.ts";
+import { activePrimaryCwd, emitSteerMessage, emitWithNextPrompt, getSessionState, type PlanModeState } from "./state.ts";
 
 /**
  * Claude Code's plan mode and questions, which /batch plans with and /loop asks with. They
@@ -38,8 +38,15 @@ function textResult(text: string) {
   return { content: [{ type: "text" as const, text }], details: undefined };
 }
 
-/** The user turned a tool call down. Without a reason Claude stops, as in Claude Code. */
+const USER_CHOICE_MESSAGE = "claude-code-user-choice";
+
+/**
+ * The user turned a tool call down. Without a reason Claude stops, as in Claude Code, which
+ * also repeats the choice in the user's own part of the conversation.
+ */
 function rejection(feedback?: string) {
+  if (feedback) emitSteerMessage(USER_CHOICE_MESSAGE, `[Tool call refused by user] ${feedback}`);
+  else emitWithNextPrompt(USER_CHOICE_MESSAGE, "[Request interrupted by user for tool use]");
   const text = feedback ? `${REJECTED} To tell you how to proceed, the user said:\n${feedback}` : STOP_AND_WAIT;
   return { ...textResult(text), isError: true, ...(feedback ? {} : { terminate: true }) };
 }
@@ -190,6 +197,7 @@ export const claudeExitPlanModeTool = defineTool({
         if (!feedback) continue;
         return rejection(feedback);
       }
+      emitSteerMessage(USER_CHOICE_MESSAGE, `[Plan written by Claude and approved by user]\n${plan.trim()}`);
       leavePlanMode(ctx, planMode);
       return textResult(
         "User has approved your plan. You can now start coding. Start with updating your todo list if applicable\n\n" +

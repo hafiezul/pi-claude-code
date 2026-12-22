@@ -9,40 +9,24 @@
  *   VERBOSE=1 npx tsx bench/parity.ts       with the texts, not only whether they match
  *   LINES=1 npx tsx bench/parity.ts         only the lines that differ
  */
-import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import * as http from "node:http";
-import type { AddressInfo } from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { spawn } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { call, cleanUp, report, repository, requireRedirect, say, sleep, startModel, work, type Asked, type Block, type Script } from "./scripted-model.ts";
 
 const root = resolve(process.env.BENCH_ROOT ?? join(import.meta.dirname, ".."));
 const { captureEnvironment } = (await import(pathToFileURL(join(root, "src/claude-cli.ts")).href)) as typeof import("../src/claude-cli.ts");
 const MODEL = "claude-opus-5-5";
 const TIMEOUT_MS = 120_000;
 
-type Block = { type: "text"; text: string } | { type: "tool_use"; name: string; input: Record<string, unknown> };
-const say = (text: string): Block[] => [{ type: "text", text }];
-const call = (name: string, input: Record<string, unknown>): Block[] => [{ type: "tool_use", name, input }];
-const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
-
-/** What the model sees: its first prompt, how often this agent has asked, and the request. */
-interface Asked {
-  prompt: string;
-  turn: number;
-  body: any;
-  /** The latest subagent's or command's ID. */
-  id: string | undefined;
-}
-interface Scenario {
+interface Scenario extends Script {
   prompt?: string;
   env?: Record<string, string>;
   /** Claude Code settings, given to both. */
   settings?: Record<string, unknown>;
   /** More arguments for `claude`: some tools it only offers when asked to. */
   claudeArgs?: string[];
-  answer: (asked: Asked) => Block[] | undefined | Promise<Block[] | undefined>;
 }
 
 const agent = (input: Record<string, unknown> = {}) => call("Agent", { description: "Do sub", prompt: "SUB please", ...input });
@@ -253,6 +237,17 @@ const SCENARIOS: Record<string, Scenario> = {
     ),
   },
   monitor: { answer: main(call("Monitor", { command: "echo one; sleep 1; echo two", description: "Watch it", timeout_ms: 20000, persistent: false })) },
+  // Reads example.com. Claude Code would first ask Anthropic about the address.
+  "web pages": {
+    settings: { skipWebFetchPreflight: true },
+    side: (question) => (question.includes("Web page content") ? `read ${/Example Domain/u.exec(question)?.[0]}` : undefined),
+    answer: main(
+      call("WebFetch", { url: "http://example.com/", prompt: "What is this page?" }),
+      call("WebFetch", { url: "https://example.com/no-such-page", prompt: "x" }),
+      call("WebFetch", { url: "http://localhost:1/", prompt: "x" }),
+      call("WebSearch", { query: "pi", allowed_domains: ["a.com"], blocked_domains: ["b.com"] }),
+    ),
+  },
   "scheduled jobs": {
     answer: main(
       call("CronList", {}),
@@ -353,7 +348,49 @@ const SCENARIOS: Record<string, Scenario> = {
       return main(call("Workflow", { script: `${META}return await agent('SUB one')` }))(asked);
     },
   },
+  "typed saved workflow": { settings: WORKFLOWS_ON, prompt: "/mine one two", answer: () => say("done") },
+  "saved workflow as a skill": { settings: WORKFLOWS_ON, answer: main(call("Skill", { skill: "mine", args: "q" })) },
+  "typed /deep-research": { settings: WORKFLOWS_ON, prompt: "/deep-research what is x", answer: () => say("done") },
+  "workflow deep-research": { settings: WORKFLOWS_ON, answer: (asked) => (asked.prompt.includes("Workflow harness") ? undefined : main(call("Workflow", { name: "deep-research", args: "what is x" }))(asked)) },
+  "ultracode setting": { settings: { ...WORKFLOWS_ON, ultracode: true }, answer: main(say("done")) },
+  "typed /effort ultracode": { settings: WORKFLOWS_ON, prompt: "/effort ultracode", answer: () => say("done") },
+  "workflow agent stalls": {
+    settings: WORKFLOWS_ON,
+    answer: async (asked) => {
+      if (!asked.prompt.includes("SUB")) return main(call("Workflow", { script: `${META}return await agent('SUB one', { stallMs: 2500 })` }))(asked);
+      if (asked.turn === 1) await sleep(8_000);
+      return say("sub report");
+    },
+  },
+  "workflow agent always stalls": {
+    settings: WORKFLOWS_ON,
+    answer: async (asked) => {
+      if (!asked.prompt.includes("SUB")) return main(call("Workflow", { script: `${META}return await agent('SUB one', { stallMs: 1500 })` }))(asked);
+      return await sleep(6_000), say("late");
+    },
+  },
+  "agent stalls": {
+    env: { CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS: "2000" },
+    answer: async (asked) => (asked.prompt.startsWith("SUB") ? (await sleep(12_000), say("late")) : main(agent())(asked)),
+  },
   "workflow reference": { settings: WORKFLOWS_ON, answer: main(call("Skill", { skill: "workflow-authoring" })) },
+  "typed /effort high": { prompt: "/effort high", answer: () => say("done") },
+  "typed /effort nope": { prompt: "/effort low", answer: () => say("done") },
+  "typed /goal": { prompt: "/goal all tests pass", judge: (count) => ({ ok: count > 2, reason: count > 2 ? "npm test exits 0" : `not yet ${count}` }), answer: (asked) => say(`turn ${asked.turn}`) },
+  "typed /goal that can't be met": { prompt: "/goal all tests pass", judge: () => ({ ok: false, impossible: true, reason: "no tests" }), answer: (asked) => say(`turn ${asked.turn}`) },
+  "typed /goal with tools": {
+    prompt: "/goal all tests pass",
+    judge: (count) => ({ ok: count > 10, reason: `no ${count}` }),
+    answer: (asked) => (asked.turn % 2 ? call("Bash", { command: `echo ${asked.turn}`, description: "Echo" }) : say(`turn ${asked.turn}`)),
+  },
+  "typed /goal with background work": {
+    prompt: "/goal all tests pass",
+    judge: () => ({ ok: true, reason: "done" }),
+    answer: (asked) => (asked.turn === 1 ? call("Bash", { command: "sleep 2; echo x", description: "Nap", run_in_background: true }) : say(`turn ${asked.turn}`)),
+  },
+  "typed /goal, nothing set": { prompt: "/goal", answer: () => say("done") },
+  "typed /goal clear": { prompt: "/goal clear", answer: () => say("done") },
+  "goal is the user's": { answer: main(call("Skill", { skill: "goal", args: "x" }), call("Skill", { skill: "fast" }), call("Skill", { skill: "output-style" })) },
   "typed /code-review": { prompt: "/code-review", answer: () => say("[]") },
   "typed /code-review high": { prompt: "/code-review high a.js", answer: () => say("[]") },
   "typed /code-review max --fix": { prompt: "/code-review max --fix", answer: () => say("[]") },
@@ -376,7 +413,7 @@ const SCENARIOS: Record<string, Scenario> = {
   "typed /loop": { prompt: "/loop", answer: () => say("done") },
 };
 
-// ---------------------------------------------------------------- the scripted model
+// ---------------------------------------------------------------- the two programs
 
 interface Transcript {
   /** Every distinct text Claude got from the harness, in order, by agent. */
@@ -386,155 +423,10 @@ interface Transcript {
   code: number | null;
 }
 
-const blockText = (content: any): string =>
-  typeof content === "string"
-    ? content
-    : (content ?? [])
-        .map((block: any) => (block.type === "text" ? block.text : block.type === "tool_result" ? `→ ${blockText(block.content)}` : ""))
-        .filter(Boolean)
-        .join("\n");
-
-const HARNESS_EVENTS = /\[Truncated: PARTIAL view[\s\S]*?in the file\.\]|\[SYSTEM NOTIFICATION[\s\S]*?<\/task-notification>|The coordinator sent a message[\s\S]*?current task\./gu;
-
-/** What Claude Code tells every session about itself, which Pi puts in its own words. */
-const SESSION_CONTEXT = /^(?:As you answer|Attribution for|# Environment|The user's message|You are powered|The following skills|Available agent types|Today's date)/u;
-
-/** Leaves out what each harness adds about its session, and what differs between any two runs. */
-function comparable(text: string): string {
-  return text
-    .replace(/<system-reminder>\n(?:As you answer|Attribution for|# |The user's message|You are powered|The following skills|Available agent types|Today's date)[\s\S]*?<\/system-reminder>\s*/gu, "")
-    .replace(/<output-file>[^<]*<\/output-file>/gu, "<output-file>…</output-file>")
-    .replace(/\/[^\s'"]*\/(?=(?:workflows\/scripts|subagents\/workflows)\/)/gu, "SESSION/")
-    .replace(/(full result in )[^)]*/gu, "$1…")
-    .replace(/\bwf_[0-9a-f]+-[0-9a-f]+/gu, "RUN")
-    // /doctor measures the machine as it is at that moment.
-    .replace(/(Memory used by [^\n]*?: )[\d.]+[KMG]?B/gu, "$1…")
-    // Where in the script an error was thrown reads differently in Claude Code's JavaScript engine.
-    .replace(/\n    at [^\n]*?(?=<\/|\n|$)/gu, "")
-    .replace(/^(Script parse error: [^(\n]*) \(\d+:\d+\)/gmu, "$1")
-    .replace(/(job|task) [0-9a-f]{8}(?= \()/gu, "$1 ID")
-    .replace(/(Next run: )[^.]*\./gu, "$1….")
-    .replace("This session can't save jobs to disk, because it started without project settings. ", "")
-    .replace(/(Next wakeup scheduled for )\S+ \(in \d+s\)/gu, "$1…")
-    .replace(/output_file: \S+|written to: \S+/gu, "written to …")
-    .replace(/(ID: |task: |task_id":")[ab][0-9a-z]{8}\b/gu, "$1ID")
-    .replace(/(due to an API error: |failed: API Error: )[^<\n]*/gu, "$1…")
-    .replace(/\b[ab](?=[0-9a-z]*\d)[0-9a-z]{6,16}\b/gu, "ID")
-    .replace(/(<task-id>)\w+/gu, "$1ID")
-    .replace(/\btoolu_\w+/gu, "TOOLU")
-    .replace(/"ref":"\w+"/gu, '"ref":"…"')
-    .replace(/agent ID\w*/gu, "agent ID")
-    .replace(/(ID: |task )w[0-9a-z]{8}\b|(?<=task_id":"|task: |<task-id>)w[0-9a-z]{8}\b/gu, "$1ID")
-    .replace(/(tokens|tool_uses|duration_ms)(>|: )\d+/gu, "$1$2N")
-    .replace(/\/\S*\/bundled-skills\/\S+/gu, "SKILL_DIR")
-    .replace(/\/\S*\/(?:claude|pi)-repo/gu, "REPO")
-    .trim();
-}
-
-const work = realpathSync(mkdtempSync(join(tmpdir(), "pi-claude-code-parity-")));
-
-function repository(name: string): string {
-  const cwd = join(work, name);
-  rmSync(cwd, { recursive: true, force: true });
-  rmSync(`${cwd}.git`, { recursive: true, force: true });
-  const git = (...args: string[]) =>
-    execFileSync("git", ["-c", "user.name=bench", "-c", "user.email=bench@example.com", "-c", "commit.gpgsign=false", ...args], {
-      cwd,
-      stdio: "ignore",
-      env: { ...process.env, GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z" },
-    });
-  mkdirSync(cwd, { recursive: true });
-  writeFileSync(join(cwd, "a.js"), "export const add = (a, b) => a + b;\n");
-  git("init", "-q", "-b", "main");
-  git("add", ".");
-  git("commit", "-qm", "start");
-  git("clone", "-q", "--bare", ".", `${cwd}.git`);
-  git("remote", "add", "origin", `${cwd}.git`);
-  git("fetch", "-q");
-  git("remote", "set-head", "origin", "main");
-  git("checkout", "-qb", "feature");
-  writeFileSync(join(cwd, "a.js"), "export const add = (a, b) => a - b;\n");
-  git("commit", "-qam", "local work");
-  return cwd;
-}
-
-let redirected = false;
-
 async function run(scenario: Scenario, start: (cwd: string, port: number) => { command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv }, name: string): Promise<Transcript> {
-  const seen = new Set<string>();
-  const told: string[] = [];
-  const efforts: string[] = [];
-  const turns = new Map<string, number>();
-  let ids = 0;
-  const server = http.createServer(async (request, response) => {
-    if (request.url === "/redirect-loaded") {
-      redirected = true;
-      response.end();
-      return;
-    }
-    const chunks: Buffer[] = [];
-    for await (const chunk of request) chunks.push(chunk as Buffer);
-    if (request.method !== "POST" || !request.url?.includes("/v1/messages") || request.url.includes("count_tokens")) {
-      response.writeHead(404).end();
-      return;
-    }
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    const reject = () => response.writeHead(400, { "content-type": "application/json" }).end('{"type":"error","error":{"type":"invalid_request_error","message":"scripted failure"}}');
-    if (!body.tools?.length) return void reject();
-    const users = body.messages.filter((message: any) => message.role === "user");
-    const prompt = comparable(blockText(users[0]?.content));
-    // Block by block: how texts are spread over messages depends on when they arrive. Within a
-    // turn Claude Code sends events as system messages, which Pi has no way to do.
-    const texts: string[] = body.messages
-      .flatMap((message: any) =>
-        message.role === "user"
-          ? (typeof message.content === "string" ? [message.content] : message.content.map((block: any) => blockText([block])))
-          : message.role === "system"
-            ? (blockText(message.content).match(HARNESS_EVENTS) ?? [])
-            : [],
-      )
-      .flatMap((text: string) => text.split(/\n*<\/?system-reminder>\n*|(?<=<\/command-(?:name|args)>)\n\n|\n\n(?=\[Truncated: PARTIAL view)/u))
-      .map(comparable)
-      .filter((text: string) => text && !SESSION_CONTEXT.test(text));
-    const turn = (turns.get(prompt) ?? 0) + 1;
-    turns.set(prompt, turn);
-    const effort = body.messages.findLast?.((message: any) => message.output_config?.effort)?.output_config.effort ?? body.output_config?.effort;
-    if (turn === 1) efforts.push(`${prompt.slice(0, 30).replace(/\s+/gu, " ")}: ${effort}`);
-    for (const text of texts) {
-      if (seen.has(text)) continue;
-      seen.add(text);
-      told.push(text);
-    }
-    const raw = JSON.stringify(body.messages);
-    const id = [...raw.matchAll(/(?:agentId|with ID): ([ab][0-9a-z]{8,16})/gu)].at(-1)?.[1];
-    const blocks = await scenario.answer({ prompt, turn, body, id });
-    if (!blocks) return void reject();
-    const message = ++ids;
-    const usage = { input_tokens: 1, output_tokens: 1 };
-    const stop = blocks.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn";
-    const send = (event: Record<string, unknown>) => response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-    response.writeHead(200, { "content-type": "text/event-stream" });
-    send({ type: "message_start", message: { id: `msg_${message}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage } });
-    blocks.forEach((block, index) => {
-      const tool = block.type === "tool_use";
-      send({ type: "content_block_start", index, content_block: tool ? { type: "tool_use", id: `toolu_${message}_${index}`, name: block.name, input: {} } : { type: "text", text: "" } });
-      send({ type: "content_block_delta", index, delta: tool ? { type: "input_json_delta", partial_json: JSON.stringify(block.input) } : { type: "text_delta", text: block.text } });
-      send({ type: "content_block_stop", index });
-    });
-    send({ type: "message_delta", delta: { stop_reason: stop, stop_sequence: null }, usage });
-    send({ type: "message_stop" });
-    response.end();
-  });
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  const folder = repository(name);
-  if (scenario.settings) {
-    mkdirSync(join(folder, ".claude"));
-    writeFileSync(join(folder, ".claude", "settings.local.json"), JSON.stringify(scenario.settings));
-    writeFileSync(join(folder, "child.js"), "export const meta = { name: 'child', description: 'C' }\nreturn [args, await agent('SUB kid')]");
-    mkdirSync(join(folder, ".claude", "workflows"));
-    writeFileSync(join(folder, ".claude", "workflows", "mine.js"), "export const meta = { name: 'mine', description: 'My saved' }\nreturn { got: args }");
-  }
-  const { command, args, cwd, env } = start(folder, (server.address() as AddressInfo).port);
+  const model = await startModel(scenario);
+  const folder = repository(name, scenario.settings);
+  const { command, args, cwd, env } = start(folder, model.port);
   const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   let errors = "";
@@ -543,10 +435,9 @@ async function run(scenario: Scenario, start: (cwd: string, port: number) => { c
   const timer = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
   const code = await new Promise<number | null>((done, failed) => child.once("close", done).once("error", failed));
   clearTimeout(timer);
-  server.closeAllConnections();
-  server.close();
+  model.close();
   if (code !== 0) output += `\n[exit ${code}] ${errors.slice(-500)}`;
-  return { told, efforts, output: output.trim(), code };
+  return { told: model.told, efforts: model.efforts, output: output.trim(), code };
 }
 
 const claude = (scenario: Scenario) =>
@@ -556,7 +447,7 @@ const claude = (scenario: Scenario) =>
       command: "claude",
       args: [
         ...["-p", "--model", MODEL, "--setting-sources", scenario.settings ? "local,project" : "", "--strict-mcp-config", "--no-session-persistence"],
-        ...["--settings", JSON.stringify({ permissions: { allow: ["Agent", "Bash", "Read", "Edit", "Write", "Skill", "SendMessage", "TaskStop", "NotebookEdit", "Monitor", "Workflow", "EnterWorktree", "ExitWorktree", "CronCreate", "PushNotification"] }, ...scenario.settings })],
+        ...["--settings", JSON.stringify({ permissions: { allow: ["Agent", "Bash", "Read", "Edit", "Write", "Skill", "SendMessage", "TaskStop", "NotebookEdit", "Monitor", "Workflow", "EnterWorktree", "ExitWorktree", "CronCreate", "PushNotification", "WebFetch"] }, ...scenario.settings })],
         ...(scenario.claudeArgs ?? []),
         scenario.prompt ?? "MAIN go",
       ],
@@ -590,27 +481,6 @@ const pi = (scenario: Scenario) =>
 
 // ---------------------------------------------------------------- comparison
 
-/** Stop before the first prompt unless `pi` loads redirect.mjs: its requests would reach Anthropic. */
-async function requireRedirect(): Promise<void> {
-  const server = http.createServer((_request, response) => {
-    redirected = true;
-    response.end();
-  });
-  await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  const child = spawn("pi", ["--version"], {
-    stdio: "ignore",
-    env: {
-      ...process.env,
-      PI_BENCH_UPSTREAM: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-      NODE_OPTIONS: `--import=${pathToFileURL(join(import.meta.dirname, "redirect.mjs")).href}`,
-    },
-  });
-  await new Promise((done, failed) => child.once("close", done).once("error", failed));
-  server.closeAllConnections();
-  server.close();
-  if (!redirected) throw new Error("`pi` did not load bench/redirect.mjs, so its requests would go to Anthropic. Nothing was sent; use the npm package of Pi.");
-}
-
 let different = 0;
 try {
   await requireRedirect();
@@ -618,37 +488,10 @@ try {
   for (const [name, scenario] of Object.entries(SCENARIOS)) {
     if (wanted.length && !wanted.some((part) => name.includes(part))) continue;
     const [native, ported] = [await claude(scenario), await pi(scenario)];
-    const only = (left: string[], right: string[]) => left.filter((text) => !right.includes(text));
-    const missing = only(native.told, ported.told);
-    const extra = only(ported.told, native.told);
-    const sameOutput = comparable(native.output) === comparable(ported.output);
-    const sameEffort = JSON.stringify(native.efforts.sort()) === JSON.stringify(ported.efforts.sort());
-    const same = !missing.length && !extra.length && sameOutput && sameEffort;
-    if (!same) different += 1;
-    console.log(`${same ? "same     " : "DIFFERENT"} ${name}`);
-    if (same && !process.env.VERBOSE) continue;
-    const show = (label: string, texts: string[]) => texts.forEach((text) => console.log(`  ${label}: ${text.slice(0, process.env.VERBOSE ? 2_500 : 400).replaceAll("\n", "\n    ")}`));
-    if (process.env.LINES) {
-      const lines = (texts: string[]) => texts.flatMap((text) => text.split("\n"));
-      const [left, right] = [lines(missing), lines(extra)];
-      show("- Claude Code", only(left, right));
-      show("+ Pi", only(right, left));
-    } else {
-      show("only Claude Code tells Claude", missing);
-      show("only Pi tells Claude", extra);
-    }
-    if (process.env.VERBOSE) show("both tell Claude", native.told.filter((text) => ported.told.includes(text)));
-    if (!sameOutput) console.log(`  Claude Code printed: ${JSON.stringify(native.output.slice(-600))}\n  Pi printed:          ${JSON.stringify(ported.output.slice(-600))}`);
-    if (!sameEffort) console.log(`  effort in Claude Code: ${native.efforts.join(" | ")}\n  effort in Pi:          ${ported.efforts.join(" | ")}`);
+    if (!report(name, native, ported)) different += 1;
   }
 } finally {
-  rmSync(work, { recursive: true, force: true });
-  // Claude Code keeps a workflow's transcripts in its own folder, named after the directory it ran in.
-  const projects = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"), "projects");
-  const ours = work.replace(/[^A-Za-z0-9]/gu, "-");
-  for (const name of existsSync(projects) ? readdirSync(projects) : []) {
-    if (name.startsWith(ours)) rmSync(join(projects, name), { recursive: true, force: true });
-  }
+  cleanUp();
 }
 console.log(different ? `${different} different` : "All the same");
 process.exitCode = different ? 1 : 0;

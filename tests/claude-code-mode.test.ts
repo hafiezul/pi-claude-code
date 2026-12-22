@@ -566,7 +566,7 @@ test("Claude Code mode, change_reasoning and ultrathink apply only to claude-cod
   fake.active = ["read", "bash", "edit", "write"];
   await emit(fake, "session_start", {}, anthropic);
   assert.deepEqual(fake.active.sort(), ["bash", "edit", "read", "write"]);
-  assert.deepEqual(await emit(fake, "input", { text: "ultrathink about it" }, anthropic), [{ action: "continue" }, { action: "continue" }]);
+  assert.ok((await emit(fake, "input", { text: "ultrathink about it" }, anthropic)).every((result: any) => result.action === "continue"));
   assert.equal(thinking, "medium", "ultrathink is left to Pi there");
 
   // The claude-code provider keeps the whole mode, per-message effort tool included.

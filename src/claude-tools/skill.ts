@@ -16,6 +16,7 @@ import { claudeConfigDir } from "../claude-md.ts";
 import { queuedCommandCall } from "../command-reply.ts";
 import { applyReviewChoices } from "../review-arguments.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
+import { workflowPrompt } from "./workflow.ts";
 import { activePrimaryCwd, emitSteerMessage, getSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "./state.ts";
 
 const skillParameters = Type.Object(
@@ -101,6 +102,15 @@ export async function localSkillInstructions(ctx: Partial<ExtensionContext>, nam
   return (await loadLocalSkill(ctx, name, args).catch(() => undefined))?.instructions;
 }
 
+/** Commands of this extension and of Pi that only the user can run, by what Claude Code calls them. */
+const UI_COMMANDS: Record<string, string> = {
+  goal: "UI command",
+  fast: "UI command",
+  model: "UI command",
+  effort: "UI command",
+  "output-style": "built-in CLI command",
+};
+
 export const claudeSkillTool = defineTool({
   name: "Skill",
   label: "Skill",
@@ -124,6 +134,17 @@ export const claudeSkillTool = defineTool({
 
     // Claude Code's built-in commands and skills (code-review, simplify, loop, claude-api, ...) come from the local Claude Code.
     const skill = params.skill.trim().replace(/^\//u, "");
+    const uiCommand = Object.hasOwn(UI_COMMANDS, skill) ? UI_COMMANDS[skill] : undefined;
+    if (uiCommand) {
+      throw new Error(`<tool_use_error>${skill} is a ${uiCommand}, not a skill. Ask the user to run /${skill} themselves — it cannot be invoked via the Skill tool.</tool_use_error>`);
+    }
+    if (getSessionState(ctx).workflowsOn) {
+      const started = await workflowPrompt(skill, params.args?.trim() || undefined, activePrimaryCwd(ctx));
+      if (started) {
+        emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, started);
+        return { content: [{ type: "text", text: `Launching skill: ${skill}` }], details: { skill, baseDir: "workflow" } };
+      }
+    }
     const name = resolveClaudeCodeSkillName(skill);
     if (!name) throw new Error(`<tool_use_error>Unknown skill: ${params.skill}</tool_use_error>`);
     if (isUserOnlySkill(name)) throw new Error(`<tool_use_error>${userOnlySkillError(skill)}</tool_use_error>`);
