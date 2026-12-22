@@ -4,6 +4,7 @@ import {
   CLAUDE_CODE_MODELS,
   modelFromDiscovery,
   nativeModel,
+  routeIdentity,
   supportsDisabledThinking,
   supportsNativeToolChanges,
 } from "../src/model-catalog.ts";
@@ -26,6 +27,18 @@ test("fallback catalog matches Claude Code's selectable model families", () => {
   assert.equal(supportsNativeToolChanges("claude-opus-5-5"), true);
   assert.equal(supportsNativeToolChanges("claude-fable-5-1"), true);
   assert.equal(supportsNativeToolChanges("claude-sonnet-5"), false);
+});
+
+test("a route keeps its identity when discovery names it by an alias", () => {
+  const id = "claude-discovered-9";
+  assert.equal(nativeModel(id), id);
+  assert.equal(routeIdentity(id), id);
+  modelFromDiscovery({ value: "discovered", resolvedModel: id, displayName: "Discovered", description: "" });
+  assert.equal(nativeModel(id), "discovered");
+  assert.equal(routeIdentity(id), id);
+  // The 1M context variant is a different model to Claude Code.
+  modelFromDiscovery({ value: "discovered[1m]", resolvedModel: `${id}[1m]`, displayName: "Discovered", description: "" });
+  assert.equal(routeIdentity(id), `${id}[1m]`);
 });
 
 test("maps discovered aliases to stable canonical Pi model ids", () => {

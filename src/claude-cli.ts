@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants, existsSync } from "node:fs";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { constants as fsConstants, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { access, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,7 +53,10 @@ export interface ClaudeStatus {
 }
 
 export interface RunClaudeInput {
+  /** The name Claude Code is started with. */
   model: string;
+  /** What `model` stands for, when an alias can (see `routeIdentity`). A process is reused by this. */
+  modelIdentity?: string;
   /** Working directory exposed to Claude and used for Pi tool paths. */
   cwd?: string;
   frames: NativeFrame[];
@@ -741,8 +744,7 @@ function requestMessages(body: Buffer | undefined): NativeRequestMessage[] | und
   }
 }
 
-function deriveInitialSystemMessages(body: Buffer | undefined): unknown[] | undefined {
-  const messages = requestMessages(body);
+function deriveInitialSystemMessages(messages: NativeRequestMessage[] | undefined): unknown[] | undefined {
   if (messages?.[0]?.role !== "user") return undefined;
   let end = 1;
   while (messages[end]?.role === "system") end += 1;
@@ -1136,6 +1138,12 @@ export function rewriteInitialRequest(
   if (first?.role !== "user" || !Array.isArray(first.content)) {
     throw new Error("Claude Code request is missing its initial user message");
   }
+  // Replayed history without a snapshot: it came from another provider, or compaction kept
+  // no turn that holds one. This turn stores the snapshot derived here, so use it already;
+  // otherwise the next request would place these messages differently and miss the cache.
+  if (messages?.some((message) => message.role === "assistant")) {
+    initialSystemMessages ??= deriveInitialSystemMessages(messages);
+  }
   if (messages) restoreCanonicalUserContent(messages, frames);
   if (messages && !keepThinking) withoutReplayedThinking(messages);
 
@@ -1308,12 +1316,39 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
       claudeTools: input.claudeTools ?? [],
       keepThinking: input.keepThinking === true,
       fastMode: input.fastMode === true,
-      model: input.model,
+      model: input.modelIdentity ?? input.model,
       systemPrompt: input.systemPrompt,
       timeoutMs,
       upstreamUrl: input.upstreamUrl ?? "https://api.anthropic.com",
     }),
   };
+}
+
+const processFolders = new Set<string>();
+
+/** Pi exits without waiting for processes to close, so what is left then goes here. */
+function removeProcessFolders(): void {
+  for (const root of processFolders) {
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch {
+      // Nothing more can be done while exiting.
+    }
+  }
+}
+
+function createProcessFolder(): string {
+  // Synchronous, so an exit can't come between creating the folder and noting it.
+  const root = mkdtempSync(join(tmpdir(), "pi-claude-code-"));
+  if (processFolders.size === 0) process.on("exit", removeProcessFolders);
+  processFolders.add(root);
+  return root;
+}
+
+async function removeProcessFolder(root: string): Promise<void> {
+  await rm(root, { recursive: true, force: true });
+  processFolders.delete(root);
+  if (processFolders.size === 0) process.off("exit", removeProcessFolders);
 }
 
 const STREAM_EVENT_PREFIX = '{"type":"stream_event"';
@@ -1350,7 +1385,7 @@ class ClaudeProcess {
     input.signal?.throwIfAborted();
     const command = await readyClaudeCommand({ ...process.env, ...input.env }, input.signal);
 
-    const root = await mkdtemp(join(tmpdir(), "pi-claude-code-"));
+    const root = createProcessFolder();
     const toolsPath = join(root, "tools.json");
     const settingsPath = join(root, "settings.json");
     const systemPath = join(root, "system.md");
@@ -1456,7 +1491,7 @@ class ClaudeProcess {
       relay?.abort();
       if (child && child.exitCode === null) killProcessTree(child);
       await relay?.close();
-      await rm(root, { recursive: true, force: true });
+      await removeProcessFolder(root);
       throw error;
     }
   }
@@ -1681,7 +1716,7 @@ class ClaudeProcess {
           requestId: this.relay.requestId,
         },
         initialSystemMessages:
-          input.initialSystemMessages ?? deriveInitialSystemMessages(this.relay.originalRequestBody),
+          input.initialSystemMessages ?? deriveInitialSystemMessages(requestMessages(this.relay.originalRequestBody)),
         rateLimit,
       };
     } finally {
@@ -1693,7 +1728,7 @@ class ClaudeProcess {
   async close(): Promise<void> {
     this.closeNow();
     await Promise.allSettled([this.readTask, this.exitOutcome, this.relay.close()]);
-    await rm(this.root, { recursive: true, force: true });
+    await removeProcessFolder(this.root);
   }
 
   private closeNow(): void {
