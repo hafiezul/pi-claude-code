@@ -124,7 +124,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   const started = async () => (await log()).filter((entry) => entry.event === "start").map((entry) => entry.pid);
   const framesOf = async (pid: number) => (await log()).flatMap((entry) => (entry.pid === pid && entry.frame ? [entry.frame] : []));
   const env: Record<string, string> = { PI_CLAUDE_CODE_COMMAND: executable };
-  const ask = (frames: NativeFrame[], options: { sessionId?: string; signal?: AbortSignal; model?: string; modelIdentity?: string } = {}) =>
+  const ask = (frames: NativeFrame[], options: { sessionId?: string; signal?: AbortSignal; model?: string } = {}) =>
     runClaudeRequest({
       model: "sonnet",
       cwd: root,
@@ -187,15 +187,12 @@ test("a prepared process is dropped when the history changed during the tool cal
   assert.equal(cachedClaudeProcessCount(), 1);
 });
 
-test("a prepared process is used when discovery renames the model meanwhile", async (t) => {
+test("a prepared process is dropped when the model changed during the tool call", async (t) => {
   const { ask, started } = await setup(t);
-  const modelIdentity = "claude-opus-5-6";
-  const call = await ask([user("use the tool")], { model: modelIdentity, modelIdentity });
+  const call = await ask([user("use the tool")], { model: "claude-opus-5-6" });
   const next = [past(user("use the tool")), assistant(call.message.content), toolResult("x")];
-  await ask(next, { model: "opus", modelIdentity });
-  assert.equal((await started()).length, 2);
-  // A different model behind the same name still gets its own process.
-  await ask([...next.slice(0, -1), past(toolResult("x")), assistant([{ type: "text", text: "done" }]), user("hi")], { model: "opus", modelIdentity: "claude-opus-5-7" });
+  await until(async () => (await started()).length === 2, "the standby has started");
+  await ask(next, { model: "claude-opus-5-5" });
   assert.equal((await started()).length, 3);
 });
 

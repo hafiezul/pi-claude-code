@@ -72,8 +72,15 @@ Its relay refuses every request until the turn begins, so it sends nothing to
 Anthropic while it waits. A session briefly has two processes while the model
 writes the call; after that the standby counts as one of the two retained
 processes, expires like them, and is discarded if the next request doesn't match
-its history or settings. The model counts by what its name stands for
-(`routeIdentity`), since discovery can rename it to an alias mid-session.
+its history or settings.
+
+Claude Code is always started with a full model id (`modelRoute`), never an
+alias. What an alias means depends on Claude Code's version: with 2.1.354,
+`opus` became Opus 5.6. `default` also depends on its feature flags, which are
+on in discovery and off in workers. So `default` runs the model that discovery
+named, and keeps that name in its `baseUrl`: `pi -p`, which subagents use, reads
+Pi's saved catalog without running discovery. A release that Pi doesn't know yet
+gets the flags and prices of the one before it (`builtinModel`).
 
 Each process has a private temporary folder with its settings, system prompt and
 tool list. It is removed when the process closes, or when Pi exits first.
@@ -337,7 +344,7 @@ and for code-review the level and flags, so nothing is bundled:
 - `parseCapturedCommand` takes the first user message's text without
   Claude Code's `<system-reminder>` blocks (account e-mail, session details).
   It reads only the layout Claude Code is recorded to send (2.1.339 to
-  2.1.352): each reminder is a text block of its own with one opening and one
+  2.1.355): each reminder is a text block of its own with one opening and one
   closing tag, and the command's blocks never start or end with one, though
   they may quote the tags inside (security-review's diff). `commandBlock`
   drops such a reminder block and refuses any block that mixes a reminder with

@@ -10,10 +10,10 @@ import {
   CLAUDE_CODE_UNCAPTURED_TOOL_NAMES,
 } from "./claude-tools/names.ts";
 import { claudeCodeToolsMode, envFlagEnabled } from "./env.ts";
-import { PROVIDER_ID } from "./model-catalog.ts";
+import { PROVIDER_ID, resolvedModelId } from "./model-catalog.ts";
 
 /** The Claude Code release this fork's tool definitions and relay were checked against. */
-export const TESTED_CLAUDE_CODE_VERSION = "2.1.352";
+export const TESTED_CLAUDE_CODE_VERSION = "2.1.355";
 
 /** The tools Claude Code mode cannot work without (`--tools` requires them, see claude-prompt.ts). */
 const REQUIRED_TOOLS = ["Read", "Edit", "Write", "Bash"] as const;
@@ -202,7 +202,7 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
     // capture reports a missing or logged-out Claude Code itself.
     try {
       const prompt = await captureClaudeCodePrompt({
-        model: claudeCodeModelId(model.id),
+        model: claudeCodeModelId(resolvedModelId(model)),
         cwd: input.cwd,
         env: modeEnv,
         signal: input.signal,

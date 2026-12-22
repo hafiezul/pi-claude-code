@@ -35,7 +35,7 @@ import { SUBAGENT_DIRECT_TOOLS_ENV, SUBAGENT_TOOLS_ENV } from "./claude-tools/ag
 import { activePrimaryCwd, disposeSessionState, emitSteerMessage, getSessionState } from "./claude-tools/state.ts";
 import { registerClaudeCodeTools, type DeferredExposureMode } from "./claude-tools/tools.ts";
 import { claudeCodeToolsMode, settingOn } from "./env.ts";
-import { PROVIDER_ID, supportsEffortMessages } from "./model-catalog.ts";
+import { PROVIDER_ID, resolvedModelId, supportsEffortMessages } from "./model-catalog.ts";
 
 /**
  * Claude Code mode: while a model from this extension's `claude-code` provider (the
@@ -300,12 +300,12 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
 
   // Claude Code's prompt and tool definitions, cached by Claude Code model id and folder.
   let prompts = new Map<string, Promise<ClaudeCodePrompt>>();
-  const promptKey = (model: Model<Api>, cwd: string) => JSON.stringify([claudeCodeModelId(model.id), cwd]);
+  const promptKey = (model: Model<Api>, cwd: string) => JSON.stringify([claudeCodeModelId(resolvedModelId(model)), cwd]);
   const claudeCodePrompt = (model: Model<Api>, cwd: string): Promise<ClaudeCodePrompt> => {
     const key = promptKey(model, cwd);
     let prompt = prompts.get(key);
     if (!prompt) {
-      prompt = captureClaudeCodePrompt({ model: claudeCodeModelId(model.id), cwd }).then((captured) => {
+      prompt = captureClaudeCodePrompt({ model: claudeCodeModelId(resolvedModelId(model)), cwd }).then((captured) => {
         // Re-register Pi's tool definitions with Claude Code's exact captured descriptions
         // and schemas so direct mode, codemode `on`, and codemode `only` all see them.
         registrar.applyCapturedDefinitions(captured.tools);

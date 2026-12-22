@@ -60,7 +60,7 @@ thinking-level fix is always on for models that support it.
 
 **Check that it works:** run `/claude-code-status` with a `claude-code` model
 selected. It checks that Claude Code is installed and logged in, its version
-against the one this fork was tested with (2.1.352; a newer or older version
+against the one this fork was tested with (2.1.355; a newer or older version
 passes when the prompt capture below reads all its tool definitions), your
 `PI_CLAUDE_CODE_*` settings, that Claude Code mode is on with its tools
 active, that Claude Code's prompt can be read for the current model and
@@ -81,8 +81,8 @@ inserts its own
 instead of Pi's. Changing the top-level effort can also invalidate the prompt
 cache.
 
-**The fix.** On models with per-message effort (Opus 5 and 5.5, Sonnet 5.5,
-Haiku 5.5, Fable 5.1 and 5.2), the extension:
+**The fix.** On models with per-message effort (Opus 5, 5.5 and 5.6, Sonnet 5.5
+and 5.6, Haiku 5.5, Fable 5.1 and 5.2), the extension:
 
 - keeps the top-level effort fixed at `medium` and binds thinking with
   `prefix_mismatch_behavior: drop_block`, so the cached prompt never changes;
@@ -142,7 +142,7 @@ Code talks only to a local recorder), so Pi's tool declarations carry Claude
 Code's own text and tools added mid-session keep the prompt cache. If that
 fails, the turn still runs, with Claude Code's own tool list.
 
-- **Tools.** Claude gets every built-in tool Claude Code 2.1.352 declares,
+- **Tools.** Claude gets every built-in tool Claude Code 2.1.355 declares,
   with Claude Code's own names, descriptions and schemas, and the same result
   wording. Pi runs every call, so approvals and history work as before.
   `Read`, `Edit`, `Write`, `Bash`, `Glob` and `Grep` replace Pi's `read`,
