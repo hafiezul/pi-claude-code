@@ -11,9 +11,8 @@ import { workerSettings } from "./claude-cli.ts";
 import { claudeConfigDir } from "./claude-md.ts";
 import { captureClaudeCodeRequest } from "./claude-prompt.ts";
 import { activePrimaryCwd } from "./claude-tools/state.ts";
-import { envFlagEnabled } from "./env.ts";
+import { claudeCodeEnv, envFlagEnabled } from "./env.ts";
 import { PROVIDER_ID, supportsFastMode } from "./model-catalog.ts";
-import { claudeCodeEnv } from "./provider.ts";
 
 /** Anthropic beta header enabling fast mode (`speed: "fast"`). Verified against Claude Code 2.1.352. */
 export const FAST_MODE_BETA = "fast-mode-2026-02-01";

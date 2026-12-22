@@ -3,7 +3,8 @@ import { registerClaudeCodeCommands } from "./claude-commands.ts";
 import { isClaudeModel, registerClaudeCodeMode } from "./claude-mode.ts";
 import { registerClaudeSessionCommands } from "./claude-session-options.ts";
 import { isKnownClaudeCodeToolName } from "./claude-tools/names.ts";
-import { claudeCodeEnv, createClaudeCodeProvider } from "./provider.ts";
+import { claudeCodeEnv } from "./env.ts";
+import { createClaudeCodeProvider } from "./provider.ts";
 import { formatSelfCheck, runSelfCheck } from "./self-check.ts";
 
 /**

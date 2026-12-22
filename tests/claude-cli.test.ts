@@ -16,8 +16,11 @@ import {
   withoutReplayedThinking,
 } from "../src/claude-cli.ts";
 import type { CacheRetention } from "../src/cache-retention.ts";
+import { rememberBilling } from "../src/cache-retention.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
+
+import { PromptCache } from "../bench/prompt-cache.ts";
 
 type Block = Record<string, unknown>;
 type WireMessage = { role: string; content: unknown };
@@ -913,10 +916,22 @@ test("never sends more than four breakpoints", () => {
               assert.deepEqual(lastBlockMarker(tail), nativeMarker, label);
             }
 
-            // Splitting the system prompt moves a marker; it doesn't add one.
+            // A split system prompt always has a marker on the part all sessions share, and one
+            // before it: on the tools or else on Claude Code's identity line.
             const split = rewriteRequest({ system: claudeSystem(), tools, messages: wire }, initial, injections, canonical, undefined, "mpt");
             assert.ok(countMarkers(split) <= 4, `${label}: found ${countMarkers(split)} markers with a split prompt`);
-            assert.deepEqual(split.system.map((block) => block.cache_control), [undefined, undefined, nativeMarker, nativeMarker], label);
+            assert.deepEqual(
+              split.system.slice(0, 3).map((block) => block.cache_control),
+              [undefined, toolsMarked ? undefined : nativeMarker, nativeMarker],
+              label,
+            );
+            assert.equal(countMarkers(split.tools), toolsMarked ? 1 : 0, label);
+            if (initial || injections) {
+              const tail = split.messages.findLast((message) => countMarkers(message.content) > 0 || (message.content as Block[]).length > 0);
+              assert.deepEqual(lastBlockMarker(tail), nativeMarker, label);
+              // The session's own part has one only while the messages need no second one.
+              assert.equal(countMarkers(split.system[3]), markedMessages(split.messages).length > 1 ? 0 : 1, label);
+            }
           }
         }
       }
@@ -941,13 +956,127 @@ test("caches what sessions share of the system prompt apart from the session's o
     assert.deepEqual(shared(one), shared(two));
     assert.deepEqual(one.rewritten.system[2], { ...text("Claude Code's prompt\n\ntool documentation\n\n"), cache_control: nativeMarker });
     assert.deepEqual(one.rewritten.system[3], { ...text("<cwd>\n/work/one\n</cwd>"), cache_control: nativeMarker });
-    assert.equal(countMarkers(one.rewritten.tools), 0, "the tools are part of the shared prefix");
+    assert.equal(countMarkers(one.rewritten.tools), 1, "the tools can be read on their own");
   }
 
   // Claude Code added something after Pi's prompt: leave the request as it is.
   const changed = session("/work/one", projectUpdate, "<cwd>\n/work/one\n</cwd>\n\nmore");
   assert.deepEqual(changed.rewritten.system.map((block) => block.cache_control), [undefined, undefined, nativeMarker]);
   assert.equal(countMarkers(changed.rewritten.tools), 1);
+});
+
+test("reads as much from the cache as sessions have in common, and never pays twice in one", () => {
+  const long = (name: string) => `${name} `.repeat(2_000);
+  const request = (cwd: string, skills: string, messages: WireMessage[]) => {
+    const sessionPrompt = `<cwd>\n${cwd}\n</cwd>`;
+    const system = [...claudeSystem().slice(0, 2), { ...text(`${long("prompt")}${skills}${long("documentation")}${sessionPrompt}`), cache_control: nativeMarker }];
+    const tools = [{ ...piTools()[0], description: long("tool") }];
+    return rewriteRequest({ system, tools, messages }, environment(), [], messages, undefined, sessionPrompt);
+  };
+  const first: WireMessage[] = [{ role: "user", content: [text("hi")] }];
+  const cache = new PromptCache();
+  const start = cache.request(request("/work/one", "", first), 0);
+  assert.equal(start.read, 0);
+
+  // Another folder reads all but its own part.
+  const folder = cache.request(request("/work/two", "", first), 1_000);
+  assert.ok(folder.read > start.write1h * 0.9, JSON.stringify(folder));
+
+  // Something in the shared part differs: the tools before it are still read.
+  const toolTokens = Math.floor(long("tool").length / 2.9);
+  const skills = cache.request(request("/work/three", "another skill", first), 2_000);
+  assert.ok(skills.read >= toolTokens && skills.read < toolTokens * 1.2, JSON.stringify(skills));
+
+  // Later turns of the session read everything before their new messages.
+  const messages = [...first];
+  let written = start.write1h;
+  for (let turn = 1; turn <= 5; turn++) {
+    messages.push({ role: "assistant", content: [text(`answer ${turn}`)] }, { role: "user", content: [text(`query ${turn}`)] });
+    const usage = cache.request(request("/work/one", "", messages), 2_000 + turn * 1_000);
+    assert.equal(usage.read, written, `turn ${turn}`);
+    written += usage.write1h;
+  }
+});
+
+test("keeps a cache lifetime of five minutes on usage credits, though a new Claude Code asks for an hour", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-credits-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(() => rememberBilling({ apiKey: false, usageCredits: false }));
+  t.after(() => closeClaudeProcesses());
+  const markers: unknown[] = [];
+  const upstream = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      markers.push(lastBlockMarker(JSON.parse(Buffer.concat(chunks).toString("utf8")).messages.at(-1)));
+      const usage = { input_tokens: 3, output_tokens: 1 };
+      const events = [
+        { type: "message_start", message: { id: "m1", role: "assistant", content: [], usage } },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
+        { type: "content_block_stop", index: 0 },
+        { type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+        { type: "message_stop" },
+      ];
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+    });
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => upstream.close(() => resolve())));
+
+  // Like Claude Code, it marks the first request of a process with an hour, then reports who pays.
+  const script = join(root, "fake-claude.mjs");
+  await writeFile(
+    script,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+for await (const line of readline.createInterface({input: process.stdin})) {
+  const {message} = JSON.parse(line);
+  const cache_control = {type: "ephemeral", ttl: "1h"};
+  const response = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {method: "POST", body: JSON.stringify({
+    system: [{type: "text", text: "prompt", cache_control}], messages: [{role: "user", content: [{...message.content[0], cache_control}]}],
+  })});
+  await response.text();
+  if (process.env.FAKE_OVERAGE) console.log(JSON.stringify({type: "rate_limit_event", rate_limit_info: {status: "allowed", isUsingOverage: process.env.FAKE_OVERAGE === "1"}}));
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false}));
+}
+`,
+    "utf8",
+  );
+  const executable = process.platform === "win32" ? join(root, "fake-claude.cmd") : script;
+  if (executable !== script) await writeFile(executable, `@ECHO off\r\n"${process.execPath}" "${script}" %*\r\n`, "utf8");
+  await chmod(executable, 0o755);
+
+  const send = async (overage: string, env: Record<string, string> = {}) => {
+    await runClaudeRequest({
+      model: "claude-opus-5-5",
+      cwd: root,
+      frames: [{ type: "user", message: { role: "user", content: [text("hi")] } }],
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: {},
+      env: { PI_CLAUDE_CODE_COMMAND: executable, PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS: "1", FAKE_OVERAGE: overage, ...env },
+      upstreamUrl: `http://127.0.0.1:${(upstream.address() as { port: number }).port}`,
+      timeoutMs: 10_000,
+    });
+    return markers.at(-1);
+  };
+  assert.deepEqual(await send("1"), nativeMarker, "nothing is known before the first answer");
+  assert.deepEqual(await send(""), shortMarker);
+  // Claude Code reports only changes, so silence means it is still so.
+  assert.deepEqual(await send(""), shortMarker);
+  // Its docs: a lifetime you choose yourself holds on usage credits too.
+  assert.deepEqual(await send("", { CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }), nativeMarker);
+  assert.deepEqual(await send("", { ENABLE_PROMPT_CACHING_1H: "1" }), nativeMarker);
+  assert.deepEqual(await send("", { PI_CACHE_RETENTION: "long" }), nativeMarker);
+  // Back within the plan's limits.
+  assert.deepEqual(await send("0"), shortMarker);
+  assert.deepEqual(await send(""), nativeMarker);
 });
 
 const userFrame = (text: string) => ({

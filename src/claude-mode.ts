@@ -22,7 +22,7 @@ import {
   hydrateSessionOptions,
   resolveOutputStylePrompt,
 } from "./claude-session-options.ts";
-import { claudeCodeModelId, claudeCodeTools } from "./claude-prompt.ts";
+import { claudeCodeModelId, claudeCodeTools, type CapturedClaudeCodeTools } from "./claude-prompt.ts";
 import {
   CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS,
   CLAUDE_CODE_DEFERRED_TOOL_NAMES,
@@ -298,22 +298,27 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   let gitStatusSnapshot: Promise<string | undefined> | undefined;
   let ultrathinkRestore: string | undefined;
 
-  // Claude Code's tool definitions, once applied to Pi's tools, by Claude Code model id.
-  let definitions = new Map<string, Promise<void>>();
-  const applyClaudeCodeTools = (model: Model<Api>, cwd: string): Promise<void> => {
+  // Claude Code's tool definitions by Claude Code model id: they differ between models.
+  let definitions = new Map<string, Promise<CapturedClaudeCodeTools>>();
+  let wantedDefinitions: string | undefined;
+  const applyClaudeCodeTools = async (model: Model<Api>, cwd: string): Promise<void> => {
     const id = claudeCodeModelId(resolvedModelId(model));
-    let applied = definitions.get(id);
-    if (!applied) {
-      // Re-register Pi's tool definitions with Claude Code's exact captured descriptions
-      // and schemas so direct mode, codemode `on`, and codemode `only` all see them.
-      applied = claudeCodeTools({ model: id, cwd }).then((tools) => registrar.applyCapturedDefinitions(tools));
-      definitions.set(id, applied);
+    wantedDefinitions = id;
+    let captured = definitions.get(id);
+    if (!captured) {
+      captured = claudeCodeTools({ model: id, cwd });
+      definitions.set(id, captured);
       // A failed attempt is retried on the next turn, for example after `claude auth login`.
-      applied.catch(() => {
-        if (definitions.get(id) === applied) definitions.delete(id);
+      captured.catch(() => {
+        if (definitions.get(id) === captured) definitions.delete(id);
       });
     }
-    return applied;
+    const tools = await captured;
+    // Re-register Pi's tool definitions with Claude Code's exact captured descriptions and
+    // schemas so direct mode, codemode `on`, and codemode `only` all see them. Every time,
+    // since another model's may be registered now; definitions already in place are skipped.
+    // Not when the user has switched models during the capture.
+    if (wantedDefinitions === id) registrar.applyCapturedDefinitions(tools);
   };
 
   const wanted = (ctx: ExtensionContext) => modeEnabled && isClaudeModel(ctx.model);

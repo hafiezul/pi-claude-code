@@ -1,5 +1,5 @@
 import type { CacheRetention } from "@earendil-works/pi-ai";
-import { envFlagEnabled } from "./env.ts";
+import { claudeCodeEnv, envFlagEnabled } from "./env.ts";
 
 export type { CacheRetention };
 
@@ -63,6 +63,42 @@ export function relayCacheControl(retention: CacheRetention | undefined, request
 }
 
 /**
+ * How the login pays, as last seen. Claude Code asks for one hour only while a subscription
+ * pays from its plan. Until something says otherwise, that is the case: this provider is
+ * made for it.
+ */
+const billing = { apiKey: false, usageCredits: false };
+
+/** Record how the login pays: from `claude auth status` and from each response's rate limits. */
+export function rememberBilling(seen: Partial<typeof billing>): void {
+  Object.assign(billing, seen);
+}
+
+/** The lifetime the user chose for conversations with Claude Code's variables, in its order. */
+function chosenCacheTtl(env: Record<string, string | undefined>): "5m" | "1h" | undefined {
+  if (envFlagEnabled(env[FORCE_5M_ENV])) return "5m";
+  const chosen = env[MAIN_CACHE_TTL_ENV]?.trim();
+  if (chosen === "5m" || chosen === "1h") return chosen;
+  return envFlagEnabled(env[ENABLE_1H_ENV]) ? "1h" : undefined;
+}
+
+/**
+ * The retention to send a request with: the one someone asked for, five minutes while the
+ * account draws on usage credits, or undefined for Claude Code's own choice. Claude Code
+ * makes the same choice on credits, but learns about them from its own responses, and here
+ * every tool call is followed by a new process: each would write the cache for an hour, at
+ * 2x the input price instead of 1.25x. A lifetime the user chose holds on credits too.
+ */
+export function requestRetention(
+  cacheRetention: CacheRetention | undefined,
+  env?: Record<string, string | undefined>,
+): CacheRetention | undefined {
+  const asked = resolveCacheRetention(cacheRetention, env);
+  if (asked) return asked;
+  return billing.usageCredits && !chosenCacheTtl({ ...process.env, ...env }) ? "short" : undefined;
+}
+
+/**
  * The lifetime to start a subagent's Claude Code with. A subagent is a process of its own
  * here, so Claude Code takes it for a conversation; in Claude Code itself subagents get five
  * minutes, unless the user chose otherwise with these same variables.
@@ -74,12 +110,27 @@ export function subagentCacheTtl(env: Record<string, string | undefined> = proce
 }
 
 /**
- * Cache lifetimes in seconds for Pi's model catalog, which Pi's cache warming goes by. Its
- * "short" also stands for "not set", so it has to be the lifetime such a request really gets:
- * with 300 seconds Pi would keep refreshing an entry that lives for an hour.
+ * Cache lifetimes in seconds, which Pi's cache warming goes by. Its "short" also stands for
+ * "not set", so it has to be the lifetime such a request really gets: with 300 seconds Pi
+ * would keep refreshing an entry that lives for an hour, and with 3,600 it would let one
+ * expire that lives for five minutes.
  */
-export function promptCacheLifetimes(env: Record<string, string | undefined> = process.env): { short: number; long: number } {
-  const fiveMinutes =
-    env[CACHE_RETENTION_ENV] === "short" || envFlagEnabled(env[FORCE_5M_ENV]) || env[MAIN_CACHE_TTL_ENV]?.trim() === "5m";
-  return { short: fiveMinutes ? 300 : 3_600, long: 3_600 };
+export function promptCacheLifetimes(env: Record<string, string | undefined> = claudeCodeEnv()): { short: number; long: number } {
+  const planPays = !billing.apiKey && !billing.usageCredits;
+  const ttl =
+    resolveCacheRetention(undefined, env) === "short" ? "5m" : (chosenCacheTtl(env) ?? (planPays ? "1h" : "5m"));
+  return { short: ttl === "5m" ? 300 : 3_600, long: 3_600 };
 }
+
+/**
+ * The `promptCache` of every model of this provider. Pi reads it at each request, and it is
+ * worked out then: the login, usage credits and provider-scoped settings can change or
+ * become known after the catalog was built. A copy in Pi's saved catalog is a plain value
+ * from another process, so the provider puts this one back (see `createClaudeCodeProvider`).
+ */
+export const PROMPT_CACHE: { readonly short: number; readonly long: number } = {
+  get short() {
+    return promptCacheLifetimes().short;
+  },
+  long: 3_600,
+};

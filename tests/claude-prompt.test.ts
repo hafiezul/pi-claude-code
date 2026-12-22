@@ -101,7 +101,7 @@ async function fakeClaude(t: test.TestContext, mode: "capture" | "logged-out"): 
 import {readFileSync, writeFileSync} from "node:fs";
 const args = process.argv.slice(2);
 if (args[0] === "auth") {
-  console.log(JSON.stringify({loggedIn: ${mode === "capture"}, authMethod: "claude.ai"}));
+  console.log(JSON.stringify({loggedIn: ${mode === "capture"}, authMethod: "claude.ai", subscriptionType: process.env.FAKE_PLAN, email: "x@y.z"}));
   process.exit(0);
 }
 const append = readFileSync(args[args.indexOf("--append-system-prompt-file") + 1], "utf8");
@@ -109,7 +109,7 @@ writeFileSync(${JSON.stringify(log)}, JSON.stringify({args, cwd: process.cwd(), 
 const body = {
   model: args[args.indexOf("--model") + 1],
   system: [{type: "text", text: "x-anthropic-billing-header: test"}, {type: "text", text: "You are Claude Code."}, {type: "text", text: "Harness rules\\n\\n" + append}],
-  tools: ["Read", "Edit", "Write", "Bash"].map(name => ({name, description: "CC " + name, input_schema: {type: "object", properties: {}}})),
+  tools: ["Read", "Edit", "Write", "Bash"].map(name => ({name, description: "CC " + name + (process.env.FAKE_BY_MODEL ? " for " + args[args.indexOf("--model") + 1] : ""), input_schema: {type: "object", properties: {}}})),
   messages: [{role: "user", content: "hi"}, {role: "system", content: [{type: "text", text: "# Environment\\ncwd " + process.cwd()}]}],
 };
 const response = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {method: "POST", body: JSON.stringify(body)});
@@ -203,6 +203,89 @@ test("caches captured tool definitions for every folder and invalidates on binar
   assert.equal(await ran(), true, "upgraded binary should invalidate cache");
   const left = await fs.readdir(cacheDir);
   assert.deepEqual([old, "1.json", "tools-old.json", "tools-recent.json", "notes.txt"].map((name) => left.includes(name)), [false, true, false, true, true]);
+});
+
+test("captures the tool definitions again for another login or for settings that can change them", async (t) => {
+  const fake = await fakeClaude(t, "capture");
+  const cacheDir = join(fake.cwd, "cache");
+  const fs = await import("node:fs/promises");
+  /** Whether Claude Code ran for these settings, rather than the cache. */
+  const captures = async (env: Record<string, string> = {}) => {
+    await fs.rm(fake.log, { force: true });
+    // The status of a login is remembered for a while, by PATH among others.
+    const PATH = `${process.env.PATH}${env.FAKE_PLAN ? `:/${env.FAKE_PLAN}` : ""}`;
+    await claudeCodeTools({ model: "claude-haiku-5-5", cwd: fake.cwd, env: { PI_CLAUDE_CODE_COMMAND: fake.executable, PATH, ...env }, cacheDir });
+    return !!(await fs.stat(fake.log).catch(() => undefined));
+  };
+  assert.equal(await captures(), true);
+  assert.equal(await captures(), false);
+  const others: Array<Record<string, string>> = [
+    { FAKE_PLAN: "pro" },
+    { FAKE_PLAN: "max" },
+    { CLAUDE_CONFIG_DIR: join(fake.cwd, "work") },
+    { PI_CLAUDE_CODE_CONFIG_DIR: join(fake.cwd, "home") },
+    { CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1" },
+    { CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS: "5000" },
+    // ScheduleWakeup's description names the cache lifetime.
+    { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" },
+    { FORCE_PROMPT_CACHING_5M: "1" },
+  ];
+  for (const env of others) {
+    assert.equal(await captures(env), true, JSON.stringify(env));
+    assert.equal(await captures(env), false, JSON.stringify(env));
+  }
+  // Pi started from a Claude Code session inherits that session's own variables.
+  const session = { CLAUDE_CODE_SESSION_ID: "1", CLAUDE_CODE_CHILD_SESSION: "1", CLAUDE_CODE_MESSAGING_SOCKET: "/tmp/1", CLAUDE_CODE_ENTRYPOINT: "cli" };
+  assert.equal(await captures(session), false);
+  // The e-mail address only goes into the key's hash.
+  for (const name of await fs.readdir(cacheDir)) {
+    assert.doesNotMatch(name + (await fs.readFile(join(cacheDir, name), "utf8")), /x@y\.z/u);
+  }
+});
+
+test("switching back to a model brings back its own tool definitions", async (t) => {
+  const fake = await fakeClaude(t, "capture");
+  const settings = { PI_CLAUDE_CODE_COMMAND: fake.executable, PI_CLAUDE_CODE_PROMPT_CACHE: "0", FAKE_BY_MODEL: "1" };
+  const previous = Object.fromEntries(Object.keys(settings).map((name) => [name, process.env[name]]));
+  Object.assign(process.env, settings);
+  t.after(() => {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const handlers = new Map<string, Array<(event: any, ctx: any) => unknown>>();
+  const registered = new Map<string, any>();
+  let active = ["read", "bash", "edit", "write"];
+  claudeCodeExtension({
+    registerProvider() {},
+    registerCommand() {},
+    registerTool: (definition: any) => registered.set(definition.name, definition),
+    on: (name: string, handler: (event: any, ctx: any) => unknown) => handlers.set(name, [...(handlers.get(name) ?? []), handler]),
+    getActiveTools: () => [...active],
+    setActiveTools: (names: string[]) => (active = [...names]),
+    sendMessage() {},
+    getThinkingLevel: () => "medium",
+    setThinkingLevel() {},
+    getSettings: () => ({}),
+  } as never);
+  const context = (id: string) => ({ model: { provider: "claude-code", api: "claude-code-stream-json", id }, cwd: fake.cwd, hasUI: false });
+  const emit = async (name: string, id: string) => {
+    for (const handler of handlers.get(name) ?? []) await handler({ text: "hi" }, context(id));
+  };
+  await emit("session_start", "claude-opus-5-5");
+  for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]) {
+    await emit("model_select", id);
+    await emit("input", id);
+    assert.equal(registered.get("Read")?.description, `CC Read for ${id}`);
+  }
+  // A capture that ends after the user has moved on doesn't replace the current model's.
+  await emit("model_select", "claude-haiku-5-5");
+  await emit("model_select", "claude-opus-5-5");
+  await emit("input", "claude-opus-5-5");
+  await claudeCodeTools({ model: "claude-haiku-5-5", cwd: fake.cwd });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(registered.get("Read")?.description, "CC Read for claude-opus-5-5");
 });
 
 test("claude-code models get Claude Code's captured tool definitions; other providers' Claude models stay on normal Pi", async (t) => {

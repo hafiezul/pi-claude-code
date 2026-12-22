@@ -11,7 +11,7 @@ import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { denyRulesForTools } from "./claude-tools/names.ts";
 import { claudeCodeToolsMode, envFlagEnabled } from "./env.ts";
-import { relayCacheControl, resolveCacheRetention, type CacheControl, type CacheRetention } from "./cache-retention.ts";
+import { relayCacheControl, rememberBilling, requestRetention, type CacheControl, type CacheRetention } from "./cache-retention.ts";
 import type { DiscoveredClaudeModel } from "./model-catalog.ts";
 import type {
   AnthropicStreamEvent,
@@ -37,6 +37,8 @@ export interface ClaudeStatus {
   subscription: boolean;
   authMethod?: string;
   plan?: string;
+  /** Changes with the account, its organization and its plan. A hash, since it covers the e-mail address. */
+  account?: string;
   detail?: string;
   command?: string;
   /**
@@ -95,7 +97,8 @@ export interface RunClaudeInput {
    * it: 5 minutes for "short" and for "none", 1 hour for "long". The relay never strips
    * Claude Code's markers (see `relayCacheControl`); callers that want no caching leave out
    * `sessionId` to run on a one-shot process instead.
-   * Unset, it is resolved from `PI_CACHE_RETENTION`, and without that Claude Code decides.
+   * Unset, it is resolved from `PI_CACHE_RETENTION`, and without that Claude Code decides,
+   * except on usage credits (see `requestRetention`).
    */
   cacheRetention?: CacheRetention;
   onEvent?: (event: AnthropicStreamEvent) => void;
@@ -263,7 +266,9 @@ export async function getClaudeStatus(
   // Pi checks the login when it starts, so the first request needn't check again.
   const key = readyStatusKey(env);
   if (status.loggedIn && status.command) {
-    readyStatusCache.set(key, { command: status.command, expires: Date.now() + READY_STATUS_TTL_MS });
+    readyStatusCache.set(key, { command: status.command, account: status.account, expires: Date.now() + READY_STATUS_TTL_MS });
+    // A long-lived token (`claude setup-token`) reports no plan either, but draws on one.
+    rememberBilling({ apiKey: !status.plan && !!status.authMethod?.startsWith("api_key") });
   } else {
     readyStatusCache.delete(key);
   }
@@ -315,12 +320,13 @@ async function checkClaudeStatus(env: Record<string, string>, signal?: AbortSign
     command,
     authMethod: typeof payload.authMethod === "string" ? payload.authMethod : undefined,
     plan,
+    account: loggedIn ? digest([payload.authMethod, payload.orgId, payload.email, plan, payload.planTier]) : undefined,
     detail: loggedIn ? undefined : LOGIN_HINT,
   };
 }
 
 const READY_STATUS_TTL_MS = 300_000;
-const readyStatusCache = new Map<string, { command: string; expires: number }>();
+const readyStatusCache = new Map<string, { command: string; account?: string; expires: number }>();
 
 function readyStatusKey(env: Record<string, string>): string {
   return JSON.stringify([
@@ -349,6 +355,17 @@ export async function readyClaudeCommand(
   if (!status.available || !status.command) throw new Error(INSTALL_HINT);
   if (!status.loggedIn) throw new Error(status.detail ?? LOGIN_HINT);
   return status.command;
+}
+
+/** The login of a Claude Code (`ClaudeStatus.account`), from the same short-lived cache; undefined when logged out. */
+export async function claudeAccount(
+  envInput: Record<string, string | undefined>,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const env = claudeEnvironment(envInput);
+  const cached = readyStatusCache.get(readyStatusKey(env));
+  if (cached && cached.expires > Date.now()) return cached.account;
+  return (await getClaudeStatus(env, signal)).account;
 }
 
 function isDiscoveredModel(value: unknown): value is DiscoveredClaudeModel {
@@ -835,25 +852,7 @@ function countMessageBreakpoints(messages: NativeRequestMessage[]): number {
  *    they were, latest first.
  */
 function setReplayCacheBreakpoints(messages: NativeRequestMessage[], budget: number, marker: CacheControl): void {
-  const userIndexes = messages
-    .map((message, index) => (message.role === "user" ? index : -1))
-    .filter((index) => index >= 0);
-  const replayed = userIndexes.length >= 3;
-
-  let tail = messages.length - 1;
-  while (tail >= 0 && !hasMarkableContent(messages[tail]!)) tail -= 1;
-
-  // The last marked block of each message, before markers are cleared.
-  const existing = messages.flatMap((message, index) => {
-    const blocks = messageBlocks(message);
-    const block = blocks.findLast((candidate) => candidate.cache_control);
-    return block ? [{ index, position: (message.content as unknown[]).indexOf(block), marker: block.cache_control }] : [];
-  });
-  const firstAssistant = messages.findIndex((message) => message.role === "assistant");
-  const end = firstAssistant < 0 ? messages.length : firstAssistant;
-  const anchorIndex = replayed
-    ? userIndexes.at(-2)!
-    : existing.findLast((entry) => entry.index < end && entry.index !== tail)?.index;
+  const { replayed, tail, existing, anchorIndex } = replayBreakpoints(messages);
   const extras = existing.filter(
     (entry) =>
       entry.index !== tail &&
@@ -876,6 +875,30 @@ function setReplayCacheBreakpoints(messages: NativeRequestMessage[], budget: num
     if (!replayed || setCacheBreakpoint(messages[anchorIndex]!, marker)) remaining -= 1;
   }
   for (const entry of extras.reverse().slice(0, Math.max(0, remaining))) restore(entry);
+}
+
+/** Where `setReplayCacheBreakpoints` wants its breakpoints, read before it clears any marker. */
+function replayBreakpoints(messages: NativeRequestMessage[]) {
+  const userIndexes = messages
+    .map((message, index) => (message.role === "user" ? index : -1))
+    .filter((index) => index >= 0);
+  const replayed = userIndexes.length >= 3;
+
+  let tail = messages.length - 1;
+  while (tail >= 0 && !hasMarkableContent(messages[tail]!)) tail -= 1;
+
+  // The last marked block of each message.
+  const existing = messages.flatMap((message, index) => {
+    const blocks = messageBlocks(message);
+    const block = blocks.findLast((candidate) => candidate.cache_control);
+    return block ? [{ index, position: (message.content as unknown[]).indexOf(block), marker: block.cache_control }] : [];
+  });
+  const firstAssistant = messages.findIndex((message) => message.role === "assistant");
+  const end = firstAssistant < 0 ? messages.length : firstAssistant;
+  const anchorIndex = replayed
+    ? userIndexes.at(-2)!
+    : existing.findLast((entry) => entry.index < end && entry.index !== tail)?.index;
+  return { replayed, tail, existing, anchorIndex };
 }
 
 function hasMarkableContent(message: NativeRequestMessage): boolean {
@@ -1008,9 +1031,11 @@ function injectNativeSystemMessages(
 /**
  * Give what all sessions share of the system prompt a cache breakpoint of its own, by
  * splitting Claude Code's last system block where `sessionPrompt` begins (see
- * system-prompt.ts). The text stays the same, and so does the number of breakpoints: the one
- * after the tools goes, since the tools are part of the shared prefix. False when the prompt
- * doesn't end as expected; the request then keeps its layout.
+ * system-prompt.ts). The text stays the same. Of the breakpoints before that block only the
+ * first stays: the one after the tools or, when the tools have none, after Claude Code's
+ * identity line. A session whose shared part differs after all (another set of skills, a
+ * newer Pi) then still reads the tools. False when the prompt doesn't end as expected; the
+ * request then keeps its layout.
  */
 function splitSystemPrompt(
   payload: { system?: unknown; tools?: unknown },
@@ -1022,9 +1047,8 @@ function splitSystemPrompt(
   if (!isBlock(last) || typeof last.text !== "string" || !last.text.endsWith(sessionPrompt)) return false;
   const at = last.text.length - sessionPrompt.length;
   if (at === 0) return false;
-  for (const entries of [payload.system, payload.tools]) {
-    if (Array.isArray(entries)) for (const entry of entries.filter(isBlock)) delete entry.cache_control;
-  }
+  const before = [...(Array.isArray(payload.tools) ? payload.tools : []), ...payload.system.slice(0, -1)];
+  for (const entry of before.filter((block) => isBlock(block) && block.cache_control).slice(1)) delete entry.cache_control;
   payload.system.splice(
     -1,
     1,
@@ -1213,15 +1237,19 @@ export function rewriteInitialRequest(
     messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
     payload.messages = messages;
   }
-  if (!splitSystemPrompt(payload, sessionPrompt, marker) && nativeSystemInjections) {
-    normalizeLeadingSystemCache(payload.system, marker);
-  }
+  const split = splitSystemPrompt(payload, sessionPrompt, marker);
+  if (!split && nativeSystemInjections) normalizeLeadingSystemCache(payload.system, marker);
   // Without a snapshot or injections Claude Code's own markers stay where they are,
   // unless they would exceed the limit.
-  const budget = MAX_CACHE_BREAKPOINTS - countCacheBreakpoints(payload.tools) - countCacheBreakpoints(payload.system);
-  if (initialSystemMessages?.length || nativeSystemInjections || countMessageBreakpoints(messages!) > budget) {
-    setReplayCacheBreakpoints(messages!, budget, marker);
+  const placed = !!initialSystemMessages?.length || !!nativeSystemInjections;
+  const remaining = () => MAX_CACHE_BREAKPOINTS - countCacheBreakpoints(payload.tools) - countCacheBreakpoints(payload.system);
+  const wanted = placed ? (replayBreakpoints(messages!).anchorIndex === undefined ? 1 : 2) : countMessageBreakpoints(messages!);
+  if (split && wanted > remaining()) {
+    // The session's own part gives way: an anchor in the messages covers it, and the session's
+    // first request has usually written it already, for others in the same folder.
+    delete ((payload.system as unknown[]).at(-1) as ContentBlock).cache_control;
   }
+  if (placed || wanted > remaining()) setReplayCacheBreakpoints(messages!, remaining(), marker);
   if (effortPlan) payload.messages = insertEffortMessages(payload.messages!, effortPlan);
   normalizeCacheMarkers(payload, marker);
 
@@ -1636,7 +1664,7 @@ class ClaudeProcess {
           input.effortPlan,
           input.claudeToolDefinitions,
           input.keepThinking,
-          resolveCacheRetention(input.cacheRetention, input.env),
+          requestRetention(input.cacheRetention, input.env),
           input.sessionPrompt,
         ),
       input.betas,
@@ -1674,7 +1702,10 @@ class ClaudeProcess {
           result = event;
           break;
         } else if (event.type === "rate_limit_event") {
-          if (event.rate_limit_info && typeof event.rate_limit_info === "object") rateLimit = event.rate_limit_info;
+          if (event.rate_limit_info && typeof event.rate_limit_info === "object") {
+            rateLimit = event.rate_limit_info;
+            rememberBilling({ usageCredits: rateLimit.isUsingOverage === true });
+          }
         } else if (event.type === "stream_event" && !this.relay.used) {
           deliver(event.event);
         }

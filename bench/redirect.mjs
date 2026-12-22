@@ -1,5 +1,6 @@
 // Preloaded into `pi` by bench/cache.ts. Sends what the extension would post to Anthropic to
-// PI_BENCH_UPSTREAM (a local server) instead, and refuses any other request to Anthropic.
+// PI_BENCH_UPSTREAM (a local server) instead, and refuses any other request to Anthropic. Tells
+// that server once it is in place: a `pi` that isn't run by Node never loads this file.
 import http from "node:http";
 import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
@@ -14,4 +15,9 @@ if (target) {
     return http.request({ ...options, protocol: "http:", hostname: target.hostname, port: target.port }, ...rest);
   };
   syncBuiltinESMExports();
+  await new Promise((resolve, reject) => {
+    http
+      .get(new URL("/redirect-loaded", target), { agent: false }, (response) => response.resume().once("end", resolve))
+      .once("error", reject);
+  });
 }
