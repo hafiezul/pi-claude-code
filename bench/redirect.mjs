@@ -1,0 +1,17 @@
+// Preloaded into `pi` by bench/cache.ts. Sends what the extension would post to Anthropic to
+// PI_BENCH_UPSTREAM (a local server) instead, and refuses any other request to Anthropic.
+import http from "node:http";
+import https from "node:https";
+import { syncBuiltinESMExports } from "node:module";
+
+const target = process.env.PI_BENCH_UPSTREAM ? new URL(process.env.PI_BENCH_UPSTREAM) : undefined;
+if (target) {
+  const request = https.request;
+  https.request = (options, ...rest) => {
+    const host = String(options?.hostname ?? options?.host ?? options);
+    if (!host.includes("anthropic.com")) return request(options, ...rest);
+    if (options?.hostname !== "api.anthropic.com") throw new Error("Blocked by the benchmark: " + host);
+    return http.request({ ...options, protocol: "http:", hostname: target.hostname, port: target.port }, ...rest);
+  };
+  syncBuiltinESMExports();
+}

@@ -11,13 +11,7 @@ import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { denyRulesForTools } from "./claude-tools/names.ts";
 import { claudeCodeToolsMode, envFlagEnabled } from "./env.ts";
-import {
-  cacheControlFor,
-  relayCacheRetention,
-  resolveCacheRetention,
-  type CacheControl,
-  type CacheRetention,
-} from "./cache-retention.ts";
+import { relayCacheControl, resolveCacheRetention, type CacheControl, type CacheRetention } from "./cache-retention.ts";
 import type { DiscoveredClaudeModel } from "./model-catalog.ts";
 import type {
   AnthropicStreamEvent,
@@ -59,6 +53,8 @@ export interface RunClaudeInput {
   cwd?: string;
   frames: NativeFrame[];
   systemPrompt: string;
+  /** The end of `systemPrompt` that only this session has; the rest is cached separately. */
+  sessionPrompt?: string;
   manifest: ToolManifestEntry[];
   extraBody: Record<string, unknown>;
   /**
@@ -96,10 +92,10 @@ export interface RunClaudeInput {
   keepThinking?: boolean;
   /**
    * Pi's prompt cache retention. Every `cache_control` marker in the request is set to
-   * it: 5 minutes for "short" (the default) and for "none", 1 hour for "long". The relay
-   * never strips Claude Code's markers (see `relayCacheRetention`); callers that want no
-   * caching leave out `sessionId` to run on a one-shot process instead.
-   * Unset, it is resolved from `PI_CACHE_RETENTION` as Pi's Anthropic provider does.
+   * it: 5 minutes for "short" and for "none", 1 hour for "long". The relay never strips
+   * Claude Code's markers (see `relayCacheControl`); callers that want no caching leave out
+   * `sessionId` to run on a one-shot process instead.
+   * Unset, it is resolved from `PI_CACHE_RETENTION`, and without that Claude Code decides.
    */
   cacheRetention?: CacheRetention;
   onEvent?: (event: AnthropicStreamEvent) => void;
@@ -996,21 +992,49 @@ function injectNativeSystemMessages(
   return output;
 }
 
-function normalizeLeadingSystemCache(system: unknown, marker: CacheControl | undefined): void {
+/**
+ * Give what all sessions share of the system prompt a cache breakpoint of its own, by
+ * splitting Claude Code's last system block where `sessionPrompt` begins (see
+ * system-prompt.ts). The text stays the same, and so does the number of breakpoints: the one
+ * after the tools goes, since the tools are part of the shared prefix. False when the prompt
+ * doesn't end as expected; the request then keeps its layout.
+ */
+function splitSystemPrompt(
+  payload: { system?: unknown; tools?: unknown },
+  sessionPrompt: string | undefined,
+  marker: CacheControl,
+): boolean {
+  if (!sessionPrompt || !Array.isArray(payload.system)) return false;
+  const last: unknown = payload.system.at(-1);
+  if (!isBlock(last) || typeof last.text !== "string" || !last.text.endsWith(sessionPrompt)) return false;
+  const at = last.text.length - sessionPrompt.length;
+  if (at === 0) return false;
+  for (const entries of [payload.system, payload.tools]) {
+    if (Array.isArray(entries)) for (const entry of entries.filter(isBlock)) delete entry.cache_control;
+  }
+  payload.system.splice(
+    -1,
+    1,
+    { ...last, text: last.text.slice(0, at), cache_control: { ...marker } },
+    { ...last, text: sessionPrompt, cache_control: { ...marker } },
+  );
+  return true;
+}
+
+function normalizeLeadingSystemCache(system: unknown, marker: CacheControl): void {
   if (!Array.isArray(system)) return;
   for (const block of system) {
     if (block && typeof block === "object") delete (block as Record<string, unknown>).cache_control;
   }
   const last = system.at(-1);
-  if (marker && last && typeof last === "object") {
+  if (last && typeof last === "object") {
     (last as Record<string, unknown>).cache_control = { ...marker };
   }
 }
 
 /**
- * Give every `cache_control` marker in the request Pi's retention (the relay maps
- * "none" to "short", see `relayCacheRetention`). Claude Code marks its tools, system
- * prompt and last message with a 1-hour TTL, and markers restored from earlier requests or the initial system
+ * Give every `cache_control` marker in the request the same lifetime (see
+ * `relayCacheControl`). Markers restored from earlier requests or the initial system
  * snapshot carry whatever TTL those had. Only block-level markers are touched: tool
  * entries, system blocks, message blocks and the blocks inside tool results. Tool
  * inputs and input schemas are left alone, since a tool's own argument may be named
@@ -1018,12 +1042,10 @@ function normalizeLeadingSystemCache(system: unknown, marker: CacheControl | und
  */
 function normalizeCacheMarkers(
   payload: { messages?: NativeRequestMessage[]; system?: unknown; tools?: unknown },
-  marker: CacheControl | undefined,
+  marker: CacheControl,
 ): void {
   const apply = (block: ContentBlock) => {
-    if (block.cache_control === undefined) return;
-    if (marker) block.cache_control = { ...marker };
-    else delete block.cache_control;
+    if (block.cache_control !== undefined) block.cache_control = { ...marker };
   };
   if (Array.isArray(payload.tools)) payload.tools.filter(isBlock).forEach(apply);
   if (Array.isArray(payload.system)) payload.system.filter(isBlock).forEach(apply);
@@ -1118,15 +1140,16 @@ export function rewriteInitialRequest(
   effortPlan?: EffortMessagePlan,
   claudeToolDefinitions?: readonly ClaudeToolDefinition[],
   keepThinking = false,
-  cacheRetention: CacheRetention = "short",
+  cacheRetention?: CacheRetention,
+  sessionPrompt?: string,
 ): Buffer {
-  // Claude Code's cache markers stay on the wire for every retention, "none" included.
-  const marker = cacheControlFor(relayCacheRetention(cacheRetention));
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
     system?: unknown;
     tools?: unknown;
   };
+  // Claude Code's cache markers stay on the wire for every retention, "none" included.
+  const marker = relayCacheControl(cacheRetention, payload);
   if (claudeToolDefinitions?.length) {
     const tools = addMissingClaudeTools(payload.tools, claudeToolDefinitions);
     if (tools) payload.tools = tools;
@@ -1176,15 +1199,14 @@ export function rewriteInitialRequest(
   if (nativeSystemInjections) {
     messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
     payload.messages = messages;
+  }
+  if (!splitSystemPrompt(payload, sessionPrompt, marker) && nativeSystemInjections) {
     normalizeLeadingSystemCache(payload.system, marker);
   }
   // Without a snapshot or injections Claude Code's own markers stay where they are,
   // unless they would exceed the limit.
   const budget = MAX_CACHE_BREAKPOINTS - countCacheBreakpoints(payload.tools) - countCacheBreakpoints(payload.system);
-  if (
-    marker &&
-    (initialSystemMessages?.length || nativeSystemInjections || countMessageBreakpoints(messages!) > budget)
-  ) {
+  if (initialSystemMessages?.length || nativeSystemInjections || countMessageBreakpoints(messages!) > budget) {
     setReplayCacheBreakpoints(messages!, budget, marker);
   }
   if (effortPlan) payload.messages = insertEffortMessages(payload.messages!, effortPlan);
@@ -1602,6 +1624,7 @@ class ClaudeProcess {
           input.claudeToolDefinitions,
           input.keepThinking,
           resolveCacheRetention(input.cacheRetention, input.env),
+          input.sessionPrompt,
         ),
       input.betas,
     );

@@ -7,6 +7,7 @@ import { basename, join } from "node:path";
 import { promisify } from "node:util";
 import { defineTool, parseFrontmatter, stripFrontmatter, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { MAIN_CACHE_TTL_ENV, subagentCacheTtl } from "../cache-retention.ts";
 import { killProcessTree } from "../claude-cli.ts";
 import { claudeConfigDir } from "../claude-md.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS, CLAUDE_CODE_TOOL_REGISTRY, isKnownClaudeCodeToolName } from "./names.ts";
@@ -376,7 +377,7 @@ export async function runPiSubagent(input: {
   const args = ["--mode", "json", "-p", ...(input.sessionFile ? ["--session", input.sessionFile] : ["--no-session"])];
   if (input.model) args.push("--model", input.model);
   if (input.effort) args.push("--thinking", input.effort);
-  const childEnv: Record<string, string | undefined> = { ...process.env };
+  const childEnv: Record<string, string | undefined> = { ...process.env, [MAIN_CACHE_TTL_ENV]: subagentCacheTtl() };
   if (input.tools?.length) {
     args.push("--tools", input.tools.join(","));
     childEnv[SUBAGENT_TOOLS_ENV] = input.tools.join(",");

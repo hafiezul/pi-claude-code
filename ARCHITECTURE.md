@@ -92,12 +92,21 @@ replaces the session's warm one; warm replays also skip pending typed command
 turns (`takeCommandTurn`). Pi's `CacheWarmer` runs unchanged: the extension
 registers no `cache_warming_decision` handler.
 
-The relay sets every block-level `cache_control` marker (tools, system blocks,
-messages, tool-result blocks; never tool inputs) to Pi's resolved retention
-(`src/cache-retention.ts`): `{type:"ephemeral"}` for `short`, with
-`ttl:"1h"` for `long`. It never removes them all: `relayCacheRetention`
-sends `none` as `short`, with the same breakpoints and the same four-marker
-limit (markers are still moved or dropped only to stay within four), since an
+The relay gives every block-level `cache_control` marker (tools, system blocks,
+messages, tool-result blocks; never tool inputs) the same lifetime
+(`relayCacheControl` in `src/cache-retention.ts`). Unless a request's option or
+`PI_CACHE_RETENTION` asks for one, that is the lifetime of the markers Claude Code
+put in this very request: one hour for a conversation within the plan's limits,
+five minutes on usage credits, or what the user chose with Claude Code's
+environment variables (its settings files are never loaded: `--setting-sources ""`).
+A subagent is a process of its own here, which Claude Code would take
+for a conversation, so `runPiSubagent` starts it with
+`CLAUDE_CODE_PROMPT_CACHE_TTL` set to Claude Code's lifetime for subagents
+(`subagentCacheTtl`). `promptCacheLifetimes` puts the real lifetime in the model
+catalog, which Pi's cache warming goes by: with 300 seconds there it re-sent
+requests every 4.5 minutes for entries that live an hour. The relay never
+removes the markers: `none` is sent as five minutes, with the same breakpoints
+and the same four-marker limit (markers are still moved or dropped only to stay within four), since an
 uncached request on a flat-rate subscription only makes Anthropic recompute
 the whole prompt every turn. `none` still means a one-shot process.
 
@@ -149,6 +158,26 @@ tool execution. In particular, it:
   header; and
 - ties cancellation to the active upstream socket as well as the Claude Code
   process.
+
+### System prompt layout
+
+Anthropic's cache matches from the start of the request (tools, system prompt,
+messages), so everything after the first difference is processed again. Pi's
+system prompt names the working directory in the middle, and Claude Code mode adds
+the git status, both ahead of codemode's long tool documentation.
+`layoutSystemPrompt` (`src/system-prompt.ts`) renders the sections that belong to one
+session (`project_context`, `cwd`, `claude_git_status`, `claude_memory`) after all
+others. In the request, `splitSystemPrompt` divides Claude Code's last system block
+there and marks both halves; the marker after the tools goes, so the total stays
+within four. Sessions in other folders and worktrees then read the tools and the
+first half from the cache. Claude Code has the same split for custom prompts
+(`__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__`), but 2.1.355 ignores that line in
+`--append-system-prompt-file`, which keeps Claude Code's own prompt. If the block
+doesn't end with the text Pi sent, the request keeps its layout.
+
+Claude Code's billing header, the first system block, differs with the first prompt.
+That doesn't get in the way: live requests with different headers read the same
+prefix. The relay passes it on unchanged.
 
 ## Tool schemas
 
@@ -237,11 +266,15 @@ from the local `claude` for `claude-code` models:
   `# Environment` system message and the tool definitions (all 29 names go
   in `--tools`; only `Read`, `Edit`, `Write` and `Bash` are required). The user
   message, whose reminders carry the account's e-mail, is never read.
-- `claude-mode.ts` keeps one capture per model and folder for the session
-  (backed by an on-disk cache under `~/.cache/pi-claude-code/prompts` keyed by
-  Claude Code binary identity, model, cwd, git/worktree state, OS/shell and
-  local date; opt out with `PI_CLAUDE_CODE_PROMPT_CACHE=0`), so fresh sessions
-  and subagents skip repeated captures, and starts it on model selection. An
+- `claudeCodeTools` returns only the tool definitions, from an on-disk cache under
+  `~/.cache/pi-claude-code/prompts` when it can (opt out with
+  `PI_CLAUDE_CODE_PROMPT_CACHE=0`). Its key is the Claude Code binary, the model,
+  the platform and shell, and the settings that Claude Code words its descriptions
+  by (`TOOL_TEXT_ENV`). Folder, git state and date only appear in Claude Code's
+  prompt, so new worktrees and days need no capture. An entry is captured again
+  after a week, and a capture removes files nothing reads any more.
+- `claude-mode.ts` applies them once per model and session, and starts on model
+  selection. An
   `input` handler (and `before_agent_start`, for turns that bypass `input`)
   waits for it, best-effort, and `applyCapturedDefinitions` re-registers the
   tools with its definitions before the first request, so Pi's declarations
@@ -413,13 +446,18 @@ and for code-review the level and flags, so nothing is bundled:
 
 ## Benchmarks
 
-`bench/` measures the extension's own cost. Neither script sends anything to
-Anthropic, and neither is part of the published package.
+`bench/` measures what the extension costs. No script sends anything to
+Anthropic, and none is part of the published package.
 
 - `npx tsx bench/e2e.ts` runs an agent loop with the real, logged-in `claude`
   against a local fake upstream. It reports the time until each request leaves,
   and with `BODIES=file` writes the requests so two checkouts can be compared.
 - `npx tsx bench/cpu.ts` measures CPU time in Pi's process and the replay data
   stored per turn, with a fake `claude`.
+- `npx tsx bench/cache.ts` plays a working day (new worktrees, breaks of 2 to 112
+  minutes on a simulated clock) with real `pi` and `claude`, and reports what
+  Anthropic's prompt cache would read and write. `bench/prompt-cache.ts` models the
+  cache by its documented rules; `bench/redirect.mjs`, preloaded into `pi`, sends
+  the requests to the local model and refuses any other request to Anthropic.
 
-`BENCH_ROOT=/path/to/checkout` runs either against another checkout.
+`BENCH_ROOT=/path/to/checkout` runs any of them against another checkout.

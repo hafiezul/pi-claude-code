@@ -206,7 +206,6 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
         cwd: input.cwd,
         env: modeEnv,
         signal: input.signal,
-        bypassCache: true,
         // Shorter than the mode's 60 s so the interactive command answers sooner.
         timeoutMs: input.captureTimeoutMs ?? 30_000,
       });

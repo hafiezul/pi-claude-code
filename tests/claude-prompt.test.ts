@@ -6,6 +6,7 @@ import test from "node:test";
 import { isClaudeModel } from "../src/claude-mode.ts";
 import {
   captureClaudeCodePrompt,
+  claudeCodeTools,
   claudeCodeModelId,
   parseCapturedRequest,
   type ClaudeCodePrompt,
@@ -140,48 +141,68 @@ test("captures the prompt from a local Claude Code run without sending it anywhe
   assert.deepEqual(run.args.slice(0, 5), ["-p", "--model", "claude-haiku-5-5", "--tools", CLAUDE_CODE_ACTIVE_TOOL_NAMES.join(",")]);
 });
 
-test("caches captured prompts on disk and invalidates on binary change, opt-out, or corruption", async (t) => {
+test("caches captured tool definitions for every folder and invalidates on binary change, opt-out, age or corruption", async (t) => {
   const fake = await fakeClaude(t, "capture");
   const cacheDir = join(fake.cwd, "cache");
-  const env = { PI_CLAUDE_CODE_COMMAND: fake.executable };
+  const otherFolder = join(fake.cwd, "other");
+  const fs = await import("node:fs/promises");
+  await fs.mkdir(otherFolder);
+  const read = (env: Record<string, string> = {}, cwd = fake.cwd, model = "claude-haiku-5-5") =>
+    claudeCodeTools({ model, cwd, env: { PI_CLAUDE_CODE_COMMAND: fake.executable, ...env }, cacheDir });
+  /** Whether Claude Code ran since the last call. */
+  const ran = async () => {
+    const log = await fs.stat(fake.log).catch(() => undefined);
+    await fs.rm(fake.log, { force: true });
+    return !!log;
+  };
 
   // First run populates the disk cache.
-  const first = await captureClaudeCodePrompt({ model: "claude-haiku-5-5", cwd: fake.cwd, env, cacheDir });
-  assert.equal(first.tools.Read.description, "CC Read");
-  const fs = await import("node:fs/promises");
-  await fs.rm(fake.log);
+  const first = await read();
+  assert.equal(first.Read.description, "CC Read");
+  assert.equal(await ran(), true);
 
-  // Second run returns the cached prompt without spawning Claude Code.
-  const second = await captureClaudeCodePrompt({ model: "claude-haiku-5-5", cwd: fake.cwd, env, cacheDir });
-  assert.deepEqual(second, first);
-  assert.equal(await fs.stat(fake.log).catch(() => undefined), undefined, "cache hit should not spawn claude");
-
-  // bypassCache and PI_CLAUDE_CODE_PROMPT_CACHE=0 force a live capture.
-  await captureClaudeCodePrompt({ model: "claude-haiku-5-5", cwd: fake.cwd, env, cacheDir, bypassCache: true });
-  assert.ok(await fs.stat(fake.log).catch(() => undefined), "bypassCache should spawn claude");
-  await fs.rm(fake.log);
-  await captureClaudeCodePrompt({
-    model: "claude-haiku-5-5",
-    cwd: fake.cwd,
-    env: { ...env, PI_CLAUDE_CODE_PROMPT_CACHE: "0" },
-    cacheDir,
-  });
-  assert.ok(await fs.stat(fake.log).catch(() => undefined), "PI_CLAUDE_CODE_PROMPT_CACHE=0 should spawn claude");
-  await fs.rm(fake.log);
-
-  // A corrupt cache entry falls back to live capture and rewrites valid JSON.
-  const entries = (await fs.readdir(cacheDir)).filter((f) => f.endsWith(".json"));
+  // Later ones need no Claude Code, in another folder either: its tools are the same there.
+  assert.deepEqual(await read(), first);
+  assert.deepEqual(await read({}, otherFolder), first);
+  assert.equal(await ran(), false, "cache hit should not spawn claude");
+  const entries = await fs.readdir(cacheDir);
   assert.equal(entries.length, 1);
-  await fs.writeFile(join(cacheDir, entries[0]!), "{not valid json", "utf8");
-  const recovered = await captureClaudeCodePrompt({ model: "claude-haiku-5-5", cwd: fake.cwd, env, cacheDir });
-  assert.deepEqual(recovered, first);
-  assert.ok(await fs.stat(fake.log).catch(() => undefined), "corrupt cache should trigger live recapture");
-  await fs.rm(fake.log);
+  assert.doesNotMatch(await fs.readFile(join(cacheDir, entries[0]!), "utf8"), /Environment|Harness/u, "only the tools are stored");
 
-  // Updating the executable (size/mtime change) invalidates the cache key.
+  // Another model, or a setting that Claude Code words its descriptions by, has its own entry.
+  await read({}, fake.cwd, "claude-opus-5-5");
+  assert.equal(await ran(), true);
+  await read({ BASH_MAX_TIMEOUT_MS: "7200000" });
+  assert.equal(await ran(), true);
+  assert.equal((await fs.readdir(cacheDir)).length, 3);
+
+  await read({ PI_CLAUDE_CODE_PROMPT_CACHE: "0" });
+  assert.equal(await ran(), true, "PI_CLAUDE_CODE_PROMPT_CACHE=0 should spawn claude");
+
+  // A corrupt or old entry falls back to live capture and is replaced.
+  const file = join(cacheDir, entries[0]!);
+  await fs.writeFile(file, "{not valid json", "utf8");
+  assert.deepEqual(await read(), first);
+  assert.equal(await ran(), true, "corrupt cache should trigger live recapture");
+  const daysAgo = (days: number) => new Date(Date.now() - days * 24 * 60 * 60 * 1_000);
+  await fs.utimes(file, daysAgo(8), daysAgo(8));
+  assert.deepEqual(await read(), first);
+  assert.equal(await ran(), true, "an old entry should trigger live recapture");
+  assert.deepEqual(await read(), first);
+  assert.equal(await ran(), false);
+
+  // Updating the executable (size/mtime change) invalidates the cache key. The capture also
+  // removes files that nothing reads any more, and leaves the rest.
+  const old = `${"0".repeat(64)}.json`;
+  for (const [name, days] of [[old, 2], ["1.json", 0], ["tools-old.json", 8], ["tools-recent.json", 6], ["notes.txt", 30]] as const) {
+    await fs.writeFile(join(cacheDir, name), "{}", "utf8");
+    await fs.utimes(join(cacheDir, name), daysAgo(days), daysAgo(days));
+  }
   await fs.appendFile(fake.executable, "\n// upgraded\n", "utf8");
-  await captureClaudeCodePrompt({ model: "claude-haiku-5-5", cwd: fake.cwd, env, cacheDir });
-  assert.ok(await fs.stat(fake.log).catch(() => undefined), "upgraded binary should invalidate cache");
+  await read();
+  assert.equal(await ran(), true, "upgraded binary should invalidate cache");
+  const left = await fs.readdir(cacheDir);
+  assert.deepEqual([old, "1.json", "tools-old.json", "tools-recent.json", "notes.txt"].map((name) => left.includes(name)), [false, true, false, true, true]);
 });
 
 test("claude-code models get Claude Code's captured tool definitions; other providers' Claude models stay on normal Pi", async (t) => {
