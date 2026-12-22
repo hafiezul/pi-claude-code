@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
-import { defineTool, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { defineTool, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { envFlagEnabled } from "../env.ts";
 import { AUTONOMOUS_LOOP, AUTONOMOUS_LOOP_DYNAMIC, deliverScheduledPrompt } from "./scheduled-prompt.ts";
-import { getSessionState, sessionIdle, type CronJob } from "./state.ts";
+import { emitWithNextPrompt, getBoundPi, getSessionState, sessionIdle, type CronJob } from "./state.ts";
+import { isSubagent } from "./subagent-env.ts";
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -22,7 +25,7 @@ const cronCreateParameters = Type.Object(
     cron: Type.String({ description: 'Standard 5-field cron expression in local time: "M H DoM Mon DoW" (e.g. "*/5 * * * *").' }),
     prompt: Type.String({ description: "The prompt to enqueue at each fire time." }),
     recurring: Type.Optional(Type.Boolean({ description: "true (default) = fire on every cron match until deleted or auto-expired after 30 days. false = fire once then delete." })),
-    durable: Type.Optional(Type.Boolean({ description: "Has no effect — all jobs are session-only (in-memory)." })),
+    durable: Type.Optional(Type.Boolean({ description: "true = keep the job when this session ends; the next session in this project takes it over. Only when the user asks for that." })),
   },
   { additionalProperties: false },
 );
@@ -223,6 +226,10 @@ function scheduleCronTimer(ctx: Partial<ExtensionContext>, state: ReturnType<typ
       job.timer.unref();
       return;
     }
+    if (job.durable && !stillOurs(ctx, job)) {
+      state.cronJobs.delete(job.id);
+      return;
+    }
     const isFinal = !job.recurring || Date.now() >= job.expiresAt;
     const note =
       isFinal && job.recurring
@@ -231,6 +238,7 @@ function scheduleCronTimer(ctx: Partial<ExtensionContext>, state: ReturnType<typ
     void deliverScheduledPrompt(ctx, "claude-code-cron", job.prompt, note);
     if (isFinal) {
       state.cronJobs.delete(job.id);
+      saveJobs(ctx);
       return;
     }
     try {
@@ -238,9 +246,139 @@ function scheduleCronTimer(ctx: Partial<ExtensionContext>, state: ReturnType<typ
       scheduleCronTimer(ctx, state, job);
     } catch {
       state.cronJobs.delete(job.id);
+      saveJobs(ctx);
     }
   }, wait);
   job.timer.unref();
+}
+
+// ---------------------------------------------------------------- jobs that outlive a process
+
+/** The session's own jobs, for when it is resumed. */
+export const CRON_ENTRY_TYPE = "claude-code-cron-jobs";
+
+type SavedJob = Pick<CronJob, "id" | "cron" | "prompt" | "recurring" | "createdAt">;
+interface DurableJob extends SavedJob {
+  /** The process that runs it. */
+  owner?: number;
+}
+
+const savedJob = ({ id, cron, prompt, recurring, createdAt }: SavedJob): SavedJob => ({ id, cron, prompt, recurring, createdAt });
+
+/** Durable jobs of a project. Not Claude Code's own file: both programs would run what it holds. */
+function durableFile(ctx: Partial<ExtensionContext>): string {
+  const project = createHash("sha256").update(ctx.cwd ?? process.cwd()).digest("hex").slice(0, 16);
+  return join(getAgentDir(), "claude-code-schedules", `${project}.json`);
+}
+
+function readDurable(file: string): DurableJob[] {
+  try {
+    const jobs = (JSON.parse(readFileSync(file, "utf8")) as { tasks?: DurableJob[] }).tasks;
+    return (Array.isArray(jobs) ? jobs : []).filter((job) => typeof job?.id === "string" && typeof job.cron === "string" && typeof job.prompt === "string" && Number.isFinite(job.createdAt));
+  } catch {
+    return [];
+  }
+}
+
+function writeDurable(file: string, project: string, tasks: DurableJob[]): void {
+  if (!tasks.length) return rmSync(file, { force: true });
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const next = `${file}.${process.pid}.tmp`;
+  writeFileSync(next, JSON.stringify({ project, tasks }, null, 2), { encoding: "utf8", mode: 0o600 });
+  renameSync(next, file);
+}
+
+const running = (pid: number | undefined): boolean => {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+};
+
+/** Another session may have deleted the job, or taken it over. */
+function stillOurs(ctx: Partial<ExtensionContext>, job: CronJob): boolean {
+  return readDurable(durableFile(ctx)).some((saved) => saved.id === job.id && saved.owner === process.pid);
+}
+
+function saveJobs(ctx: Partial<ExtensionContext>): void {
+  const jobs = [...getSessionState(ctx).cronJobs.values()];
+  try {
+    getBoundPi()?.appendEntry(CRON_ENTRY_TYPE, { jobs: jobs.filter((job) => !job.durable).map(savedJob) });
+  } catch {
+    // Only resuming the session needs it.
+  }
+  const file = durableFile(ctx);
+  const others = readDurable(file).filter((job) => job.owner !== process.pid);
+  const ours = jobs.filter((job) => job.durable).map((job) => ({ ...savedJob(job), owner: process.pid }));
+  if (ours.length || others.length || existsSync(file)) writeDurable(file, ctx.cwd ?? process.cwd(), [...others, ...ours]);
+}
+
+function addJob(ctx: Partial<ExtensionContext>, saved: SavedJob, durable: boolean): CronJob {
+  const state = getSessionState(ctx);
+  const job: CronJob = {
+    ...savedJob(saved),
+    humanSchedule: describeCron(saved.cron),
+    expiresAt: saved.createdAt + THIRTY_DAYS_MS,
+    nextRunAt: nextRunTime(saved),
+    ...(durable ? { durable } : {}),
+  };
+  state.cronJobs.set(job.id, job);
+  scheduleCronTimer(ctx, state, job);
+  return job;
+}
+
+/**
+ * Bring back the jobs of a resumed session, and the project's durable ones no running session
+ * has. Runs missed meanwhile aren't made up for; a one-shot job that was is reported instead.
+ */
+export function restoreJobs(ctx: Partial<ExtensionContext>, session: readonly SavedJob[]): SavedJob[] {
+  if (envFlagEnabled(process.env.CLAUDE_CODE_DISABLE_CRON)) return [];
+  const missed: SavedJob[] = [];
+  const take = (job: SavedJob, durable: boolean) => {
+    if (job.recurring) {
+      if (Date.now() < job.createdAt + THIRTY_DAYS_MS) addJob(ctx, job, durable);
+      return;
+    }
+    const due = nextCronDate(job.cron, new Date(job.createdAt)).getTime();
+    if (due > Date.now()) addJob(ctx, job, durable);
+    else if (durable) missed.push(job);
+  };
+  const durable = readDurable(durableFile(ctx)).filter((job) => !running(job.owner));
+  for (const [jobs, kept] of [[session, false], [durable, true]] as const) {
+    for (const job of jobs) {
+      try {
+        take(job, kept);
+      } catch {
+        // A schedule this version can't read.
+      }
+    }
+  }
+  if (!session.length && !durable.length) return [];
+  // The missed ones have had their say, so they go.
+  const file = durableFile(ctx);
+  const gone = new Set(durable.map((job) => job.id));
+  const others = readDurable(file).filter((job) => !gone.has(job.id));
+  const ours = [...getSessionState(ctx).cronJobs.values()].filter((job) => job.durable).map((job) => ({ ...savedJob(job), owner: process.pid }));
+  if (existsSync(file)) writeDurable(file, ctx.cwd ?? process.cwd(), [...others, ...ours]);
+  return missed;
+}
+
+export function registerScheduleRestore(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) => boolean): void {
+  pi.on("session_start", (_event, ctx) => {
+    if (isSubagent() || !modeOn(ctx)) return;
+    const saved = [...(ctx.sessionManager?.getBranch?.() ?? [])].reverse().find((entry) => entry.type === "custom" && entry.customType === CRON_ENTRY_TYPE) as
+      | { data?: { jobs?: SavedJob[] } }
+      | undefined;
+    for (const job of restoreJobs(ctx, saved?.data?.jobs ?? [])) {
+      const text = `A task scheduled for ${formatRunDate(nextCronDate(job.cron, new Date(job.createdAt)).getTime())} was missed while no session was open: ${job.prompt}`;
+      if (ctx.hasUI) ctx.ui.notify(text, "warning");
+      // Claude hears of it with the user's next message; it starts nothing by itself.
+      emitWithNextPrompt("claude-code-cron-missed", `<system-reminder>\n${text}\nAsk the user whether to do it now.\n</system-reminder>`);
+    }
+  });
 }
 
 export const claudeCronCreateTool = defineTool({
@@ -260,26 +398,17 @@ export const claudeCronCreateTool = defineTool({
     const now = new Date();
     nextCronDate(params.cron, now);
     const id = randomBytes(4).toString("hex");
-    const humanSchedule = describeCron(params.cron);
-    const state = getSessionState(ctx);
-
-    const job: CronJob = {
-      id,
-      cron: params.cron,
-      humanSchedule,
-      prompt: params.prompt,
-      recurring,
-      createdAt: now.getTime(),
-      expiresAt: now.getTime() + THIRTY_DAYS_MS,
-      nextRunAt: nextRunTime({ id, cron: params.cron, recurring }, now),
-    };
-    state.cronJobs.set(id, job);
-    scheduleCronTimer(ctx, state, job);
+    // A subagent's jobs end with it.
+    const durable = params.durable === true && !isSubagent();
+    const job = addJob(ctx, { id, cron: params.cron, prompt: params.prompt, recurring, createdAt: now.getTime() }, durable);
+    saveJobs(ctx);
+    const { humanSchedule } = job;
+    const kept = durable ? `Persisted to ${durableFile(ctx)}.` : "Session-only (not written to disk, dies when Claude exits).";
 
     const nextText = formatRunDate(job.nextRunAt);
     const text = recurring
-      ? `Scheduled recurring job ${id} (${humanSchedule}). Next run: ${nextText}. Session-only (not written to disk, dies when Claude exits). Auto-expires after 30 days. Use CronDelete to cancel sooner.`
-      : `Scheduled one-shot task ${id} (${humanSchedule}). Next run: ${nextText}. Session-only (not written to disk, dies when Claude exits). It will fire once then auto-delete.`;
+      ? `Scheduled recurring job ${id} (${humanSchedule}). Next run: ${nextText}. ${kept} Auto-expires after 30 days. Use CronDelete to cancel sooner.`
+      : `Scheduled one-shot task ${id} (${humanSchedule}). Next run: ${nextText}. ${kept} It will fire once then auto-delete.`;
     return { content: [{ type: "text", text }], details: { id, nextRunAt: job.nextRunAt, recurring } };
   },
 });
@@ -297,7 +426,7 @@ export const claudeCronListTool = defineTool({
     }
     const lines = jobs.map(
       (job) =>
-        `${job.id} — ${job.humanSchedule} (${job.recurring ? "recurring" : "one-shot"}) [session-only], next run ${formatRunDate(job.nextRunAt)}: ${job.prompt}`,
+        `${job.id} — ${job.humanSchedule} (${job.recurring ? "recurring" : "one-shot"})${job.durable ? "" : " [session-only]"}, next run ${formatRunDate(job.nextRunAt)}: ${job.prompt}`,
     );
     return { content: [{ type: "text", text: lines.join("\n") }], details: { count: jobs.length } };
   },
@@ -317,6 +446,7 @@ export const claudeCronDeleteTool = defineTool({
     }
     if (job.timer) clearTimeout(job.timer);
     state.cronJobs.delete(params.id);
+    saveJobs(ctx);
     return { content: [{ type: "text", text: `Deleted scheduled job ${params.id}.` }], details: { id: params.id } };
   },
 });

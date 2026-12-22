@@ -15,6 +15,9 @@ export const SUBAGENT_BACKGROUND_ENV = "PI_CLAUDE_CODE_SUBAGENT_BACKGROUND";
 /** File the parent leaves SendMessage texts in, read at each tool round. */
 export const SUBAGENT_INBOX_ENV = "PI_CLAUDE_CODE_SUBAGENT_INBOX";
 
+/** `1` in a subagent of a session someone works in. */
+export const ATTENDED_ENV = "PI_CLAUDE_CODE_ATTENDED";
+
 const DEFAULT_MAX_SPAWN_DEPTH = 3;
 const LOW_MEMORY_BYTES = 4 * 1024 ** 3;
 
@@ -39,6 +42,11 @@ export function isSubagent(env: Env = process.env): boolean {
 /** Whether this process is a subagent its parent waits for: its shells end with its answer. */
 export function isForegroundSubagent(env: Env = process.env): boolean {
   return isSubagent(env) && env[SUBAGENT_BACKGROUND_ENV] !== "1";
+}
+
+/** Whether someone works in this session, or in the one that started this subagent. */
+export function isAttended(mode: string | undefined, env: Env = process.env): boolean {
+  return isSubagent(env) ? env[ATTENDED_ENV] === "1" : mode === "tui" || mode === "rpc";
 }
 
 /** Subagent layers allowed below the main conversation (Claude Code's own variable and default). */

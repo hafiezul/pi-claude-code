@@ -325,6 +325,28 @@ first two.
   `pipeline()` item, which stage), carried by `AsyncLocalStorage`, because the order in
   which stages finish differs from run to run. `journal.jsonl` holds the results.
 
+- **Bundled workflows.** `deep-research` is Claude Code's own script. Claude Code saves the
+  script of each workflow it starts, so it starts this one in an empty folder with every
+  request answered by a local error; the saved script is read and its folder removed.
+- **Stalls.** `runPiSubagent` watches the time from a turn's start to the end of the model's
+  answer, never tool calls. A workflow starts a stalled agent again; other subagents fail.
+
+### Goals
+
+`claude-goal.ts` checks a goal in `agent_before_settle`, after the handler that waits for
+background work, and queues what is missing as the next message. One capture of `/goal`
+yields both the directive for Claude and the judge's instructions, since Claude Code asks for
+a verdict once the recorder has answered the first request. The judge gets the conversation
+as text: a request without tools can't repeat tool calls. The goal is kept in the session as
+a `claude-code-goal` entry.
+
+### Messages between sessions
+
+`peers.ts` gives each Pi session an entry and an inbox file in `claude-code-sessions/` in
+Pi's agent folder, which only the user may open, and reads the inbox once a second. Claude
+is told who sent a message and that it approves nothing. Messages are limited in size and
+rate, and a session that only answers others stops after 50 until its user types something.
+
 ### Files Claude has seen
 
 `file-state.ts` keeps, for each file, its content hash and which lines Claude has seen,
@@ -576,5 +598,8 @@ Anthropic, and none is part of the published package.
   model and compares what each tells Claude, the effort it asks for and what it prints:
   subagents, background work, skills and typed commands. Run it after a Claude Code
   update. `BENCH_ROOT` set to an older checkout shows what changed.
+- `npx tsx bench/parity-interactive.ts` drives Claude Code's terminal UI in tmux, with a
+  configuration of its own, and Pi over RPC, and answers the dialogs of both. The scripted
+  model and the comparison are shared (`bench/scripted-model.ts`).
 
 `BENCH_ROOT=/path/to/checkout` runs any of them against another checkout.

@@ -36,6 +36,7 @@ import { SUBAGENT_DIRECT_TOOLS_ENV, SUBAGENT_TOOLS_ENV } from "./claude-tools/ag
 import { registerBackgroundWait } from "./claude-tools/background.ts";
 import { guardPlanMode } from "./claude-tools/plan.ts";
 import { isSubagent } from "./claude-tools/subagent-env.ts";
+import { offerWorkflowCommands, savedWorkflowList, workflowCommandMessage } from "./claude-tools/workflow.ts";
 import { registerStructuredOutput } from "./claude-tools/structured-output.ts";
 import { registerSubagentInbox } from "./claude-tools/subagent-inbox.ts";
 import { activePrimaryCwd, disposeSessionState, emitSteerMessage, getSessionState } from "./claude-tools/state.ts";
@@ -313,7 +314,8 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   let definitions = new Map<string, Promise<CapturedClaudeCodeTools>>();
   let wantedDefinitions: string | undefined;
   /** Returns whether the list of offered tools changed with them. */
-  const applyClaudeCodeTools = async (model: Model<Api>, cwd: string): Promise<boolean> => {
+  const applyClaudeCodeTools = async (model: Model<Api>, ctx: ExtensionContext): Promise<boolean> => {
+    const { cwd } = ctx;
     const id = claudeCodeModelId(resolvedModelId(model));
     wantedDefinitions = id;
     let captured = definitions.get(id);
@@ -332,7 +334,11 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     // Not when the user has switched models during the capture.
     if (wantedDefinitions !== id) return false;
     registrar.applyCapturedDefinitions(tools);
-    return registrar.setWorkflows("Workflow" in tools);
+    const workflows = "Workflow" in tools;
+    const state = getSessionState(ctx);
+    if (workflows && !state.workflowsOn && !isSubagent()) await offerWorkflowCommands(pi, ctx).catch(() => undefined);
+    state.workflowsOn = workflows;
+    return registrar.setWorkflows(workflows);
   };
 
   const wanted = (ctx: ExtensionContext) => modeEnabled && isClaudeModel(ctx.model);
@@ -402,7 +408,9 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     // They let the provider send Pi's full tool list, so tools added later (tool_search,
     // MCP servers) keep the prompt cache (see stream.ts).
     if (want && model) {
-      applyClaudeCodeTools(model, ctx.cwd)
+      const applied = applyClaudeCodeTools(model, ctx);
+      getSessionState(ctx).workflowsKnown = applied.catch(() => undefined);
+      applied
         .then((changed) => {
           if (changed && ctx.isIdle()) sync(ctx);
         })
@@ -424,7 +432,11 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   registerStructuredOutput(pi);
   // Compaction may have taken the loop's instructions out of the conversation.
   pi.on("session_compact", (_event, ctx) => {
-    getSessionState(ctx).autonomousLoopSent = undefined;
+    const session = getSessionState(ctx);
+    session.autonomousLoopSent = undefined;
+    // And what it said about ultracode.
+    session.workflowReferenceSent = false;
+    session.ultracodeTold = undefined;
   });
 
   pi.on("session_start", (_event, ctx) => {
@@ -456,11 +468,15 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
 
   // Capture Claude Code's prompt & re-register exact tool definitions BEFORE before_agent_start
   // runs so codemode's system prompt section sees Claude Code's definitions on turn 1.
-  pi.on("input", async (_event, ctx) => {
+  pi.on("input", async (event, ctx) => {
     if (!wanted(ctx) || !ctx.model) return { action: "continue" as const };
     // Best-effort: declarations then carry Claude Code's definitions, and later tool
     // additions keep the prompt cache. Without it the provider keeps Claude Code's own list.
-    if (await applyClaudeCodeTools(ctx.model, ctx.cwd).catch(() => false)) sync(ctx);
+    if (await applyClaudeCodeTools(ctx.model, ctx).catch(() => false)) sync(ctx);
+    // A workflow's command typed before its command could be registered.
+    const typed = getSessionState(ctx).workflowsOn ? /^\/([\w-]+)(?:\s+([\s\S]*))?$/u.exec(event.text.trim()) : undefined;
+    const message = typed && (await workflowCommandMessage(typed[1]!, typed[2]?.trim() || undefined, activePrimaryCwd(ctx)).catch(() => undefined));
+    if (message) return { action: "transform" as const, text: message };
     return { action: "continue" as const };
   });
 
@@ -470,7 +486,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     // notifications, programmatic sends): wait for the in-flight/disk-cached capture
     // so Turn 1 starts with Claude Code's real definitions and keeps the prompt cache.
     if (state.on && ctx.model) {
-      if (await applyClaudeCodeTools(ctx.model, ctx.cwd).catch(() => false)) sync(ctx);
+      if (await applyClaudeCodeTools(ctx.model, ctx).catch(() => false)) sync(ctx);
     }
     const options = event.systemPromptOptions;
     // Keep Pi's loaded skills available for the Skill tool.
@@ -484,6 +500,8 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     }
     if (!state.on) return;
     const primaryCwd = activePrimaryCwd(ctx);
+    const workflows = getSessionState(ctx).workflowsOn ? await savedWorkflowList(primaryCwd).catch(() => undefined) : undefined;
+    if (workflows) options.sections.claude_workflows = workflows;
     const sessionOpts = getSessionOptions(ctx);
 
     // Output style (/output-style)

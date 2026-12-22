@@ -417,13 +417,13 @@ export function codeReviewPrompt(args: string | undefined): string {
  * The command as a user message. Pi shows a `<skill>` block collapsed, as it does
  * for `/skill:name`, instead of the whole prompt.
  */
-export function commandMessage(name: ClaudeCodeSkillName, body: string): string {
+export function commandMessage(name: string, body: string): string {
   // A diff may hold `</skill>`, which would end the block early and show it whole.
   const safe = body.replaceAll("</skill>", "<\\/skill>");
   return `<skill name="${name}" location="Claude Code">\n${safe}\n</skill>`;
 }
 
-const COMMAND_MESSAGE = /^<skill name="[a-z-]+" location="Claude Code">\n([\s\S]*)\n<\/skill>$/u;
+const COMMAND_MESSAGE = /^<skill name="[\w-]+" location="Claude Code">\n([\s\S]*)\n<\/skill>$/u;
 
 /** The command inside {@link commandMessage}: the block is only for Pi's display. */
 export function unwrapCommandMessage(text: string): string | undefined {
@@ -474,7 +474,7 @@ function codeReviewCompletions(prefix: string) {
  * Run `work` under a loader that Escape cancels, in Pi's terminal UI; elsewhere
  * (print, JSON, RPC) just run it. Returns undefined when the user cancelled.
  */
-async function withLoader<T>(ctx: ExtensionCommandContext, message: string, work: (signal?: AbortSignal) => Promise<T>): Promise<T | undefined> {
+export async function withLoader<T>(ctx: ExtensionCommandContext, message: string, work: (signal?: AbortSignal) => Promise<T>): Promise<T | undefined> {
   if (ctx.mode !== "tui" || !ctx.hasUI) return work();
   let cancelled = false;
   let failure: { error: unknown } | undefined;
@@ -501,7 +501,7 @@ async function withLoader<T>(ctx: ExtensionCommandContext, message: string, work
  * up to 30 seconds to start; a message that never starts one (Pi reports why)
  * doesn't keep the command waiting.
  */
-async function untilRunEnds(ctx: ExtensionCommandContext): Promise<void> {
+export async function untilRunEnds(ctx: ExtensionCommandContext): Promise<void> {
   const deadline = Date.now() + 30_000;
   while (ctx.isIdle() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
   await ctx.waitForIdle();

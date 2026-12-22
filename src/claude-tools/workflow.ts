@@ -1,12 +1,16 @@
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
-import { mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
-import { availableParallelism } from "node:os";
-import { dirname, join } from "node:path";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { availableParallelism, tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { defineTool, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { commandMessage, parseSkillLaunch, untilRunEnds, withLoader } from "../claude-commands.ts";
 import { claudeConfigDir } from "../claude-md.ts";
+import { captureClaudeCodeRequest } from "../claude-prompt.ts";
+import { envFlagEnabled } from "../env.ts";
+import { workflowSettings } from "../workflow-settings.ts";
 import {
   cleanupUnchangedAgentWorktree,
   createAgentWorktree,
@@ -15,6 +19,7 @@ import {
   NO_SUBAGENT_OUTPUT,
   resolveAgentModel,
   runPiSubagent,
+  stallTimeoutMs,
   StructuredOutputError,
   type AgentDefinition,
   type AgentWorktree,
@@ -32,6 +37,7 @@ import {
   WorkflowScriptError,
   type ScriptAgentCall,
   type ScriptMessage,
+  type WorkflowMeta,
   type WorkflowScript,
 } from "./workflow-script.ts";
 
@@ -44,6 +50,8 @@ import {
 const MAX_AGENTS = 1_000;
 const MAX_RESULT_CHARS = 8_000;
 const LABEL_CHARS = 60;
+/** How often an agent whose model goes silent is started, the first time included. */
+const STALL_ATTEMPTS = 6;
 const DEFAULT_STAGGER_MS = 5_000;
 const LOAD_REFERENCE = "\nLoad the `workflow-authoring` skill for the script reference if you have not, fix the script, and retry.";
 const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
@@ -122,9 +130,95 @@ async function savedWorkflows(cwd: string): Promise<Map<string, string>> {
   return found;
 }
 
+/** Workflows that come with Claude Code, whose scripts are read from the local installation. */
+const BUNDLED = ["deep-research"] as const;
+const bundled = new Map<string, Promise<string>>();
+
+function bundledNames(cwd: string): string[] {
+  const off = workflowSettings(cwd).disableBundledSkills === true || envFlagEnabled(process.env.CLAUDE_CODE_DISABLE_BUNDLED_SKILLS);
+  return off ? [] : [...BUNDLED];
+}
+
+/**
+ * Claude Code saves the script of every workflow it starts. So it starts this one in an empty
+ * folder, with every request answered by a local error, and what it saved is read and removed.
+ */
+async function readBundled(name: string): Promise<string> {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-workflow-")));
+  const callId = `toolu_pi${randomBytes(12).toString("hex")}`;
+  let saved: string | undefined;
+  try {
+    return await captureClaudeCodeRequest({
+      cwd,
+      what: `Claude Code's ${name} workflow`,
+      prompt: "Start the workflow.",
+      settings: { enableWorkflows: true, permissions: { allow: ["Workflow"] } },
+      answer: (payload) =>
+        Array.isArray(payload.tools) && payload.tools.length ? { type: "tool_use", id: callId, name: "Workflow", input: { name, args: "-" } } : undefined,
+      parse: (payload) => {
+        const path = /Script file: ([^\n]+\.js)/u.exec(parseSkillLaunch(payload, callId).result)?.[1];
+        if (!path) throw new Error("it wasn't started");
+        saved = path;
+        return readFileSync(path, "utf8");
+      },
+    });
+  } finally {
+    // …/projects/<the folder's path>/<session>/workflows/scripts/<name>.js
+    const project = saved && dirname(dirname(dirname(dirname(saved))));
+    if (project && basename(project) === cwd.replace(/[^A-Za-z0-9]/gu, "-")) await rm(project, { recursive: true, force: true }).catch(() => undefined);
+    await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 async function scriptByName(name: string, cwd: string): Promise<{ source?: string; available: string }> {
   const saved = await savedWorkflows(cwd);
-  return { source: saved.get(name), available: [...saved.keys()].sort().join(", ") || "none" };
+  const own = bundledNames(cwd);
+  let source = saved.get(name);
+  if (source === undefined && own.includes(name)) {
+    let reading = bundled.get(name);
+    if (!reading) {
+      bundled.set(name, (reading = readBundled(name)));
+      reading.catch(() => bundled.delete(name));
+    }
+    source = await reading;
+  }
+  return { ...(source === undefined ? {} : { source }), available: [...new Set([...own, ...saved.keys()])].sort().join(", ") || "none" };
+}
+
+/** What Claude is told when the user or Claude starts a workflow by its name. */
+export async function workflowPrompt(name: string, args: string | undefined, cwd: string): Promise<string | undefined> {
+  const { source } = await scriptByName(name, cwd);
+  if (source === undefined) return undefined;
+  const { meta } = parseWorkflowScript(source);
+  const { whenToUse, phases } = meta as WorkflowMeta & { whenToUse?: unknown };
+  const steps = (Array.isArray(phases) ? phases : []).flatMap((phase: { title?: unknown; detail?: unknown }) =>
+    typeof phase?.title === "string" ? [`- ${phase.title}${typeof phase.detail === "string" ? `: ${phase.detail}` : ""}`] : [],
+  );
+  return [
+    `Run the "${name}" workflow.`,
+    meta.description,
+    ...(typeof whenToUse === "string" ? [whenToUse] : []),
+    ...(steps.length ? [`Phases:\n${steps.join("\n")}`] : []),
+    `Invoke: Workflow({ name: ${JSON.stringify(name)}${args ? `, args: ${JSON.stringify(args)}` : ""} })`,
+    "If the user asks you to modify this workflow or write a new script, load the `workflow-authoring` skill first.",
+  ].join("\n\n");
+}
+
+/** A workflow's typed command as the user message Claude gets. */
+export async function workflowCommandMessage(name: string, args: string | undefined, cwd: string): Promise<string | undefined> {
+  const prompt = await workflowPrompt(name, args, cwd);
+  if (!prompt) return undefined;
+  const head = `<command-message>${name}</command-message>\n<command-name>/${name}</command-name>${args ? `\n<command-args>${args}</command-args>` : ""}`;
+  return commandMessage(name, `${head}\n\n${prompt}`);
+}
+
+/** The user's saved workflows as Claude's list of skills names them. */
+export async function savedWorkflowList(cwd: string): Promise<string | undefined> {
+  const lines = [...(await savedWorkflows(cwd))].map(([name, source]) => {
+    const { description, whenToUse } = parseWorkflowScript(source).meta as WorkflowMeta & { whenToUse?: unknown };
+    return `- ${name}: ${description}${typeof whenToUse === "string" ? ` - ${whenToUse}` : ""}`;
+  });
+  return lines.length ? `Saved workflows, which the Skill tool starts by name:\n${lines.join("\n")}` : undefined;
 }
 
 async function scriptByPath(path: string, cwd: string): Promise<string> {
@@ -169,6 +263,8 @@ export interface WorkflowAgent {
   phase?: string;
   state: "queued" | "running" | "done" | "error";
   cached?: boolean;
+  /** Times it was started again because it stalled. */
+  retries?: number;
   error?: string;
 }
 
@@ -419,8 +515,11 @@ function startEngine(engine: Engine, signal: AbortSignal): { outcome: Promise<Ou
         : schema
           ? OBJECT_ANSWER_PROMPT
           : TEXT_ANSWER_PROMPT;
-      const result = await runAgentProcess({
+      const stallMs = typeof call.options.stallMs === "number" && call.options.stallMs > 0 ? call.options.stallMs : stallTimeoutMs();
+      const attempt = () => runAgentProcess({
+        stallMs,
         prompt,
+        ...(ctx.mode ? { mode: ctx.mode } : {}),
         cwd: worktree?.path ?? cwd,
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
@@ -431,7 +530,18 @@ function startEngine(engine: Engine, signal: AbortSignal): { outcome: Promise<Ou
         outputFile: join(folder, `agent-${agent.agentId}.jsonl`),
         signal,
         ...(answering ? { onFirstResponse: answering } : {}),
-      }).catch((error: unknown) => {
+      });
+      const attempts = async () => {
+        for (let tries = 1; ; tries++) {
+          const outcome = await attempt();
+          if (!outcome.stalled || signal.aborted) return outcome;
+          count(outcome);
+          if (tries === STALL_ATTEMPTS) throw new CallError(`agent stalled on all ${STALL_ATTEMPTS} attempts (no progress for ${stallMs}ms each)`);
+          agent.retries = tries;
+          engine.onProgress();
+        }
+      };
+      const result = await attempts().catch((error: unknown) => {
         // What it used counts, whatever became of it.
         if (error instanceof StructuredOutputError) count(error.result);
         throw error instanceof StructuredOutputError ? new CallError(error.message, "TelemetrySafeError") : error;
@@ -763,7 +873,7 @@ export function describeWorkflowRuns(runs: Iterable<WorkflowRun>): string {
         phase = agent.phase;
         if (phase) lines.push(`  ${phase}`);
       }
-      lines.push(`    ${marks[agent.state]} ${agent.label}${agent.cached ? " (cached)" : ""}${agent.error ? `: ${agent.error}` : ""}`);
+      lines.push(`    ${marks[agent.state]} ${agent.label}${agent.cached ? " (cached)" : ""}${agent.retries ? ` (retry ${agent.retries})` : ""}${agent.error ? `: ${agent.error}` : ""}`);
     }
     const last = run.logs.at(-1);
     if (last) lines.push(`  ${last}`);
@@ -773,9 +883,86 @@ export function describeWorkflowRuns(runs: Iterable<WorkflowRun>): string {
   return described.join("\n\n") || "No workflows have run in this session.";
 }
 
+const DETAILS = "Show details";
+const STOP = "Stop it";
+const SAVE_PROJECT = "Save it for this project (.claude/workflows)";
+const SAVE_USER = "Save it for all projects (~/.claude/workflows)";
+
+/** Keep a run's script as a command. Refuses to write through a symlink, as Claude Code does. */
+export async function saveWorkflow(run: WorkflowRun, cwd: string, scope: "project" | "user"): Promise<string> {
+  const folders = await workflowFolders(cwd);
+  const existing = async (paths: string[]) => {
+    for (const path of paths) if (await stat(path).catch(() => undefined)) return path;
+    return undefined;
+  };
+  // The closest folder that is there already, or else the repository's.
+  const folder = scope === "user" ? folders.at(-1)! : ((await existing(folders.slice(0, -1))) ?? folders.at(-2)!);
+  const target = join(folder, `${run.name.replace(/[^A-Za-z0-9_-]+/gu, "-")}.js`);
+  for (const path of scope === "user" ? [target] : [dirname(folder), folder, target]) {
+    if ((await lstat(path).catch(() => undefined))?.isSymbolicLink()) throw new Error(`${path} is a symlink, so nothing was saved`);
+  }
+  await mkdir(folder, { recursive: true });
+  await writeFile(target, await readFile(run.scriptPath, "utf8"), { encoding: "utf8", flag: "wx" }).catch((error: NodeJS.ErrnoException) => {
+    throw error.code === "EEXIST" ? new Error(`${target} exists already`) : error;
+  });
+  return target;
+}
+
 export function registerWorkflowsCommand(pi: ExtensionAPI): void {
   pi.registerCommand("workflows", {
-    description: "Show the dynamic workflows Claude started in this session and how far they are",
-    handler: async (_args, ctx) => ctx.ui.notify(describeWorkflowRuns(workflowRuns(ctx).values()), "info"),
+    description: "Watch, stop or save the dynamic workflows of this session",
+    handler: async (_args, ctx) => {
+      const runs = [...workflowRuns(ctx).values()].reverse();
+      if (!ctx.hasUI || !runs.length) return ctx.ui.notify(describeWorkflowRuns(runs), "info");
+      const rows = runs.map((run) => `${progressLine(run)} · ${run.status} (${run.taskId})`);
+      const chosen = runs.length === 1 ? 0 : rows.indexOf((await ctx.ui.select("Workflows", rows)) ?? "");
+      const run = runs[chosen];
+      if (!run) return;
+      const action = await ctx.ui.select(describeWorkflowRuns([run]), [DETAILS, ...(run.status === "running" ? [STOP] : []), SAVE_PROJECT, SAVE_USER]);
+      if (action === DETAILS) ctx.ui.notify(describeWorkflowRuns([run]), "info");
+      else if (action === STOP) {
+        const task = getSessionState(ctx).bgTasks.get(run.taskId);
+        if (task?.status === "running") {
+          await task.stop();
+          task.status = "stopped";
+        }
+        ctx.ui.notify(`Stopped ${run.name}`, "info");
+      } else if (action === SAVE_PROJECT || action === SAVE_USER) {
+        try {
+          const path = await saveWorkflow(run, activePrimaryCwd(ctx), action === SAVE_USER ? "user" : "project");
+          ctx.ui.notify(`Saved to ${path}`, "info");
+          await offerWorkflowCommands(pi, ctx);
+        } catch (error) {
+          ctx.ui.notify(`Couldn't save ${run.name}: ${error instanceof Error ? error.message : String(error)}`, "error");
+        }
+      }
+    },
   });
+}
+
+/** `/name` for each saved and bundled workflow, where no other command has the name. */
+export async function offerWorkflowCommands(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+  const cwd = activePrimaryCwd(ctx);
+  const names = [...bundledNames(cwd), ...(await savedWorkflows(cwd)).keys()];
+  const taken = new Set((pi.getCommands?.() ?? []).map((command) => command.name));
+  for (const name of new Set(names)) {
+    if (taken.has(name) || !/^[\w-]+$/u.test(name)) continue;
+    pi.registerCommand(name, {
+      description: `Run the ${name} workflow`,
+      handler: async (typed, command) => {
+        const args = typed.trim() || undefined;
+        if (!getSessionState(command).workflowsOn) return command.ui.notify(`/${name} needs dynamic workflows, which are off (enableWorkflows in Claude Code's settings).`, "warning");
+        let message: string | undefined;
+        try {
+          message = await withLoader(command, `Loading ${name}…`, () => workflowCommandMessage(name, args, activePrimaryCwd(command)));
+        } catch (error) {
+          return command.ui.notify(error instanceof Error ? error.message : String(error), "error");
+        }
+        if (!message) return command.ui.notify(`There is no ${name} workflow any more.`, "warning");
+        if (command.isIdle()) pi.sendUserMessage(message);
+        else pi.sendUserMessage(message, { deliverAs: "followUp" });
+        if (command.mode === "print" || command.mode === "json") await untilRunEnds(command);
+      },
+    });
+  }
 }

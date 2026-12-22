@@ -105,7 +105,9 @@ function registerEarlierAnswers(pi: ExtensionAPI, modeOn: () => boolean): void {
   pi.on("message_end", (event, ctx) => {
     const text = ctx.mode === "print" && modeOn() ? answerText(event.message) : undefined;
     if (text === undefined) return undefined;
-    if (last?.trim()) writeSync(1, `${last}\n\n`);
+    const state = getSessionState(ctx);
+    if (last?.trim() && !state.dropAnswer) writeSync(1, `${last}\n\n`);
+    state.dropAnswer = false;
     last = text;
     return undefined;
   });
@@ -139,6 +141,7 @@ export function registerBackgroundWait(pi: ExtensionAPI, modeOn: () => boolean):
         process.stderr.write(`Waiting for background work to finish: ${names.join(", ")}\n`);
       },
     });
+    state.wokenByEvent = outcome === "event";
     if (outcome === "done") remindOfStructuredOutput();
     if (outcome !== "ceiling") return undefined;
     const left = heldBy(state);

@@ -144,7 +144,7 @@ test("a script that goes wrong says where, and can't reach Node", async (t) => {
   assert.match(notice, /<result>\["undefined","undefined","undefined","function","function"\]<\/result>/u);
 
   await assert.rejects(run({}), /InputValidationError: \[[\s\S]*"Must provide script, name, or scriptPath"/u);
-  await assert.rejects(run({ name: "nope" }), /^Error: <tool_use_error>Workflow "nope" not found\. Available: none</u);
+  await assert.rejects(run({ name: "nope" }), /^Error: <tool_use_error>Workflow "nope" not found\. Available: deep-research</u);
   await assert.rejects(run({ script: "return 1" }), /^Error: <tool_use_error>Invalid workflow script: [\s\S]*Load the `workflow-authoring` skill/u);
   await assert.rejects(run({ script: `${META}return 1`, resumeFromRunId: "wf_abcdef12-345" }), /The journal for workflow run wf_abcdef12-345 is not on disk/u);
 });
@@ -234,7 +234,7 @@ test("runs saved workflows by name, and one workflow inside another", async (t) 
   assert.match((await report({ name: "mine", args: { q: 1 } })).notice, /"My saved" completed<\/summary>\n<result>\[\{"q":1\},"kid"\]</u);
   assert.match((await report({ script: `${META}return await workflow('mine', 2)` })).notice, /<result>\[2,"kid"\]</u);
   assert.match((await report({ script: `${META}return await workflow('deep')` })).notice, /nesting is limited to one level[\s\S]*<failures>▸ deep: Error: workflow\(\) cannot be called/u);
-  assert.match((await report({ script: `${META}return await workflow('nope')` })).notice, /workflow\('nope'\): no workflow with that name\. Available: deep, mine/u);
+  assert.match((await report({ script: `${META}return await workflow('nope')` })).notice, /workflow\('nope'\): no workflow with that name\. Available: deep, deep-research, mine/u);
 });
 
 test("follows Claude Code's own workflow settings and limits", async (t) => {

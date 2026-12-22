@@ -31,7 +31,9 @@ import {
   type SubagentRecord,
 } from "./state.ts";
 import {
+  ATTENDED_ENV,
   backgroundTasksDisabled,
+  isAttended,
   isSubagent,
   maxConcurrentSubagents,
   maxSpawnDepth,
@@ -40,6 +42,7 @@ import {
   SUBAGENT_INBOX_ENV,
   subagentDepth,
 } from "./subagent-env.ts";
+import { describePeers, sendToPeer } from "./peers.ts";
 import { coordinatorText, leaveMessage, takeMessages } from "./subagent-inbox.ts";
 import { copyWorktreeIncludes, worktreeBase } from "./worktree-base.ts";
 
@@ -545,6 +548,8 @@ export interface SubagentRunInput {
   tools?: string[];
   directTools?: string[];
   disallowedTools?: string[];
+  /** The mode of the session that starts it. */
+  mode?: string;
   /** Whether Claude goes on without waiting for it, which also narrows its tools. */
   background?: boolean;
   /** A fork of the conversation keeps all of the parent's tools. */
@@ -554,6 +559,8 @@ export interface SubagentRunInput {
   inboxFile?: string;
   signal?: AbortSignal;
   onSpawn?: (stop: () => void) => void;
+  /** Give up when the model sends nothing for this long; tool calls and work of its own don't count. */
+  stallMs?: number;
   /** The answer must be an object of this shape (a workflow's `agent(prompt, { schema })`). */
   schema?: Record<string, unknown>;
   /** Called once the model starts to answer: what later subagents share with it is cached by then. */
@@ -576,6 +583,8 @@ export interface SubagentResult {
   error?: string;
   /** What it had written before that error. */
   partial?: string;
+  /** It was given up because the model sent nothing for too long. */
+  stalled?: boolean;
   /** Output tokens of all its requests. */
   outputTokens?: number;
   /** The object it gave, when a `schema` was asked for. */
@@ -587,6 +596,12 @@ const statsOf = (result: SubagentResult) => ({
   toolUses: result.toolUses ?? 0,
   durationMs: result.durationMs ?? 0,
 });
+
+/** How long a subagent's model may send nothing (Claude Code's own variable and default). */
+export function stallTimeoutMs(env: Record<string, string | undefined> = process.env): number {
+  const text = env.CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS?.trim() ?? "";
+  return /^[1-9]\d*$/u.test(text) ? Number(text) : 600_000;
+}
 
 /** A subagent that kept giving objects its schema doesn't allow. */
 export class StructuredOutputError extends Error {
@@ -614,6 +629,7 @@ export async function runPiSubagent(input: SubagentRunInput): Promise<SubagentRe
     [MAIN_CACHE_TTL_ENV]: subagentCacheTtl(),
     [SUBAGENT_DEPTH_ENV]: String(depth),
     [SUBAGENT_BACKGROUND_ENV]: background ? "1" : "0",
+    [ATTENDED_ENV]: isAttended(input.mode) ? "1" : "0",
   };
   const setEnv = (name: string, value: string | undefined) => {
     if (value) childEnv[name] = value;
@@ -666,6 +682,19 @@ export async function runPiSubagent(input: SubagentRunInput): Promise<SubagentRe
     let answers = 0;
     let error: string | undefined;
     let outputFailure: string | undefined;
+    let stalled = false;
+    let stallTimer: NodeJS.Timeout | undefined;
+    const stallMs = input.stallMs ?? stallTimeoutMs();
+    const watchModel = (waiting: boolean) => {
+      clearTimeout(stallTimer);
+      stallTimer = undefined;
+      if (!waiting) return;
+      stallTimer = setTimeout(() => {
+        stalled = true;
+        stop();
+      }, stallMs);
+      stallTimer.unref();
+    };
     const toolsUsed = new Set<string>();
 
     const result = (exitCode: number): SubagentResult => {
@@ -710,6 +739,10 @@ export async function runPiSubagent(input: SubagentRunInput): Promise<SubagentRe
           toolsUsed.clear();
           return;
         }
+        // From a request until its answer is complete, the model owes something.
+        if (event.type === "turn_start") watchModel(true);
+        else if (event.type === "message_end" && event.message?.role === "assistant") watchModel(false);
+        else if (stallTimer) watchModel(true);
         if (!responding && event.type?.startsWith("message_") && event.message?.role === "assistant") {
           responding = true;
           input.onFirstResponse?.();
@@ -758,6 +791,7 @@ export async function runPiSubagent(input: SubagentRunInput): Promise<SubagentRe
     });
 
     const cleanup = () => {
+      watchModel(false);
       input.signal?.removeEventListener("abort", onAbort);
       outStream?.end();
       if (promptDir) void rm(promptDir, { recursive: true, force: true });
@@ -770,7 +804,9 @@ export async function runPiSubagent(input: SubagentRunInput): Promise<SubagentRe
 
     child.once("close", (code) => {
       if (stdoutBuf.trim()) processLine(stdoutBuf);
+      if (stalled) error = `Agent stalled: no progress for ${Math.round(stallMs / 1_000)}s (stream watchdog did not recover)`;
       const answer = result(code ?? 1);
+      if (stalled) Object.assign(answer, { stalled, report: error });
       if (schemaFile && outputFailure === undefined) {
         try {
           answer.object = JSON.parse(readFileSync(structuredAnswerFile(schemaFile), "utf8"));
@@ -892,6 +928,7 @@ export async function startBackgroundAgent(ctx: Partial<ExtensionToolContext>, i
     controller.signal.throwIfAborted();
     return run({
       ...record.launch,
+      ...(ctx.mode ? { mode: ctx.mode } : {}),
       prompt,
       cwd: record.cwd,
       background: true,
@@ -1052,6 +1089,7 @@ export const claudeAgentTool = defineTool({
     try {
       result = await runPiSubagent({
         ...record.launch,
+        ...(ctx.mode ? { mode: ctx.mode } : {}),
         prompt: params.prompt,
         cwd: record.cwd,
         ...(fork ? { fork: true } : {}),
@@ -1098,11 +1136,10 @@ export const claudeListAgentsTool = defineTool({
     const filtered = q
       ? all.filter((a) => a.name.toLowerCase().includes(q) || a.description.toLowerCase().includes(q) || a.id.includes(q))
       : all;
-    if (filtered.length === 0) {
-      return { content: [{ type: "text", text: "No agents available." }], details: undefined };
-    }
+    const peers = describePeers(ctx, params.q);
     const lines = filtered.map((a) => `${a.name} [${a.id.slice(0, 7)}] (subagent, ${a.status}) — ${a.description}`);
-    return { content: [{ type: "text", text: lines.join("\n") }], details: { count: filtered.length } };
+    const text = [...(lines.length ? [lines.join("\n")] : []), ...(peers ? [peers] : [])].join("\n\n");
+    return { content: [{ type: "text", text: text || "No agents available." }], details: { count: filtered.length } };
   },
 });
 
@@ -1132,6 +1169,13 @@ export const claudeSendMessageTool = defineTool({
   async execute(toolCallId, params, _signal, _onUpdate, ctx) {
     const target = findTargetAgent(getSessionState(ctx).agents, params.to);
     if (!target) {
+      const sent = sendToPeer(ctx, {
+        to: params.to,
+        ...(params.message ? { text: params.message } : {}),
+        ...(params.summary ? { summary: params.summary } : {}),
+        ...(params.notify_when_idle ? { notifyWhenIdle: true } : {}),
+      });
+      if (sent) return sendResult(sent);
       return sendResult({
         success: false,
         message: `No agent named '${params.to}' is reachable.\nUse ListAgents to see everyone you can message.`,

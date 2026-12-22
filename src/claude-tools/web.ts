@@ -1,4 +1,5 @@
-import { defineTool, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import { defineTool, type ExtensionContext, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { runClaudeRequest } from "../claude-cli.ts";
 import { PROVIDER_ID } from "../model-catalog.ts";
@@ -45,7 +46,8 @@ export function normalizeWebFetchUrl(rawUrl: string): URL {
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new Error(`Invalid URL: ${rawUrl}`);
+    const issue = [{ code: "invalid_format", format: "url", path: ["url"], message: "Invalid URL" }];
+    throw new Error(`<tool_use_error>InputValidationError: ${JSON.stringify(issue, null, 2)}</tool_use_error>`);
   }
   if (parsed.protocol === "http:") parsed.protocol = "https:";
   if (parsed.protocol !== "https:") {
@@ -54,7 +56,7 @@ export function normalizeWebFetchUrl(rawUrl: string): URL {
   const host = parsed.hostname.toLowerCase();
   if (!host.includes(".") || host === "localhost" || host.endsWith(".localhost") || /^\d+\.\d+\.\d+\.\d+$/u.test(host)) {
     throw new Error(
-      `WebFetch cannot access localhost, IP addresses, or hostnames without a dot (${parsed.hostname}). For a local server, use curl via Bash.`,
+      "WebFetch cannot fetch localhost or other hostnames without a dot. To reach a local server, use Bash with curl instead.",
     );
   }
   return parsed;
@@ -114,7 +116,7 @@ async function fetchMarkdownWithRedirects(
   url: URL,
   signal: AbortSignal | undefined,
   fetchImpl: typeof fetch,
-): Promise<{ kind: "content"; markdown: string } | { kind: "redirect"; redirectUrl: string; status: number }> {
+): Promise<{ kind: "content"; markdown: string } | { kind: "redirect"; redirectUrl: string; status: number } | { kind: "failed"; status: number; statusText: string }> {
   let current = url;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const controller = new AbortController();
@@ -142,7 +144,7 @@ async function fetchMarkdownWithRedirects(
         continue;
       }
       if (!response.ok) {
-        throw new Error(`Request failed with status code ${response.status} (${response.statusText})`);
+        return { kind: "failed", status: response.status, statusText: response.statusText };
       }
       const contentType = response.headers.get("content-type") ?? "";
       const raw = await response.text();
@@ -156,6 +158,26 @@ async function fetchMarkdownWithRedirects(
   throw new Error(`Too many redirects while fetching ${url.toString()}`);
 }
 
+/**
+ * The small fast model for side requests, as Claude Code picks it: Haiku, or the one
+ * `ANTHROPIC_DEFAULT_HAIKU_MODEL` names. It stays on the session's provider: another
+ * provider's Haiku (such as one on the user's subscription) is never used.
+ */
+export function fastModel(ctx: Partial<ExtensionContext>): Model<Api> | undefined {
+  const available = ctx.modelRegistry?.getAvailable?.() ?? [];
+  const provider = ctx.model?.provider;
+  const candidates = provider ? available.filter((m) => m.provider === provider) : available;
+  const chosen = process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL?.trim();
+  const region = ctx.model?.id.match(/^([^.]+\.)anthropic\./iu)?.[1]?.toLowerCase();
+  return (
+    (chosen ? candidates.find((m) => m.id === chosen) : undefined) ??
+    (region ? candidates.find((m) => m.id.toLowerCase().startsWith(region) && /haiku/iu.test(m.id)) : undefined) ??
+    candidates.find((m) => /haiku/iu.test(m.id)) ??
+    ctx.model ??
+    available[0]
+  );
+}
+
 async function summarizePageWithModel(
   markdown: string,
   prompt: string,
@@ -164,20 +186,8 @@ async function summarizePageWithModel(
 ): Promise<string | undefined> {
   const registry = ctx.modelRegistry;
   if (!registry || typeof registry.complete !== "function") return undefined;
-  const available = typeof registry.getAvailable === "function" ? registry.getAvailable() : [];
-  // Stay on the session's provider: never summarize with another provider's model (such
-  // as a `claude-code` Haiku on the user's subscription) when this one has no Haiku.
-  const provider = ctx.model?.provider;
-  const candidates = provider ? available.filter((m) => m.provider === provider) : available;
-  const region = ctx.model?.id.match(/^([^.]+\.)anthropic\./iu)?.[1]?.toLowerCase();
-  const fastModel =
-    (region
-      ? candidates.find((m) => m.id.toLowerCase().startsWith(region) && /haiku/iu.test(m.id))
-      : undefined) ??
-    candidates.find((m) => /haiku/iu.test(m.id)) ??
-    ctx.model ??
-    available[0];
-  if (!fastModel) return undefined;
+  const fast = fastModel(ctx);
+  if (!fast) return undefined;
 
   const userPrompt =
     `\nWeb page content:\n---\n${markdown}\n---\n\n${prompt}\n\n` +
@@ -189,7 +199,7 @@ async function summarizePageWithModel(
 
   try {
     const response = await registry.complete(
-      fastModel,
+      fast,
       {
         messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
       },
@@ -223,6 +233,10 @@ export async function executeWebFetch(
     markdown = cached.markdown;
   } else {
     const fetched = await fetchMarkdownWithRedirects(normalized, signal, fetchImpl);
+    if (fetched.kind === "failed") {
+      const status = `${fetched.status}${fetched.statusText ? ` ${fetched.statusText}` : ""}`;
+      return `The server returned HTTP ${status}.\n\nThe response body was not retrieved. If this URL requires authentication, use an authenticated tool (e.g. \`gh\` for GitHub, or an MCP-provided fetch tool) instead of WebFetch.`;
+    }
     if (fetched.kind === "redirect") {
       return (
         `REDIRECT DETECTED: The URL redirected to a different host (${fetched.status}): ${fetched.redirectUrl}\n` +
@@ -272,7 +286,7 @@ export function buildWebSearchServerTool(params: {
   blocked_domains?: string[];
 }): WebSearchServerTool {
   if (params.allowed_domains?.length && params.blocked_domains?.length) {
-    throw new Error("<tool_use_error>WebSearch cannot specify both allowed_domains and blocked_domains in the same call.</tool_use_error>");
+    throw new Error("<tool_use_error>Error: Cannot specify both allowed_domains and blocked_domains in the same request</tool_use_error>");
   }
   return {
     type: "web_search_20250305",

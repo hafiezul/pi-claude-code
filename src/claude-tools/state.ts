@@ -61,6 +61,8 @@ export interface CronJob {
   createdAt: number;
   expiresAt: number;
   nextRunAt: number;
+  /** Kept for the project's next session. */
+  durable?: boolean;
   timer?: NodeJS.Timeout;
 }
 
@@ -136,6 +138,20 @@ export interface ClaudeSessionState {
   isIdleFn?: () => boolean;
   /** A print or JSON run has answered and only waits for background work (see background.ts). */
   waitingForBackground?: boolean;
+  /** The last wait for background work ended with something for Claude to read. */
+  wokenByEvent?: boolean;
+  /** The last answer is replaced by the one that follows, so a print run leaves it out. */
+  dropAnswer?: boolean;
+  /** Claude Code offers Workflow with this plan and these settings. */
+  workflowsOn?: boolean;
+  /** Settles once that is known. */
+  workflowsKnown?: Promise<unknown>;
+  /** The workflow authoring reference is in the conversation. */
+  workflowReferenceSent?: boolean;
+  /** Claude plans a workflow for every substantive task. */
+  ultracode?: boolean;
+  /** What Claude was last told about that. */
+  ultracodeTold?: boolean;
   planMode?: PlanModeState;
   /** The autonomous loop's instructions as last sent, so later ticks get the short reminder. */
   autonomousLoopSent?: string;
@@ -375,6 +391,15 @@ export function emitSteerMessage(customType: string, content: string): void {
   if (!pi) return;
   try {
     pi.sendMessage({ customType, content, display: false }, { deliverAs: "steer" });
+  } catch {
+    // Ignore if session already closed.
+  }
+}
+
+/** Leave a message for Claude that the user's next prompt brings along: it starts nothing itself. */
+export function emitWithNextPrompt(customType: string, content: string): void {
+  try {
+    boundPi?.sendMessage({ customType, content, display: false }, { deliverAs: "nextTurn" });
   } catch {
     // Ignore if session already closed.
   }

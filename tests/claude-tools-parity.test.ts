@@ -694,7 +694,7 @@ test("WebFetch upgrades http->https, rejects localhost, reports cross-host redir
   t.after(() => disposeSessionState(ctx));
 
   assert.equal(normalizeWebFetchUrl("http://example.com/page").toString(), "https://example.com/page");
-  assert.throws(() => normalizeWebFetchUrl("http://localhost:3000"), /cannot access localhost/u);
+  assert.throws(() => normalizeWebFetchUrl("http://localhost:3000"), /cannot fetch localhost/u);
   assert.throws(() => normalizeWebFetchUrl("http://intranet/x"), /without a dot/u);
 
   assert.match(htmlToMarkdown('<h1>Title</h1><p>Hello <a href="https://a.test">world</a></p><script>bad()</script>'), /# Title/u);
@@ -745,7 +745,7 @@ test("WebFetch upgrades http->https, rejects localhost, reports cross-host redir
   });
   assert.throws(
     () => buildWebSearchServerTool({ allowed_domains: ["a.com"], blocked_domains: ["b.com"] }),
-    /cannot specify both allowed_domains and blocked_domains/u,
+    /Cannot specify both allowed_domains and blocked_domains/u,
   );
 
   // Formats Anthropic web_search_tool_result + contiguous text blocks in Claude Code's exact shape
