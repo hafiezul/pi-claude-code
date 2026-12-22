@@ -126,7 +126,7 @@ function assistantProjection(message: AssistantMessage): AssistantProjection {
     .trim();
   const toolCalls = message.content
     .filter((block) => block.type === "toolCall")
-    .map((block) => ({ id: block.id, name: block.name, input: clone(block.arguments) as Record<string, unknown> }));
+    .map((block) => ({ id: block.id, name: block.name, input: block.arguments as Record<string, unknown> }));
   return { text, toolCalls };
 }
 
@@ -165,8 +165,42 @@ function withoutAdvisorReferences(systemMessages: unknown[]): unknown[] {
   });
 }
 
+/** How many assistant turns may pass before the snapshot is stored again. */
+const SNAPSHOT_INTERVAL = 10;
+
+/**
+ * Whether one of the last few assistant turns already stores the initial system messages.
+ * The snapshot is about 11 KB and the same on every turn, so storing it each time makes up
+ * much of a long session's file. It is still repeated now and then, so the turns that
+ * compaction keeps usually hold one.
+ */
+export function hasRecentInitialSystemMessages(messages: Message[]): boolean {
+  let turns = 0;
+  for (let index = messages.length - 1; index >= 0 && turns < SNAPSHOT_INTERVAL - 1; index--) {
+    const message = messages[index];
+    if (message?.role !== "assistant") continue;
+    if (replayCarrier(message)?.initialSystemMessages) return true;
+    turns += 1;
+  }
+  return false;
+}
+
 function projectionsEqual(left: AssistantProjection, right: AssistantProjection): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function onlyThinking(blocks: NativeContentBlock[]): boolean {
+  return blocks.every((block) => block.type === "thinking" || block.type === "redacted_thinking");
+}
+
+/** Whether `assistantContent` has any block, without building it where that is clear. */
+function hasAssistantContent(message: AssistantMessage): boolean {
+  const visible = message.content.some(
+    (block) => block.type === "toolCall" || (block.type === "text" && !isAdvisorStatus(block) && block.text.trim() !== ""),
+  );
+  const carrier = replayCarrier(message);
+  if (visible && (!carrier || !onlyThinking(carrier.message.content))) return true;
+  return assistantContent(message).length > 0;
 }
 
 function imageBlock(block: ImageContent): Record<string, unknown> {
@@ -245,13 +279,13 @@ function assistantContent(
   claudeTools: ReadonlySet<string> = new Set(),
 ): NativeContentBlock[] {
   const blocks = replayedContent(message, claudeTools);
-  return blocks.every((block) => block.type === "thinking" || block.type === "redacted_thinking") ? [] : blocks;
+  return onlyThinking(blocks) ? [] : blocks;
 }
 
 function replayedContent(message: AssistantMessage, claudeTools: ReadonlySet<string>): NativeContentBlock[] {
   const carrier = replayCarrier(message);
   if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
-    return clone(carrier.message.content);
+    return [...carrier.message.content];
   }
 
   // A changed projection must not restore stale signed thinking. For messages
@@ -473,7 +507,7 @@ export function prepareNativeTranscript(
     if (message.role === "system") {
       const blocks = nativeSystemBlocks(message, claudeTools);
       if (blocks.length) pending.push(blocks);
-    } else if (message.role === "assistant" && assistantContent(message).length > 0) {
+    } else if (message.role === "assistant" && hasAssistantContent(message)) {
       flush(assistantOrdinal);
       assistantOrdinal += 1;
     }
@@ -509,7 +543,7 @@ export function planEffortMessages(
   const active = nativeEffort(options?.reasoning) ?? "low";
   const history = messages
     .filter((message): message is AssistantMessage => message.role === "assistant")
-    .filter((message) => assistantContent(message).length > 0)
+    .filter(hasAssistantContent)
     .map((message) =>
       message.provider === model.provider && message.model === model.id
         ? nativeEffort(message.providerThinkingLevel)
@@ -569,7 +603,7 @@ export function makeReplayDiagnostic(
       carrier: {
         version: 1,
         message: clone(message),
-        projection: assistantProjection(output),
+        projection: clone(assistantProjection(output)),
         ...(initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
       },
     },

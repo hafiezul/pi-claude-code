@@ -133,3 +133,32 @@ test("describes relay failures with their error code and nested errors", () => {
   assert.equal(describeFailure(Object.assign(new Error(""), { code: "ECONNRESET" })), "Error (ECONNRESET)");
   assert.equal(describeFailure("nope"), "UnknownError");
 });
+
+test("refuses requests between turns and lets go of the last one", async () => {
+  let hits = 0;
+  const upstream = http.createServer((_request, response) => {
+    hits += 1;
+    response.writeHead(500).end();
+  });
+  const relay = new TurnRelay(`http://127.0.0.1:${await listen(upstream)}`, 5_000);
+  try {
+    const url = `${await relay.start()}/v1/messages`;
+    // Ending a turn closes its connections, so don't reuse one.
+    const post = (body: string) => fetch(url, { method: "POST", headers: { connection: "close" }, body });
+    relay.finishTurn();
+    assert.equal((await post("{}")).status, 400);
+    assert.equal(hits, 0);
+
+    relay.beginTurn();
+    await (await post('{"turn":1}')).text();
+    assert.equal(hits, 1);
+    assert.equal(relay.originalRequestBody?.toString(), '{"turn":1}');
+    relay.finishTurn();
+    assert.equal(relay.originalRequestBody, undefined);
+    assert.equal((await post("{}")).status, 400);
+    assert.equal(hits, 1);
+  } finally {
+    await relay.close();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});

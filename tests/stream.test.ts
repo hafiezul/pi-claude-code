@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { cachedClaudeProcessCount, closeClaudeProcesses } from "../src/claude-cli.ts";
 import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
-import { streamClaudeCode } from "../src/stream.ts";
+import { JsonProgress, streamClaudeCode } from "../src/stream.ts";
 import { queueCommand, queuedCommandCall } from "../src/command-reply.ts";
 
 test("hands Pi a tool call for a tool it never declared", async () => {
@@ -284,4 +284,19 @@ test("answers a typed command's turn with its tool call, then its result, withou
 
   // Handed out once: the same request again goes to Claude Code (here: fails to start it).
   assert.equal((await run(ran)).message.stopReason, "error");
+});
+
+test("recognizes a complete tool input however it is split", () => {
+  const values = [{}, { a: 1 }, { path: 'a"}{\\', nested: { list: [1, { b: "]" }] } }, { text: "\\\\" }, { emoji: "\u{1f600}" }];
+  for (const value of values) {
+    const json = JSON.stringify(value);
+    for (const size of [1, 2, 3, json.length]) {
+      const progress = new JsonProgress();
+      for (let at = 0; at < json.length; at += size) {
+        const done = at + size >= json.length;
+        assert.equal(progress.closes(json.slice(at, at + size)), done, `${json} in pieces of ${size}, at ${at}`);
+      }
+    }
+  }
+  assert.equal(new JsonProgress().closes(""), false);
 });

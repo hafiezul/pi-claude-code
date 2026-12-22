@@ -56,12 +56,27 @@ to the assistant message as a `claude-code.rate-limit` diagnostic.
 ## Process reuse
 
 Linear conversations may reuse a warm Claude Code process. Only exact linear
-continuations reuse one. Branches, edits, configuration changes, errors, and
-tool-use boundaries fall back to a fresh process, which replays Pi's full
-conversation. At most two processes are retained, and no process is retained
-for more than five minutes. A request without caching (`cacheRetention: "none"`)
-or with `disableContinuation` (Pi's cache warming, which replays the last
-request with `maxTokens: 1`) always runs on a one-shot process, so it never
+continuations reuse one. Branches, edits, configuration changes and errors fall
+back to a fresh process, which replays Pi's full conversation. At most two
+processes are retained, and no process is retained for more than five minutes.
+
+A process can't continue after a tool call: Claude Code has already recorded the
+inert MCP server's answer to it, while Pi will send the real result. The next
+turn therefore needs another process. For a session that keeps one, the
+extension starts it (the standby) as soon as the model begins the tool call.
+When the response ends, the standby takes the old process's place and gets the
+history replayed, up to and including the tool call (`handOver`, `prime`), so
+the tool's result usually finds a process that is ready. It is the process that
+turn would have started anyway, only earlier: same command, settings and frames.
+Its relay refuses every request until the turn begins, so it sends nothing to
+Anthropic while it waits. A session briefly has two processes while the model
+writes the call; after that the standby counts as one of the two retained
+processes, expires like them, and is discarded if the next request doesn't match
+its history or settings.
+
+A request without caching (`cacheRetention: "none"`) or with
+`disableContinuation` (Pi's cache warming, which replays the last request with
+`maxTokens: 1`) always runs on a one-shot process, so it never
 replaces the session's warm one; warm replays also skip pending typed command
 turns (`takeCommandTurn`). Pi's `CacheWarmer` runs unchanged: the extension
 registers no `cache_warming_decision` handler.
@@ -86,7 +101,7 @@ tool execution. In particular, it:
 - forwards exactly one Anthropic Messages request for each Pi turn and rejects
   additional native recovery attempts. Claude Code can otherwise issue another
   generation after an inert MCP tool call, even with one turn and HTTP retries
-  disabled;
+  disabled. Between turns it refuses every request;
 - captures and streams the first upstream response before Claude Code processes
   it, preserving signed thinking, tool arguments, usage, and the native stop
   reason. This lets Pi retain a valid tool request even when Claude Code later
@@ -109,7 +124,9 @@ tool execution. In particular, it:
 - records Claude Code's initial native system messages (environment, date),
   then restores their stable layout during full-history replay. It also adjusts
   cache breakpoints so tool rounds do not continually invalidate the
-  prompt-cache prefix;
+  prompt-cache prefix. The record is stored in Pi's session with the first
+  response and again about every tenth, not with each one, since it is 11 KB
+  or more;
 - injects supported mid-conversation tool additions and removals at their
   original assistant boundaries and adds the corresponding Anthropic beta
   header; and
@@ -376,3 +393,16 @@ and for code-review the level and flags, so nothing is bundled:
   user if not. `pi.sendUserMessage` doesn't wait for the run it starts, and
   print and JSON mode end the session when the command returns, so there the
   handler waits for that run to end.
+
+## Benchmarks
+
+`bench/` measures the extension's own cost. Neither script sends anything to
+Anthropic, and neither is part of the published package.
+
+- `npx tsx bench/e2e.ts` runs an agent loop with the real, logged-in `claude`
+  against a local fake upstream. It reports the time until each request leaves,
+  and with `BODIES=file` writes the requests so two checkouts can be compared.
+- `npx tsx bench/cpu.ts` measures CPU time in Pi's process and the replay data
+  stored per turn, with a fake `claude`.
+
+`BENCH_ROOT=/path/to/checkout` runs either against another checkout.
