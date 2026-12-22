@@ -1,11 +1,14 @@
 /** The process prepared during a tool call for the turn that brings the tool's result. */
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import * as http from "node:http";
-import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { cachedClaudeProcessCount, closeClaudeProcesses, getClaudeStatus, runClaudeRequest } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 
@@ -121,7 +124,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   const started = async () => (await log()).filter((entry) => entry.event === "start").map((entry) => entry.pid);
   const framesOf = async (pid: number) => (await log()).flatMap((entry) => (entry.pid === pid && entry.frame ? [entry.frame] : []));
   const env: Record<string, string> = { PI_CLAUDE_CODE_COMMAND: executable };
-  const ask = (frames: NativeFrame[], options: { sessionId?: string; signal?: AbortSignal } = {}) =>
+  const ask = (frames: NativeFrame[], options: { sessionId?: string; signal?: AbortSignal; model?: string; modelIdentity?: string } = {}) =>
     runClaudeRequest({
       model: "sonnet",
       cwd: root,
@@ -135,7 +138,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       sessionId: "session",
       ...options,
     });
-  return { ask, env, framesOf, log, started, upstreamBodies };
+  const upstreamUrl = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+  return { ask, env, framesOf, log, root, started, upstreamBodies, upstreamUrl };
 }
 
 test("a tool result goes to a process that already holds the conversation", async (t) => {
@@ -181,6 +185,56 @@ test("a prepared process is dropped when the history changed during the tool cal
   assert.deepEqual(upstreamBodies[1]!.messages, [user("something else").message]);
   await until(() => !alive(standby), "the standby has exited");
   assert.equal(cachedClaudeProcessCount(), 1);
+});
+
+test("a prepared process is used when discovery renames the model meanwhile", async (t) => {
+  const { ask, started } = await setup(t);
+  const modelIdentity = "claude-opus-5-6";
+  const call = await ask([user("use the tool")], { model: modelIdentity, modelIdentity });
+  const next = [past(user("use the tool")), assistant(call.message.content), toolResult("x")];
+  await ask(next, { model: "opus", modelIdentity });
+  assert.equal((await started()).length, 2);
+  // A different model behind the same name still gets its own process.
+  await ask([...next.slice(0, -1), past(toolResult("x")), assistant([{ type: "text", text: "done" }]), user("hi")], { model: "opus", modelIdentity: "claude-opus-5-7" });
+  assert.equal((await started()).length, 3);
+});
+
+test("exiting leaves no process folder behind", async (t) => {
+  const { env, root, started, upstreamUrl } = await setup(t);
+  const temporary = join(root, "tmp");
+  const script = join(root, "exit.mts");
+  await mkdir(temporary);
+  await writeFile(
+    script,
+    `import { readdirSync } from "node:fs";
+import { closeClaudeProcesses, runClaudeRequest } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, "../src/claude-cli.ts")).href)};
+void (async () => {
+  await runClaudeRequest(${JSON.stringify({
+    model: "sonnet",
+    cwd: root,
+    frames: [user("use the tool")],
+    systemPrompt: "system",
+    manifest: [],
+    extraBody: {},
+    env,
+    upstreamUrl,
+    timeoutMs: 5_000,
+    sessionId: "session",
+  })});
+  console.log(readdirSync(${JSON.stringify(temporary)}).filter((name) => name.startsWith("pi-claude-code-")).length);
+  // As Pi does: it starts the cleanup and exits without waiting.
+  void closeClaudeProcesses("session");
+  setImmediate(() => process.exit(0));
+})();
+`,
+  );
+  const { stdout } = await promisify(execFile)(process.execPath, ["--import", "tsx", script], {
+    cwd: join(import.meta.dirname, ".."),
+    env: { ...process.env, TMPDIR: temporary, TMP: temporary, TEMP: temporary },
+  });
+  assert.ok(Number(stdout) >= 1, "a folder existed before the exit");
+  assert.deepEqual((await readdir(temporary)).filter((name) => name.startsWith("pi-claude-code-")), []);
+  await until(async () => (await started()).every((pid) => !alive(pid)), "all processes have exited");
 });
 
 test("an aborted tool call leaves no process behind", async (t) => {

@@ -76,9 +76,48 @@ function nativeToolUseId(id: string): string {
   return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 }
 
+/**
+ * Anthropic rejects a tool call that no result follows, on this and every later request.
+ * An interrupted or failed turn can hold calls Pi never ran, often half-written: those are
+ * left out. A finished turn's call without a result (Pi was killed meanwhile) may have run,
+ * so it stays and gets the error result that pi-ai also gives other providers.
+ */
+function settleToolCalls(messages: Message[]): Message[] {
+  return messages.flatMap((message, index): Message[] => {
+    if (message.role !== "assistant") return [message];
+    const unanswered = new Map(
+      message.content.flatMap((block) => (block.type === "toolCall" ? [[block.id, block.name] as const] : [])),
+    );
+    for (let next = index + 1; unanswered.size > 0 && next < messages.length; next++) {
+      const later = messages[next]!;
+      if (later.role === "assistant") break;
+      if (later.role === "toolResult") unanswered.delete(later.toolCallId);
+    }
+    if (unanswered.size === 0) return [message];
+
+    if (message.stopReason === "aborted" || message.stopReason === "error") {
+      const content = message.content.filter((block) => block.type !== "toolCall" || !unanswered.has(block.id));
+      // Thinking that led to the call can't end a turn.
+      while (content.at(-1)?.type === "thinking") content.pop();
+      return [{ ...message, content }];
+    }
+    return [
+      message,
+      ...[...unanswered].map(([toolCallId, toolName]): ToolResultMessage => ({
+        role: "toolResult",
+        toolCallId,
+        toolName,
+        content: [{ type: "text", text: "No result provided" }],
+        isError: true,
+        timestamp: message.timestamp,
+      })),
+    ];
+  });
+}
+
 export function prepareMessages(messages: Message[], model: Model<any>): Message[] {
   const toolCallIds = new Map<string, string>();
-  return messages.map((message) => {
+  return settleToolCalls(messages).map((message) => {
     if (message.role === "toolResult") {
       const id = toolCallIds.get(message.toolCallId);
       return id && id !== message.toolCallId ? { ...message, toolCallId: id } : message;
@@ -172,7 +211,8 @@ const SNAPSHOT_INTERVAL = 10;
  * Whether one of the last few assistant turns already stores the initial system messages.
  * The snapshot is about 11 KB and the same on every turn, so storing it each time makes up
  * much of a long session's file. It is still repeated now and then, so the turns that
- * compaction keeps usually hold one.
+ * compaction keeps usually hold one. If they don't, the next request takes a new snapshot
+ * and already uses it (see `rewriteInitialRequest`).
  */
 export function hasRecentInitialSystemMessages(messages: Message[]): boolean {
   let turns = 0;

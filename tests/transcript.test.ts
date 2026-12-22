@@ -482,6 +482,56 @@ test("leaves out an interrupted turn that holds only thinking, as Claude Code do
   }
 });
 
+test("replays no tool call without a result", () => {
+  const model = { id: "claude-opus-5-5", provider: "claude-code", api: "test" } as Model<any>;
+  const thinking = { type: "thinking", thinking: "hm", thinkingSignature: "signed" };
+  const text = { type: "text", text: "let me look" };
+  const call = (id: string) => ({ type: "toolCall", id, name: "a", arguments: {} });
+  const result = (toolCallId: string): Message => ({
+    role: "toolResult", toolCallId, toolName: "a", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0,
+  });
+  const replay = (content: unknown[], stopReason: AssistantMessage["stopReason"], results: Message[] = []) => {
+    const turn = { role: "assistant", provider: "claude-code", api: "test", model: model.id, content, stopReason, usage, timestamp: 0 };
+    const messages: Message[] = [
+      { role: "user", content: "one", timestamp: 0 },
+      turn as unknown as AssistantMessage,
+      ...results,
+      { role: "user", content: "two", timestamp: 0 },
+    ];
+    const source = structuredClone(messages);
+    const prepared = prepareMessages(messages, model);
+    assert.deepEqual(messages, source, "Pi's history is left alone");
+    const frames = prepareFrames(prepared, new Set(), true);
+    assert.equal(
+      planEffortMessages(model, prepared, { reasoning: "high" })!.history.length,
+      frames.filter((frame) => frame.type === "assistant").length,
+    );
+    return frames.map((frame) =>
+      frame.message.content.map((block) => {
+        const { type, id, tool_use_id, is_error } = block as Record<string, unknown>;
+        return [type, id ?? tool_use_id, is_error].filter((part) => part !== undefined).join(" ");
+      }),
+    );
+  };
+
+  // Interrupted while Claude wrote the call: only what it said before that stays.
+  for (const stopReason of ["aborted", "error"] as const) {
+    assert.deepEqual(replay([call("t1")], stopReason), [["text", "text"]]);
+    assert.deepEqual(replay([thinking, call("t1")], stopReason), [["text", "text"]]);
+    assert.deepEqual(replay([thinking, text, thinking, call("t1"), call("t2")], stopReason), [
+      ["text"], ["thinking", "text"], ["text"],
+    ]);
+  }
+  // A finished turn whose calls may have run before Pi was killed.
+  assert.deepEqual(replay([thinking, call("t1"), call("t2")], "toolUse", [result("t1")]), [
+    ["text"], ["thinking", "tool_use t1", "tool_use t2"], ["tool_result t2 true", "tool_result t1 false", "text"],
+  ]);
+  // Interrupted while the tool ran: Pi recorded a result, so nothing changes.
+  assert.deepEqual(replay([call("t1")], "toolUse", [result("t1")]), [
+    ["text"], ["tool_use t1"], ["tool_result t1 false", "text"],
+  ]);
+});
+
 test("stores Claude Code's initial system messages every tenth turn and still finds them", () => {
   const environment = [{ role: "system", content: [{ type: "text", text: "environment" }] }];
   const messages: Message[] = [];

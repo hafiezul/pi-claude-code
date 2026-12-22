@@ -67,6 +67,30 @@ const markedMessages = (messages: WireMessage[]): number[] =>
 
 const lastBlockMarker = (message: WireMessage | undefined): unknown => (message?.content as Block[]).at(-1)?.cache_control;
 
+test("sends the first request without a snapshot as the next one repeats it", () => {
+  // After compaction, or when a session moves over from another provider.
+  const history = [
+    { role: "user", content: [text("summary")] },
+    { role: "assistant", content: [text("kept reply")] },
+    { role: "user", content: [text("question")] },
+  ];
+  const wire = (messages: WireMessage[]): WireMessage[] => [
+    messages[0]!,
+    { role: "system", content: [text("environment")] },
+    ...messages.slice(1),
+    { role: "system", content: [text("date")] },
+  ];
+  const first = rewrite(wire(history), framesFor(history));
+  const snapshot = [
+    { role: "system", content: [text("environment")] },
+    { role: "system", content: [text("date")] },
+  ];
+  const longer = [...history, { role: "assistant", content: [text("answer")] }, { role: "user", content: [text("more")] }];
+  const second = rewrite(wire(longer), framesFor(longer), snapshot);
+  assert.deepEqual(withoutMarkers(second.slice(0, first.length)), withoutMarkers(first));
+  assert.deepEqual(first.map((message) => message.role), ["user", "system", "system", "assistant", "user"]);
+});
+
 test("stabilizes Claude Code's native replay reminders and cache breakpoint", () => {
   const initialSystemMessages = [
     {
@@ -273,17 +297,19 @@ test("injects native system history at assistant boundaries", () => {
     ]).toString("utf8"),
   ) as typeof body;
 
+  // Without a snapshot the trailing reminder already goes beside the environment, where
+  // the snapshot taken from this request puts it next time.
   assert.deepEqual(rewritten.messages.map((message) => message.role), [
     "user",
+    "system",
     "system",
     "system",
     "assistant",
     "user",
     "system",
-    "system",
   ]);
   assert.equal(
-    ((rewritten.messages[2]?.content as Array<Record<string, unknown>>)[0] as Record<string, unknown>).type,
+    ((rewritten.messages[3]?.content as Array<Record<string, unknown>>)[0] as Record<string, unknown>).type,
     "tool_addition",
   );
   assert.equal(

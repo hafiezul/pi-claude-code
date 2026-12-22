@@ -72,7 +72,11 @@ Its relay refuses every request until the turn begins, so it sends nothing to
 Anthropic while it waits. A session briefly has two processes while the model
 writes the call; after that the standby counts as one of the two retained
 processes, expires like them, and is discarded if the next request doesn't match
-its history or settings.
+its history or settings. The model counts by what its name stands for
+(`routeIdentity`), since discovery can rename it to an alias mid-session.
+
+Each process has a private temporary folder with its settings, system prompt and
+tool list. It is removed when the process closes, or when Pi exits first.
 
 A request without caching (`cacheRetention: "none"`) or with
 `disableContinuation` (Pi's cache warming, which replays the last request with
@@ -114,6 +118,10 @@ tool execution. In particular, it:
   to the original. Workers also disable auto-memory and CLAUDE.md loading, so
   those reminders are not created in the first place. If a request no longer
   lines up with Pi's history, the turn fails rather than sending a guess;
+- never replays a tool call without a result, which Anthropic rejects. Calls
+  from an interrupted or failed turn never ran and are left out; a finished
+  turn's unanswered call gets the error result pi-ai gives other providers
+  (`settleToolCalls`);
 - keeps thinking in replayed assistant messages. Claude Code keeps a replayed
   message's signed thinking only when its frame names the request's model, so
   each assistant frame carries the model that produced it. Without the label a
@@ -126,7 +134,9 @@ tool execution. In particular, it:
   cache breakpoints so tool rounds do not continually invalidate the
   prompt-cache prefix. The record is stored in Pi's session with the first
   response and again about every tenth, not with each one, since it is 11 KB
-  or more;
+  or more. A replayed history without a record (compaction kept no turn that
+  holds one, or the session comes from another provider) takes it from the
+  request itself and uses that layout at once;
 - injects supported mid-conversation tool additions and removals at their
   original assistant boundaries and adds the corresponding Anthropic beta
   header; and

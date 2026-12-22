@@ -175,6 +175,16 @@ export function nativeModel(model: string): string {
   return model.endsWith("[1m]") ? `${canonical}[1m]` : canonical;
 }
 
+/**
+ * What a model's route stands for. Discovery can finish mid-session and change the route from
+ * the full name to an alias of it (`claude-opus-5-6` to `opus`); Claude Code sends the same
+ * request for both, so a process started with either can go on.
+ */
+export function routeIdentity(model: string): string {
+  const id = withoutContextSuffix(model);
+  return nativeModel(model).endsWith("[1m]") ? `${id}[1m]` : id;
+}
+
 function canonicalRoute(model: string): string {
   const withoutSuffix = withoutContextSuffix(model);
   return ALIASES[withoutSuffix] ?? withoutSuffix;
