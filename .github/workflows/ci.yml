@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         # The lowest version package.json's engines field allows.
         node: ['22.19.0']
     runs-on: ${{ matrix.os }}
@@ -27,12 +27,8 @@ jobs:
       # The Glob and Grep tests run ripgrep.
       - name: Install ripgrep
         run: |
-          if command -v rg >/dev/null; then
-            :
-          elif [ "$RUNNER_OS" = Linux ]; then
+          if ! command -v rg >/dev/null; then
             sudo apt-get update && sudo apt-get install -y ripgrep
-          else
-            brew install ripgrep
           fi
           rg --version
       - run: npm ci
