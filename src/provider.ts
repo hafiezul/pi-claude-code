@@ -1,5 +1,7 @@
-import { createProvider, type AuthContext, type ProviderEnv } from "@earendil-works/pi-ai";
+import { createProvider, type AuthContext, type Provider, type ProviderEnv } from "@earendil-works/pi-ai";
+import { PROMPT_CACHE } from "./cache-retention.ts";
 import { discoverClaudeModels, getClaudeStatus, LOGIN_HINT, POWERSHELL_ENV } from "./claude-cli.ts";
+import { claudeCodeEnv, rememberProviderEnv } from "./env.ts";
 import { API_ID, CLAUDE_CODE_MODELS, modelFromDiscovery, PROVIDER_ID } from "./model-catalog.ts";
 import { streamClaudeCode } from "./stream.ts";
 
@@ -24,17 +26,7 @@ async function providerEnvironment(ctx: AuthContext): Promise<ProviderEnv | unde
   return Object.keys(env).length ? env : undefined;
 }
 
-// Pi resolves provider-scoped settings (such as PI_CLAUDE_CODE_COMMAND) only
-// through auth hooks. Remember the latest values so model discovery and the
-// status command look at the same Claude Code installation as requests do.
-let lastProviderEnv: ProviderEnv | undefined;
-
-/** The environment used to locate and configure Claude Code. */
-export function claudeCodeEnv(): Record<string, string | undefined> {
-  return { ...process.env, ...lastProviderEnv };
-}
-
-export function createClaudeCodeProvider() {
+export function createClaudeCodeProvider(): Provider<typeof API_ID> {
   let discoveredIds: Set<string> | undefined;
   const externalOAuthMarker = () => ({
     type: "oauth" as const,
@@ -42,7 +34,7 @@ export function createClaudeCodeProvider() {
     refresh: "claude-code-external",
     expires: Date.now() + 365 * 24 * 60 * 60 * 1_000,
   });
-  return createProvider({
+  const provider = createProvider<typeof API_ID>({
     id: PROVIDER_ID,
     name: "Claude Code Subscription (Experimental)",
     baseUrl: "process://claude-code",
@@ -53,8 +45,7 @@ export function createClaudeCodeProvider() {
         // Pi can label list-price accounting as "(sub)". Requests still resolve
         // through this ambient method; credentials remain owned by Claude Code.
         async check({ ctx, signal }) {
-          const providerEnv = await providerEnvironment(ctx);
-          lastProviderEnv = providerEnv;
+          rememberProviderEnv(await providerEnvironment(ctx));
           const status = await getClaudeStatus(claudeCodeEnv(), signal);
           // Only report the provider as configured when Claude Code is
           // installed and logged in, so Pi hides its models otherwise.
@@ -67,7 +58,7 @@ export function createClaudeCodeProvider() {
         async resolve({ ctx, signal }) {
           signal.throwIfAborted();
           const providerEnv = await providerEnvironment(ctx);
-          lastProviderEnv = providerEnv;
+          rememberProviderEnv(providerEnv);
           return {
             auth: { apiKey: "external-process" },
             env: providerEnv,
@@ -112,6 +103,19 @@ export function createClaudeCodeProvider() {
       streamSimple: streamClaudeCode,
     },
   });
+  return {
+    ...provider,
+    // `pi -p`, which subagents use, runs on the saved catalog without discovery. That one
+    // holds the cache lifetimes of the process that saved it; this one's can differ.
+    refreshModels: (context) =>
+      provider.refreshModels!({
+        ...context,
+        stored: context.stored && {
+          ...context.stored,
+          models: context.stored.models.map((model) => ({ ...model, promptCache: PROMPT_CACHE })),
+        },
+      }),
+  };
 }
 
 export { API_ID, PROVIDER_ID };

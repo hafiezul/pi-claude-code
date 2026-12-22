@@ -1,8 +1,9 @@
 /**
  * What the extension makes of Anthropic's prompt cache over a working day: real `pi` and
  * real, logged-in `claude`, a scripted model and a local model of the cache
- * (prompt-cache.ts). Nothing is sent to Anthropic. The clock is simulated, so hour-long
- * breaks take no time.
+ * (prompt-cache.ts). Nothing is sent to Anthropic: redirect.mjs sends the requests here, and
+ * without it in place no prompt is run. That needs a `pi` that runs on Node, as npm installs
+ * it. The clock is simulated, so hour-long breaks take no time.
  *
  *   npx tsx bench/cache.ts              this checkout
  *   BENCH_ROOT=/path/to/other/checkout npx tsx bench/cache.ts
@@ -11,7 +12,7 @@
  * the prompt. RESULTS=file writes every request's numbers, BODIES=file the requests.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -47,7 +48,12 @@ const git = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-c", "user.name=bench", "-c", "user.email=bench@example.com", "-c", "commit.gpgsign=false", ...args], { cwd, stdio: "ignore" });
 const project = join(work, "project");
 execFileSync("git", ["init", "-q", "-b", "main", project]);
-git(project, "commit", "--allow-empty", "-m", "start");
+// A project skill: Pi lists it by its full path, which differs between the worktrees.
+const skill = join(project, ".agents/skills/release-notes");
+mkdirSync(skill, { recursive: true });
+writeFileSync(join(skill, "SKILL.md"), "---\nname: release-notes\ndescription: Write this project's release notes.\n---\n\nList the changes.\n");
+git(project, "add", ".");
+git(project, "commit", "-m", "start");
 for (const name of ["A", "B", "C"]) {
   git(project, "worktree", "add", "-b", `task-${name}`, join(work, name));
   git(join(work, name), "commit", "--allow-empty", "-m", `work on ${name}`);
@@ -58,10 +64,16 @@ let clock = 0;
 let step = 0;
 let callsLeft = 0;
 let ids = 0;
+let redirected = false;
 const results: Array<{ step: number; request: number } & CacheUsage> = [];
 const bodies: unknown[] = [];
 
 const server = http.createServer(async (request, response) => {
+  if (request.url === "/redirect-loaded") {
+    redirected = true;
+    response.end();
+    return;
+  }
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(chunk as Buffer);
   const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -92,17 +104,30 @@ const server = http.createServer(async (request, response) => {
 });
 await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
 
+const environment = {
+  ...process.env,
+  PI_BENCH_UPSTREAM: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+  NODE_OPTIONS: `--import=${pathToFileURL(join(import.meta.dirname, "redirect.mjs")).href}`,
+};
+
+/** Stop before the first prompt unless `pi` loads redirect.mjs: its requests would reach Anthropic. */
+async function requireRedirect(): Promise<void> {
+  const child = spawn("pi", ["--version"], { cwd: work, stdio: "ignore", env: environment });
+  await new Promise((done, failed) => child.once("close", done).once("error", failed));
+  if (redirected) return;
+  throw new Error(
+    "`pi` did not load bench/redirect.mjs, so its requests would go to Anthropic and use your plan. " +
+      "Nothing was sent. The standalone `pi` binary ignores NODE_OPTIONS; use the npm package.",
+  );
+}
+
 async function pi(session: string, prompt: string): Promise<void> {
   const args = ["-p", "--approve", "--no-mcp", "-ne", "-e", "builtin:codemode", "-e", join(root, "src/index.ts")];
   args.push("--session", join(work, `${session}.jsonl`), "--model", `claude-code/${MODEL}`, prompt);
   const child = spawn("pi", args, {
     cwd: join(work, session),
     stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      PI_BENCH_UPSTREAM: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
-      NODE_OPTIONS: `--import=${pathToFileURL(join(import.meta.dirname, "redirect.mjs")).href}`,
-    },
+    env: environment,
   });
   let output = "";
   child.stdout.on("data", (chunk) => (output += chunk));
@@ -112,6 +137,7 @@ async function pi(session: string, prompt: string): Promise<void> {
 }
 
 try {
+  await requireRedirect();
   for (step = 0; step < DAY.length; step++) {
     const { after, session, toolCalls, what } = DAY[step]!;
     clock += after * 60_000;

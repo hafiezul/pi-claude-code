@@ -97,14 +97,24 @@ messages, tool-result blocks; never tool inputs) the same lifetime
 (`relayCacheControl` in `src/cache-retention.ts`). Unless a request's option or
 `PI_CACHE_RETENTION` asks for one, that is the lifetime of the markers Claude Code
 put in this very request: one hour for a conversation within the plan's limits,
-five minutes on usage credits, or what the user chose with Claude Code's
+five minutes with an API key login, or what the user chose with Claude Code's
 environment variables (its settings files are never loaded: `--setting-sources ""`).
+Usage credits are the exception. Claude Code lowers the lifetime to five minutes once a
+response says they are in use, but a new process, which every tool call brings, starts
+with an hour again (checked with 2.1.355). So `rememberBilling` keeps the last
+`isUsingOverage` (Claude Code reports only changes), and `requestRetention` sends five
+minutes while it is true, unless the user chose a lifetime. Like Claude Code itself, a
+new Pi process learns it from its first response.
 A subagent is a process of its own here, which Claude Code would take
 for a conversation, so `runPiSubagent` starts it with
 `CLAUDE_CODE_PROMPT_CACHE_TTL` set to Claude Code's lifetime for subagents
-(`subagentCacheTtl`). `promptCacheLifetimes` puts the real lifetime in the model
-catalog, which Pi's cache warming goes by: with 300 seconds there it re-sent
-requests every 4.5 minutes for entries that live an hour. The relay never
+(`subagentCacheTtl`). Pi's cache warming goes by the model's `promptCache`: with 300
+seconds there it re-sent requests every 4.5 minutes for entries that live an hour, and
+with 3,600 it lets entries expire that live five minutes. All models share one object
+for it (`PROMPT_CACHE`), whose getter works the lifetime out when Pi reads it
+(`promptCacheLifetimes`), from the variables, provider-scoped settings, the kind of login
+and usage credits. Pi saves the catalog as plain values, and `pi -p` runs on that copy, so
+the provider's `refreshModels` puts the object back on restored models. The relay never
 removes the markers: `none` is sent as five minutes, with the same breakpoints
 and the same four-marker limit (markers are still moved or dropped only to stay within four), since an
 uncached request on a flat-rate subscription only makes Anthropic recompute
@@ -168,11 +178,16 @@ messages), so everything after the first difference is processed again. Pi's
 system prompt names the working directory in the middle, and Claude Code mode adds
 the git status, both ahead of codemode's long tool documentation.
 `layoutSystemPrompt` (`src/system-prompt.ts`) renders the sections that belong to one
-session (`project_context`, `cwd`, `claude_git_status`, `claude_memory`) after all
-others. In the request, `splitSystemPrompt` divides Claude Code's last system block
-there and marks both halves; the marker after the tools goes, so the total stays
-within four. Sessions in other folders and worktrees then read the tools and the
-first half from the cache. Claude Code has the same split for custom prompts
+session (`addendum`, `project_context`, `cwd`, `claude_output_style`,
+`claude_git_status`, `claude_memory`) after all others. `skills` joins them when it lists a
+skill inside the session's repository, since Pi gives each skill's full path; the user's
+own skills are the same everywhere and stay in the first half. In the request,
+`splitSystemPrompt` divides Claude Code's last system block there and marks both halves.
+Sessions in other folders and worktrees then read the tools and the first half from the
+cache, and at least the tools when the first half differs, because the marker after the
+tools stays. That makes three, which leaves one for the messages. From the second request on
+they need two (the tail and an anchor), and the marker on the session's half goes: the
+anchor covers it. Claude Code has the same split for custom prompts
 (`__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__`), but 2.1.355 ignores that line in
 `--append-system-prompt-file`, which keeps Claude Code's own prompt. If the block
 doesn't end with the text Pi sent, the request keeps its layout.
@@ -271,12 +286,16 @@ from the local `claude` for `claude-code` models:
 - `claudeCodeTools` returns only the tool definitions, from an on-disk cache under
   `~/.cache/pi-claude-code/prompts` when it can (opt out with
   `PI_CLAUDE_CODE_PROMPT_CACHE=0`). Its key is the Claude Code binary, the model,
-  the platform and shell, and the settings that Claude Code words its descriptions
-  by (`TOOL_TEXT_ENV`). Folder, git state and date only appear in Claude Code's
+  the platform and shell, the config folder and login (Claude Code words the Agent
+  tool by the plan), and every `CLAUDE_CODE_*`, `BASH_*` and prompt caching variable
+  except those Claude Code gives each of its sessions (`PER_SESSION_ENV`). The login
+  comes from `claude auth status` and only goes into a hash; it is remembered for five
+  minutes, so a session started that long after a new login has the new definitions.
+  Folder, git state and date only appear in Claude Code's
   prompt, so new worktrees and days need no capture. An entry is captured again
   after a week, and a capture removes files nothing reads any more.
-- `claude-mode.ts` applies them once per model and session, and starts on model
-  selection. An
+- `claude-mode.ts` reads them once per model and session, starting on model
+  selection, and applies the current model's on every switch and turn. An
   `input` handler (and `before_agent_start`, for turns that bypass `input`)
   waits for it, best-effort, and `applyCapturedDefinitions` re-registers the
   tools with its definitions before the first request, so Pi's declarations
@@ -460,6 +479,8 @@ Anthropic, and none is part of the published package.
   minutes on a simulated clock) with real `pi` and `claude`, and reports what
   Anthropic's prompt cache would read and write. `bench/prompt-cache.ts` models the
   cache by its documented rules; `bench/redirect.mjs`, preloaded into `pi`, sends
-  the requests to the local model and refuses any other request to Anthropic.
+  the requests to the local model and refuses any other request to Anthropic. It
+  reports to the benchmark when it loads, and without that report no prompt is run:
+  the standalone `pi` binary would ignore the preload and send real requests.
 
 `BENCH_ROOT=/path/to/checkout` runs any of them against another checkout.

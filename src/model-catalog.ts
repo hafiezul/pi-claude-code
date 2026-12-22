@@ -1,6 +1,6 @@
 import type { Model } from "@earendil-works/pi-ai";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
-import { promptCacheLifetimes } from "./cache-retention.ts";
+import { PROMPT_CACHE } from "./cache-retention.ts";
 
 export const PROVIDER_ID = "claude-code";
 export const API_ID = "claude-code-stream-json";
@@ -157,7 +157,7 @@ function fallbackModel(info: DiscoveredClaudeModel, id: string): ClaudeCodeModel
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     input: ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    promptCache: promptCacheLifetimes(),
+    promptCache: PROMPT_CACHE,
     contextWindow: /\b1M context\b/iu.test(info.description) ? 1_000_000 : 200_000,
     maxTokens: 64_000,
   };
@@ -178,7 +178,7 @@ function fromBuiltin(info: DiscoveredClaudeModel, id: string, builtin: Model<"an
     api: API_ID,
     provider: PROVIDER_ID,
     baseUrl: modelBaseUrl(info),
-    promptCache: promptCacheLifetimes(),
+    promptCache: PROMPT_CACHE,
   };
 }
 

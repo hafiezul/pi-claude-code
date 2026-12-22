@@ -10,6 +10,20 @@ export function settingOn(name: string, fallback: boolean): boolean {
   return value === undefined || value.trim() === "" ? fallback : envFlagEnabled(value);
 }
 
+// Pi resolves provider-scoped settings (such as PI_CLAUDE_CODE_COMMAND) only
+// through auth hooks. Remember the latest values so that everything outside a
+// request looks at the same Claude Code installation and settings as requests do.
+let providerEnv: Record<string, string | undefined> | undefined;
+
+export function rememberProviderEnv(env: Record<string, string | undefined> | undefined): void {
+  providerEnv = env;
+}
+
+/** The environment used to locate and configure Claude Code. */
+export function claudeCodeEnv(): Record<string, string | undefined> {
+  return { ...process.env, ...providerEnv };
+}
+
 /**
  * Tool profile for `PI_CLAUDE_CODE_TOOLS`:
  * - `full` (default): all usable Claude Code tools (with infrequent ones deferred when codemode/tool_search is active);

@@ -7,6 +7,7 @@ import type { ChildProcess } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import {
   captureEnvironment,
+  claudeAccount,
   killProcessTree,
   readyClaudeCommand,
   resolveClaudeExecutable,
@@ -20,6 +21,7 @@ import {
   type ClaudeCodeCoreToolName,
   type ClaudeCodeToolName,
 } from "./claude-tools/names.ts";
+import { claudeConfigDir } from "./claude-md.ts";
 import { envFlagEnabled } from "./env.ts";
 
 /**
@@ -459,20 +461,41 @@ const TOOLS_FILE_PREFIX = "tools-";
 /** Files of earlier versions, whose key held the date: none is read after its day. */
 const LEGACY_MAX_AGE_MS = 24 * 60 * 60 * 1_000;
 
-/** Claude Code settings that change what its tool descriptions say. */
-const TOOL_TEXT_ENV = [
-  "BASH_DEFAULT_TIMEOUT_MS",
-  "BASH_MAX_TIMEOUT_MS",
-  "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
-  "CLAUDE_CODE_SIMPLE_SYSTEM_PROMPT",
-];
+/**
+ * Settings that can change what Claude Code's tool descriptions say. Which ones do isn't
+ * documented and changes between versions (its git instructions, Read's token limit and the
+ * cache lifetime all do), so every one of them counts.
+ */
+const TOOL_TEXT_ENV = /^(?:CLAUDE_CODE_|BASH_)|_PROMPT_CACHING_/u;
+/**
+ * Except those that Claude Code gives each of its sessions, which Pi inherits when it is
+ * started from one: every such session would need a capture of its own. They change no tool
+ * definition (checked with 2.1.355).
+ */
+const PER_SESSION_ENV = new Set([
+  "CLAUDE_CODE_CHILD_NOTES_DIR",
+  "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_MESSAGING_SOCKET",
+  "CLAUDE_CODE_MESSAGING_TOKEN",
+  "CLAUDE_CODE_SESSION_ATTENDED",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_CODE_TASK_LIST_ID",
+]);
+
+/** The settings a capture would run with that its tool definitions may depend on. */
+function toolTextSettings(env: Record<string, string | undefined>): Array<[string, string]> {
+  return Object.entries(captureEnvironment(env))
+    .filter(([name]) => TOOL_TEXT_ENV.test(name) && !PER_SESSION_ENV.has(name))
+    .sort(([left], [right]) => (left < right ? -1 : 1));
+}
 
 /**
- * Where the tool definitions of this Claude Code and model are cached. Not per folder, git
- * state or date: those only appear in Claude Code's prompt, never in its tool definitions.
+ * Where the tool definitions of this Claude Code, login and model are cached. The login
+ * counts because Claude Code words some of them by the plan. Not per folder, git state or
+ * date: those only appear in Claude Code's prompt, never in its tool definitions.
  */
 async function toolsCacheFile(
-  input: { model: string; cacheDir?: string },
+  input: { model: string; cacheDir?: string; signal?: AbortSignal },
   env: Record<string, string | undefined>,
 ): Promise<{ dir: string; name: string } | undefined> {
   if (!promptCacheEnabled(env)) return undefined;
@@ -489,7 +512,9 @@ async function toolsCacheFile(
       process.platform,
       env.SHELL ?? "",
       CLAUDE_CODE_ACTIVE_TOOL_NAMES,
-      TOOL_TEXT_ENV.map((name) => env[name] ?? null),
+      toolTextSettings(env),
+      claudeConfigDir(env),
+      await claudeAccount(env, input.signal),
     ];
     const digest = createHash("sha256").update(JSON.stringify(key)).digest("hex");
     const base = env.XDG_CACHE_HOME?.trim() || join(homedir(), ".cache");

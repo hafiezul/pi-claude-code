@@ -7,7 +7,7 @@ import { CLAUDE_CODE_TOOL_NAMES } from "./claude-tools/names.ts";
 import { activePrimaryCwd } from "./claude-tools/state.ts";
 import { commandToolCallId, queueCommand, withUnrunCommands } from "./command-reply.ts";
 import { PROVIDER_ID, resolvedModelId } from "./model-catalog.ts";
-import { claudeCodeEnv } from "./provider.ts";
+import { claudeCodeEnv } from "./env.ts";
 
 /**
  * Claude Code's built-in prompt commands, as Pi commands and as skills Claude can

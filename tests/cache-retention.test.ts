@@ -3,16 +3,24 @@ import test from "node:test";
 import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createModels, getPromptCacheTtlMs, InMemoryModelsStore, type Api, type Model } from "@earendil-works/pi-ai";
+import { getClaudeStatus } from "../src/claude-cli.ts";
 import {
   CACHE_RETENTION_ENV,
   cacheControlFor,
   promptCacheLifetimes,
   relayCacheControl,
+  rememberBilling,
+  requestRetention,
   resolveCacheRetention,
   subagentCacheTtl,
 } from "../src/cache-retention.ts";
 import { runPiSubagent } from "../src/claude-tools/agents.ts";
 import claudeCodeExtension from "../src/index.ts";
+import { createClaudeCodeProvider } from "../src/provider.ts";
+
+const PLAN = { apiKey: false, usageCredits: false };
+const MINUTE = 60_000;
 
 test("resolves the cache retention someone asked for, and none when nobody did", () => {
   const saved = process.env[CACHE_RETENTION_ENV];
@@ -75,6 +83,97 @@ test("tells Pi's cache warming how long an entry really lives", () => {
   for (const env of [{ [CACHE_RETENTION_ENV]: "short" }, { FORCE_PROMPT_CACHING_5M: "1" }, { CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" }]) {
     assert.deepEqual(promptCacheLifetimes(env), { short: 300, long: 3_600 }, JSON.stringify(env));
   }
+});
+
+test("goes by who pays, unless someone chose a lifetime", (t) => {
+  t.after(() => rememberBilling(PLAN));
+  for (const billing of [{ apiKey: true }, { usageCredits: true }]) {
+    rememberBilling({ ...PLAN, ...billing });
+    const label = JSON.stringify(billing);
+    assert.equal(promptCacheLifetimes({}).short, 300, label);
+    for (const env of [{ ENABLE_PROMPT_CACHING_1H: "1" }, { CLAUDE_CODE_PROMPT_CACHE_TTL: "1h" }]) {
+      assert.equal(promptCacheLifetimes(env).short, 3_600, label);
+      assert.equal(requestRetention(undefined, env), undefined, label);
+      // Claude Code's order: forcing five minutes comes first.
+      assert.equal(promptCacheLifetimes({ ...env, FORCE_PROMPT_CACHING_5M: "1" }).short, 300, label);
+    }
+    assert.equal(promptCacheLifetimes({ ENABLE_PROMPT_CACHING_1H: "1", CLAUDE_CODE_PROMPT_CACHE_TTL: "5m" }).short, 300, label);
+    assert.equal(requestRetention("long"), "long", label);
+    assert.equal(requestRetention(undefined, { [CACHE_RETENTION_ENV]: "long" }), "long", label);
+  }
+  // On credits a new process would ask for an hour; with an API key Claude Code knows better.
+  assert.equal(requestRetention(undefined), "short");
+  rememberBilling({ apiKey: true, usageCredits: false });
+  assert.equal(requestRetention(undefined), undefined);
+});
+
+test("knows from the login whether a plan pays", { skip: process.platform === "win32" }, async (t) => {
+  t.after(() => rememberBilling(PLAN));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-login-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const lifetime = async (status: Record<string, unknown>) => {
+    const command = join(root, `claude-${JSON.stringify(status).length}`);
+    await writeFile(command, `#!/bin/sh\necho '${JSON.stringify({ loggedIn: true, ...status })}'\n`, { mode: 0o755 });
+    await getClaudeStatus({ ...process.env, PI_CLAUDE_CODE_COMMAND: command });
+    return promptCacheLifetimes({}).short;
+  };
+  // What Claude Code 2.1.355 reports, and the lifetime it then asks for.
+  assert.equal(await lifetime({ authMethod: "api_key", apiKeySource: "/login managed key" }), 300);
+  assert.equal(await lifetime({ authMethod: "claude.ai", subscriptionType: "pro" }), 3_600);
+  assert.equal(await lifetime({ authMethod: "api_key_helper" }), 300);
+  assert.equal(await lifetime({ authMethod: "oauth_token" }), 3_600, "a long-lived token draws on a plan");
+});
+
+test("Pi's cache warming sees the lifetime of this process, not of the one that saved the catalog", async (t) => {
+  t.after(() => rememberBilling(PLAN));
+  const saved = process.env.CLAUDE_CODE_PROMPT_CACHE_TTL;
+  t.after(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CODE_PROMPT_CACHE_TTL;
+    else process.env.CLAUDE_CODE_PROMPT_CACHE_TTL = saved;
+  });
+  const provider = createClaudeCodeProvider();
+  const known = provider.getModels()[0]!;
+  const store = new InMemoryModelsStore();
+  let providerEnv: Record<string, string> = {};
+  const models = createModels({
+    modelsStore: store,
+    authContext: { env: async (name) => providerEnv[name], fileExists: async () => false },
+  });
+  models.setProvider(provider);
+  const ttl = (id: string) => getPromptCacheTtlMs(models.getModel("claude-code", id) as Model<Api>, undefined);
+
+  for (const short of [300, 3_600]) {
+    await store.write("claude-code", {
+      models: [known, { ...known, id: "claude-saved" }].map((model) => ({ ...model, promptCache: { short, long: 3_600 } })),
+      checkedAt: 0,
+    });
+    // As in `pi -p`, which subagents use: the catalog is restored without discovery.
+    await models.refresh({ allowNetwork: false });
+    for (const id of [known.id, "claude-saved"]) {
+      delete process.env.CLAUDE_CODE_PROMPT_CACHE_TTL;
+      assert.equal(ttl(id), 60 * MINUTE, `${id}, saved with ${short}`);
+      // The environment that a subagent is started with.
+      process.env.CLAUDE_CODE_PROMPT_CACHE_TTL = "5m";
+      assert.equal(ttl(id), 5 * MINUTE, `${id}, saved with ${short}`);
+    }
+  }
+  delete process.env.CLAUDE_CODE_PROMPT_CACHE_TTL;
+
+  // Pi keeps a copy of the model; the lifetime still follows what is learned later.
+  const copy = { ...models.getModel("claude-code", known.id) } as Model<Api>;
+  rememberBilling({ usageCredits: true });
+  assert.equal(getPromptCacheTtlMs(copy, undefined), 5 * MINUTE);
+  rememberBilling(PLAN);
+  assert.equal(getPromptCacheTtlMs(copy, undefined), 60 * MINUTE);
+
+  // A setting in Pi's own credential for this provider only reaches it when Pi resolves the login.
+  providerEnv = { [CACHE_RETENTION_ENV]: "short" };
+  const auth = await models.getAuth("claude-code");
+  assert.equal(auth?.env?.[CACHE_RETENTION_ENV], "short");
+  assert.equal(getPromptCacheTtlMs(copy, { env: auth?.env }), 5 * MINUTE);
+  providerEnv = {};
+  await models.getAuth("claude-code");
+  assert.equal(getPromptCacheTtlMs(copy, undefined), 60 * MINUTE);
 });
 
 test("gives subagents Claude Code's cache lifetime for subagents", () => {
