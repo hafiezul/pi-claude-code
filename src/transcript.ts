@@ -214,10 +214,21 @@ function canonicalAssistantContent(
   return blocks;
 }
 
+/**
+ * An assistant turn's blocks as replayed to Claude Code, or none when the turn holds only
+ * thinking. A turn interrupted while Claude was thinking or waiting for the advisor leaves
+ * that (the advisor's status line is display only). Claude Code leaves such a turn out of
+ * its request and merges the user messages around it, so Pi's history has to as well.
+ */
 function assistantContent(
   message: AssistantMessage,
   claudeTools: ReadonlySet<string> = new Set(),
 ): NativeContentBlock[] {
+  const blocks = replayedContent(message, claudeTools);
+  return blocks.every((block) => block.type === "thinking" || block.type === "redacted_thinking") ? [] : blocks;
+}
+
+function replayedContent(message: AssistantMessage, claudeTools: ReadonlySet<string>): NativeContentBlock[] {
   const carrier = replayCarrier(message);
   if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
     return clone(carrier.message.content);

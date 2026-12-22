@@ -9,6 +9,7 @@ import {
   getInitialSystemMessages,
   makeReplayDiagnostic,
   normalizeInputSchema,
+  planEffortMessages,
   prepareFrames,
   prepareMessages,
   prepareNativeTranscript,
@@ -426,4 +427,60 @@ test("adds and removes the advisor where its prompt section changes", () => {
   const steady = prepareNativeTranscript(fromStart, true, new Set(), true)!;
   assert.deepEqual(steady.systemInjections.flatMap((injection) => injection.content.filter((block) => block.type !== "text")), []);
   assert.deepEqual(advisorTimeline(messages.slice(0, 3)), { fromStart: false, ever: false });
+});
+
+test("leaves out an interrupted turn that holds only thinking, as Claude Code does", () => {
+  const tool = { name: "probe", description: "probe", parameters: { type: "object", properties: {} } } as unknown as Tool;
+  const assistant = (content: unknown[], stopReason: AssistantMessage["stopReason"]): AssistantMessage => ({
+    role: "assistant",
+    api: "test",
+    provider: "claude-code",
+    model: "claude-opus-5-5",
+    content: content as AssistantMessage["content"],
+    usage,
+    stopReason,
+    timestamp: 0,
+  });
+  const thinking = { type: "thinking", thinking: "ask the advisor", thinkingSignature: "signed" };
+  const redacted = { type: "thinking", thinking: "[Reasoning redacted]", thinkingSignature: "opaque", redacted: true };
+  const advisor = { type: "text", text: "Advising using Fable 5.2", advisor: true };
+  // max_tokens during thinking: a completed response, replayed from its carrier.
+  const cutOff = assistant([thinking], "length");
+  cutOff.diagnostics = [
+    makeReplayDiagnostic(
+      { role: "assistant", content: [{ type: "thinking", thinking: "ask the advisor", signature: "signed" }] },
+      cutOff,
+    ) as never,
+  ];
+
+  for (const interrupted of [
+    assistant([thinking, advisor], "aborted"),
+    assistant([thinking], "aborted"),
+    assistant([redacted], "aborted"),
+    cutOff,
+  ]) {
+    const messages: Message[] = [
+      { role: "system", content: "base", toolsAdded: [tool], timestamp: 0 },
+      { role: "user", content: "go", timestamp: 0 },
+      assistant([thinking, { type: "toolCall", id: "t1", name: "probe", arguments: {} }], "toolUse"),
+      { role: "toolResult", toolCallId: "t1", toolName: "probe", content: [{ type: "text", text: "done" }], isError: false, timestamp: 0 },
+      interrupted,
+      { role: "system", content: "changed", timestamp: 0 },
+      { role: "user", content: "continue", timestamp: 0 },
+    ];
+
+    const frames = prepareFrames(messages, new Set(), true);
+    assert.deepEqual(frames.map((frame) => frame.type), ["user", "assistant", "user"]);
+    assert.deepEqual(
+      frames[2]!.message.content.map((block) => (block as { type: string }).type),
+      ["tool_result", "text"],
+    );
+    // Everything that counts assistant turns has to count the same ones.
+    const model = { id: "claude-opus-5-5", provider: "claude-code", api: "test" } as Model<any>;
+    assert.equal(planEffortMessages(model, messages, { reasoning: "high" })?.history.length, 1);
+    assert.deepEqual(
+      prepareNativeTranscript(messages, true)!.systemInjections.map((injection) => injection.beforeAssistant),
+      [null],
+    );
+  }
 });
