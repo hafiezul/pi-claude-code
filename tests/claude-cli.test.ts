@@ -18,7 +18,6 @@ import {
 import type { CacheRetention } from "../src/cache-retention.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
-import { buildAdvisorServerTool } from "../src/claude-session-options.ts";
 
 type Block = Record<string, unknown>;
 type WireMessage = { role: string; content: unknown };
@@ -339,7 +338,7 @@ test("keeps one breakpoint in a pre-marked multi-block final message (issue #10)
 });
 
 // Claude Code marks its own last message, here the last user message. A Pi system
-// update injected after it (a CLAUDE.md edit, a tool change, an advisor toggle) used to
+// update injected after it (a CLAUDE.md edit, a tool change) used to
 // leave that marker beside the new tail's: five breakpoints, which Anthropic rejects.
 // Claude Code marks its tools, system prompt and last message with a 1-hour TTL; the relay
 // sends every marker with Pi's retention, 5 minutes by default.
@@ -373,7 +372,6 @@ const rewriteRequest = (
       injections,
       undefined,
       undefined,
-      false,
       false,
       cacheRetention,
     ).toString("utf8"),
@@ -861,6 +859,7 @@ if (process.argv.includes("--system-prompt-file")) {
 if (process.cwd() !== process.env.EXPECTED_CWD) throw new Error(\`wrong cwd: \${process.cwd()}\`);
 if (process.env.CLAUDE_CODE_ENTRYPOINT !== "pi-agent") throw new Error(\`wrong entrypoint: \${process.env.CLAUDE_CODE_ENTRYPOINT}\`);
 if (process.env.CLAUDE_CODE_DISABLE_FILE_MENTIONS !== "1") throw new Error("file mentions enabled");
+if (process.env.CLAUDE_CODE_DISABLE_ADVISOR_TOOL !== "1") throw new Error("advisor enabled");
 if (process.env.PROCESS_LOG) appendFileSync(process.env.PROCESS_LOG, \`\${process.pid}\\n\`);
 const systemIndex = process.argv.indexOf("--system-prompt-file");
 if (systemIndex >= 0 && readFileSync(process.argv[systemIndex + 1], "utf8") !== process.env.EXPECTED_SYSTEM_PROMPT) {
@@ -1328,52 +1327,4 @@ test("drops replayed thinking so warm and fresh workers send the same prefix", (
   const redacted = [{ role: "assistant", content: [{ type: "redacted_thinking", data: "x" }, text("hi")] }];
   withoutReplayedThinking(redacted);
   assert.deepEqual(redacted[0]!.content, [text("hi")]);
-});
-
-test("loads the deferred advisor with a tool reference, as Claude Code does", () => {
-  const native = { type: "ephemeral", ttl: "1h" };
-  const cache = { type: "ephemeral" };
-  const advisorReference = { type: "tool_addition", tool: { type: "tool_reference", name: "advisor" } };
-  const frames: NativeFrame[] = [{ type: "user", message: { role: "user", content: [text("hi")] } }];
-  const send = (messages: unknown[], tools: unknown[], atStart = true) =>
-    JSON.parse(
-      rewriteInitialRequest(Buffer.from(JSON.stringify({ messages, tools })), frames, undefined, undefined, undefined, undefined, false, atStart).toString("utf8"),
-    ) as {
-      messages: Array<{ role: string; content: Block[]; output_config?: unknown }>;
-    };
-  const environment = () => ({
-    role: "system",
-    content: [{ ...text("# Environment"), cache_control: native }],
-    output_config: { effort: "high" },
-  });
-  const piTool = { name: "mcp__pi__codemode", description: "c", input_schema: { type: "object", properties: {} } };
-
-  // Claude Code 2.1.352 with its advisor on ends its first system message with this
-  // reference and moves that message's cache marker onto it.
-  const loaded = send([{ role: "user", content: [text("hi")] }, environment()], [piTool, buildAdvisorServerTool("fable")]);
-  assert.deepEqual(loaded.messages[1], {
-    role: "system",
-    content: [text("# Environment"), { ...advisorReference, cache_control: cache }],
-    output_config: { effort: "high" },
-  });
-
-  // Turned on after the first turn: referenced where that happened (prepareNativeTranscript),
-  // so the first system message, and the cached prefix through it, stay as they were.
-  const later = send([{ role: "user", content: [text("hi")] }, environment()], [piTool, buildAdvisorServerTool("fable")], false);
-  assert.deepEqual(later.messages[1]!.content, [{ ...text("# Environment"), cache_control: cache }]);
-
-  // No advisor in the request: nothing is referenced.
-  const without = send([{ role: "user", content: [text("hi")] }, environment()], [piTool]);
-  assert.deepEqual(without.messages[1]!.content, [{ ...text("# Environment"), cache_control: cache }]);
-
-  // Claude Code already referenced it (its own advisor setting): no second reference.
-  const own = environment();
-  own.content.push(advisorReference as never);
-  const once = send([{ role: "user", content: [text("hi")] }, own], [piTool, buildAdvisorServerTool("fable")]);
-  const references = once.messages.flatMap((message) => message.content).filter((block) => block.type === "tool_addition");
-  assert.equal(references.length, 1);
-
-  // Without a first system message, the reference gets one of its own.
-  const alone = send([{ role: "user", content: [text("hi")] }], [piTool, buildAdvisorServerTool("fable")]);
-  assert.deepEqual(alone.messages[1], { role: "system", content: [advisorReference] });
 });

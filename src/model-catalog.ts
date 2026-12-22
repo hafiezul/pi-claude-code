@@ -29,7 +29,6 @@ const EFFORT_MESSAGES_BY_ID = new Map<string, boolean>();
 const ADAPTIVE_THINKING_BY_ID = new Map<string, boolean>();
 const DISABLED_THINKING_BY_ID = new Map<string, boolean>();
 const FAST_MODE_BY_ID = new Map<string, boolean>();
-const ADVISOR_MODEL_BY_ALIAS = new Map<string, string>();
 
 const FALLBACK_DISCOVERY: DiscoveredClaudeModel[] = [
   {
@@ -143,7 +142,7 @@ function fromBuiltin(info: DiscoveredClaudeModel, id: string, builtin: Model<"an
 }
 
 /** Convert a Claude Code catalog row into Pi's built-in Anthropic naming and pricing. */
-export function modelFromDiscovery(info: DiscoveredClaudeModel, options: { live?: boolean } = {}): ClaudeCodeModel {
+export function modelFromDiscovery(info: DiscoveredClaudeModel): ClaudeCodeModel {
   const id = canonicalModelId(info);
   const builtinId = id === "default" ? withoutContextSuffix(info.resolvedModel || "") : id;
   const builtin = BUILTIN_ANTHROPIC_MODELS[builtinId];
@@ -152,12 +151,6 @@ export function modelFromDiscovery(info: DiscoveredClaudeModel, options: { live?
   EFFORT_MESSAGES_BY_ID.set(id, builtin?.compat?.supportsMidConvoEffort === true);
   ADAPTIVE_THINKING_BY_ID.set(id, info.supportsAdaptiveThinking === true);
   FAST_MODE_BY_ID.set(id, info.supportsFastMode === true);
-  if (options.live) {
-    const aliasKey = withoutContextSuffix(info.value).toLowerCase();
-    if ((aliasKey === "fable" || aliasKey === "opus" || aliasKey === "sonnet") && id !== "default") {
-      ADVISOR_MODEL_BY_ALIAS.set(aliasKey, id);
-    }
-  }
   DISABLED_THINKING_BY_ID.set(
     id,
     // Honor Claude Code's explicit `supportsThinkingOff` when reported (2.1.352+).
@@ -226,17 +219,6 @@ export function supportsEffortMessages(model: string): boolean {
 export function supportsFastMode(model: string): boolean {
   const canonical = canonicalRoute(model);
   return FAST_MODE_BY_ID.get(model) ?? FAST_MODE_BY_ID.get(canonical) ?? false;
-}
-
-const DEFAULT_ADVISOR_MODELS: Record<"fable" | "opus" | "sonnet", string> = {
-  fable: "claude-fable-5-2",
-  opus: "claude-opus-5-5",
-  sonnet: "claude-sonnet-5-5",
-};
-
-/** Resolve an advisor alias (`fable`, `opus`, `sonnet`) to a concrete Claude model id. */
-export function resolveAdvisorModelId(alias: "fable" | "opus" | "sonnet"): string {
-  return ADVISOR_MODEL_BY_ALIAS.get(alias) ?? DEFAULT_ADVISOR_MODELS[alias];
 }
 
 export function modelForDiscoveredRoute(route: string, label?: string): ClaudeCodeModel | undefined {

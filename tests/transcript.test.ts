@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AssistantMessage, Message, Model, Tool } from "@earendil-works/pi-ai";
+import type { NativeContentBlock } from "../src/native-types.ts";
 import {
-  ADVISOR_SECTION,
-  advisorTimeline,
-  dropAdvisorReferences,
   buildExtraBody,
   getInitialSystemMessages,
   makeReplayDiagnostic,
@@ -159,12 +157,12 @@ test("builds cache-stable native tool declarations and chronological system chan
   // Pi's cache retention sets the TTL of the tool marker; nothing else changes.
   const withoutCache = (value: unknown) =>
     JSON.parse(JSON.stringify(value, (key, child) => (key === "cache_control" ? undefined : child)));
-  assert.deepEqual(prepareNativeTranscript(messages, true, undefined, false, "short"), plan);
-  const long = prepareNativeTranscript(messages, true, undefined, false, "long")!;
+  assert.deepEqual(prepareNativeTranscript(messages, true, undefined, "short"), plan);
+  const long = prepareNativeTranscript(messages, true, undefined, "long")!;
   assert.deepEqual(long.requestTools[0]?.cache_control, { type: "ephemeral", ttl: "1h" });
   assert.deepEqual(withoutCache(long), withoutCache(plan));
   // "none" keeps the marker on the wire, as "short" (subscription traffic stays cached).
-  assert.deepEqual(prepareNativeTranscript(messages, true, undefined, false, "none"), plan);
+  assert.deepEqual(prepareNativeTranscript(messages, true, undefined, "none"), plan);
   assert.equal(plan.systemInjections[0]?.beforeAssistant, 0);
   assert.deepEqual(plan.systemInjections[0]?.content, [
     { type: "text", text: "beta is available" },
@@ -369,64 +367,62 @@ test("keeps Claude Code's tool names in the native tool list and its changes", (
   );
 });
 
-test("adds and removes the advisor where its prompt section changes", () => {
+test("replays a session from before the advisor was removed", () => {
   const alpha = { name: "alpha", description: "alpha", parameters: { type: "object", properties: {} } } as unknown as Tool;
-  const reply = (text: string, timestamp: number): AssistantMessage => ({
+  const model = { id: "claude-opus-5-5", provider: "claude-code", api: "test" } as Model<any>;
+  const environment = { type: "text", text: "# Environment" };
+  const reference = { type: "tool_addition", tool: { type: "tool_reference", name: "advisor" } };
+  const native = [
+    { type: "thinking", thinking: "plan", signature: "signed" },
+    { type: "server_tool_use", id: "srvtoolu_1", name: "advisor", input: {} },
+    { type: "advisor_tool_result", tool_use_id: "srvtoolu_1", content: { type: "advisor_redacted_result", encrypted_content: "opaque" } },
+    { type: "text", text: "Done." },
+  ] as NativeContentBlock[];
+  const reply = {
     role: "assistant",
     api: "test",
     provider: "claude-code",
-    model: "opus",
-    content: [{ type: "text", text }],
+    model: "claude-opus-5-5",
+    content: [
+      { type: "thinking", thinking: "plan", thinkingSignature: "signed" },
+      { type: "text", text: "Advising using Fable 5.2  \n⎿  ✔ Advisor has reviewed the conversation", advisor: true },
+      { type: "text", text: "Done." },
+    ],
     usage,
     stopReason: "stop",
-    timestamp,
-  });
+    timestamp: 2,
+  } as AssistantMessage;
+  // Claude Code's own advisor setting put the reference in the first system message.
+  reply.diagnostics = [
+    makeReplayDiagnostic({ role: "assistant", content: native }, reply, [
+      { role: "system", content: [environment, reference] },
+      { role: "system", content: [reference] },
+    ]) as never,
+  ];
   const guidance = "<claude_advisor>\n# Advisor Tool\n</claude_advisor>";
-  const reference = (type: string) => ({ type, tool: { type: "tool_reference", name: "advisor" } });
-  // Pi records a section that changes mid-session as a system message patching it there.
   const messages: Message[] = [
-    { role: "system", content: "base", toolsAdded: [alpha], timestamp: 0 },
+    { role: "system", content: "base", toolsAdded: [alpha], sections: { claude_advisor: guidance }, timestamp: 0 },
     { role: "user", content: "first", timestamp: 1 },
-    reply("one", 2),
-    { role: "system", content: "", sections: { [ADVISOR_SECTION]: guidance }, timestamp: 3 },
-    { role: "user", content: "second", timestamp: 4 },
-    reply("two", 5),
-    { role: "system", content: "", sections: { [ADVISOR_SECTION]: null }, timestamp: 6 },
-    { role: "user", content: "third", timestamp: 7 },
-  ];
-  assert.deepEqual(advisorTimeline(messages), { fromStart: false, ever: true });
-
-  const plan = prepareNativeTranscript(messages, true, new Set(), true)!;
-  assert.deepEqual(
-    plan.systemInjections.map((injection) => [injection.beforeAssistant, injection.content.filter((block) => block.type !== "text")]),
-    [
-      [1, [reference("tool_addition")]],
-      [null, [reference("tool_removal")]],
-    ],
-  );
-  // Without the advisor declared in the request, its references stay out.
-  const without = prepareNativeTranscript(messages, true, new Set(), false)!;
-  assert.deepEqual(without.systemInjections.flatMap((injection) => injection.content.filter((block) => block.type !== "text")), []);
-  // A request that leaves the advisor out after all drops them from the plan, and an
-  // injection that held only a reference goes too.
-  const dropped = structuredClone(plan);
-  dropped.systemInjections.push({ beforeAssistant: null, content: [reference("tool_addition")] });
-  dropAdvisorReferences(dropped);
-  assert.deepEqual(dropped.systemInjections, without.systemInjections);
-
-  // On from the first turn: the first system message loads it (referenceDeferredAdvisor), and a
-  // patch that leaves the section as it was adds nothing.
-  const fromStart: Message[] = [
-    { role: "system", content: "base", toolsAdded: [alpha], sections: { [ADVISOR_SECTION]: guidance }, timestamp: 0 },
-    { role: "user", content: "first", timestamp: 1 },
-    reply("one", 2),
-    { role: "system", content: "", sections: { [ADVISOR_SECTION]: guidance }, timestamp: 3 },
+    reply,
+    { role: "system", content: "", sections: { claude_advisor: null }, timestamp: 3 },
     { role: "user", content: "second", timestamp: 4 },
   ];
-  assert.deepEqual(advisorTimeline(fromStart), { fromStart: true, ever: true });
-  const steady = prepareNativeTranscript(fromStart, true, new Set(), true)!;
-  assert.deepEqual(steady.systemInjections.flatMap((injection) => injection.content.filter((block) => block.type !== "text")), []);
-  assert.deepEqual(advisorTimeline(messages.slice(0, 3)), { fromStart: false, ever: false });
+
+  // No request declares the advisor now, so nothing may refer to it.
+  assert.deepEqual(getInitialSystemMessages(messages), [{ role: "system", content: [environment] }]);
+  const plan = prepareNativeTranscript(messages, true)!;
+  assert.doesNotMatch(JSON.stringify(plan.requestTools), /advisor/u);
+  assert.deepEqual(plan.systemInjections.flatMap((injection) => injection.content.map((block) => block.type)), ["text"]);
+
+  // The unedited turn goes to Claude Code as Claude produced it, signed thinking included.
+  const replayed = (history: Message[]) => prepareFrames(prepareMessages(history, model), new Set(), true)[1]!.message.content;
+  assert.deepEqual(replayed(messages), native);
+  // The status line was display only: without the native blocks, or after switching from
+  // another model, it isn't sent as something Claude said.
+  const withReply = (changed: Partial<AssistantMessage>) =>
+    messages.map((message) => (message === reply ? { ...reply, ...changed } : message));
+  assert.deepEqual(replayed(withReply({ diagnostics: [] })), [native[0], native[3]]);
+  assert.deepEqual(replayed(withReply({ model: "claude-sonnet-5-5" })), [native[3]]);
 });
 
 test("leaves out an interrupted turn that holds only thinking, as Claude Code does", () => {

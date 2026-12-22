@@ -257,32 +257,22 @@ and nothing is renamed in the relay.
 
 ### Session toggles, hooks, instructions & subagents
 
-- `src/claude-session-options.ts` registers `/fast`, `/advisor` and
-  `/output-style`, persisted per session branch (`claude-code-options` entry)
-  and re-hydrated on `session_start` / `session_tree`. Fast mode sets
-  `speed: "fast"` + `fast-mode-2026-02-01`; advisor adds Anthropic's
-  server-side `advisor_20260301` tool + `advisor-tool-2026-03-01` (with
-  `AnthropicCapture` handling `server_tool_use` / `advisor_tool_result` SSE
-  blocks for replay). The tool is deferred, as Claude Code sends it, so the relay
-  loads it as Claude Code does: a `tool_addition` reference at the end of the
-  first system message, carrying that message's cache marker
-  (`referenceDeferredAdvisor`). A deferred tool without one never reaches the
-  model. Turned on or off mid-session, it is added or removed (`tool_addition` /
-  `tool_removal`) in the system message for that turn instead
-  (`advisorTimeline`, `prepareNativeTranscript`), so the cached prefix before it
-  holds; once it has been on, it stays declared so the removal can name it.
-  Anthropic rejects a request whose tools are all deferred, so a request with no
-  loaded tool, such as Pi's compaction summary, goes without the advisor
-  (`advisorForRequest`). `/fast`, `/advisor` and `/output-style` need Claude
-  Code mode, so they apply only to `claude-code` models (`fastModeSupported`,
-  `advisorSupported`); options persisted in a session simply do nothing while
-  another provider's model is selected, since no hook touches its requests.
-  The advisor shows as Claude Code shows it: "Advising using
-  Opus 5.5" while it runs, then "⎿  ✔ Advisor has reviewed the conversation and
-  will apply the feedback" (or "⎿  Advisor unavailable (code)"), as a text block
-  marked `advisor: true`; replay sends the native blocks instead, and subagent
-  reports leave it out. Output styles load custom `.claude/output-styles/*.md`
+- `src/claude-session-options.ts` registers `/fast` and `/output-style`,
+  persisted per session branch (`claude-code-options` entry) and re-hydrated on
+  `session_start` / `session_tree`. Fast mode sets `speed: "fast"` +
+  `fast-mode-2026-02-01`. Both commands need Claude Code mode, so they apply only
+  to `claude-code` models (`fastModeSupported`); options persisted in a session
+  simply do nothing while another provider's model is selected, since no hook
+  touches its requests. Output styles load custom `.claude/output-styles/*.md`
   files or capture built-in style blocks on demand from the local `claude`.
+- The advisor was removed: Claude Code deprecated it and turns it off on January 5,
+  2027. `/advisor` and `PI_CLAUDE_CODE_ADVISOR` only say so, and workers run with
+  `CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`, so an inherited setting can't turn on Claude
+  Code's own. Older sessions still replay (`src/transcript.ts`): their native
+  `server_tool_use` / `advisor_tool_result` blocks go to Claude Code, which leaves
+  them out of its request; the "Advising using ..." status text, marked
+  `advisor: true`, is never sent; and references to the undeclared tool are taken
+  out of the saved first system message.
 - `src/claude-md.ts` loads launch instruction files, subfolder `CLAUDE.md` /
   `.claude/` rules, lazy path-scoped `rules/` (`paths:` YAML frontmatter),
   a one-time email-free `# gitStatus` snapshot (`PI_CLAUDE_CODE_GIT_STATUS=0`

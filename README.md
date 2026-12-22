@@ -223,7 +223,6 @@ With Claude Code mode on, Claude Code's built-in commands work in Pi:
 | `/batch <instruction>` | Plans a large change and runs parallel worktree agents. |
 | `/debug [issue]` | Investigates and diagnoses an issue. |
 | `/fast [on\|off]` | Toggles Claude Code fast mode (`speed: "fast"` + `fast-mode-2026-02-01` beta) on supported models. |
-| `/advisor [fable\|opus\|sonnet\|off]` | Enables Anthropic's server-side `advisor_20260301` tool so Claude can consult a stronger model mid-turn. Only with `claude-code` models. |
 | `/output-style [style]` | Lists or switches output styles (`default`, `Concise`, `Explanatory`, `Learning`, `Proactive`, and `.claude/output-styles/*.md`). |
 
 Claude can also start them (plus Claude Code's other built-in skills advertised
@@ -276,7 +275,6 @@ Claude Code mode:
 | `PI_CLAUDE_CODE_GIT_STATUS=0` | Skip the one-time session-start `# gitStatus` snapshot. |
 | `PI_CLAUDE_CODE_HOOKS=1` | Opt in to running `PreToolUse` / `PostToolUse` command hooks from `~/.claude/settings.json`, `.claude/settings.json`, and `.claude/settings.local.json`. |
 | `PI_CLAUDE_CODE_FAST_MODE=1` | Start sessions with `/fast` enabled. |
-| `PI_CLAUDE_CODE_ADVISOR` | Start sessions with `/advisor` set (`fable`, `opus`, or `sonnet`). |
 | `PI_CLAUDE_CODE_OUTPUT_STYLE` | Start sessions with `/output-style` set (e.g. `Concise`). |
 | `PI_CLAUDE_CODE_SYSTEM_PROMPT` | `claude` (default while Claude Code mode is on) or `pi` (default when `PI_CLAUDE_CODE_TOOLS=0`). |
 | `PI_CLAUDE_CODE_DEFER_TOOLS=0` | Keep all 28 usable tools active even with codemode or `tool_search`. |

@@ -87,10 +87,6 @@ export interface RunClaudeInput {
   effortPlan?: EffortMessagePlan;
   /** Enable Claude Code fast mode (`speed: "fast"`). */
   fastMode?: boolean;
-  /** Advisor model alias (`fable`, `opus`, `sonnet`) for mid-turn consultation. */
-  advisorModel?: string;
-  /** Load the deferred advisor from the first system message (see referenceDeferredAdvisor). */
-  advisorAtStart?: boolean;
   /**
    * Keep earlier turns' thinking in the request. Without it the relay drops replayed
    * thinking everywhere, also from the turn a warm process holds itself, so warm and
@@ -659,6 +655,9 @@ function applyWorkerFlags(env: Record<string, string>, purpose: "request" | "dis
     DISABLE_FEEDBACK_COMMAND: "1",
     CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL: "1",
     CLAUDE_CODE_DISABLE_FILE_MENTIONS: "1",
+    // Deprecated. An inherited opt-in or managed settings could still turn it on, and Pi's
+    // tool list would then lack the tool that Claude Code refers to.
+    CLAUDE_CODE_DISABLE_ADVISOR_TOOL: "1",
     // Claude Code would add these as reminders to user messages and tool
     // results. The relay also strips anything else it adds there.
     CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
@@ -1084,46 +1083,6 @@ export function addMissingClaudeTools(tools: unknown, definitions: readonly Clau
   return output;
 }
 
-function isToolReference(block: unknown, name: string): boolean {
-  return isBlock(block) && isBlock(block.tool) && block.tool.type === "tool_reference" && block.tool.name === name;
-}
-
-/**
- * Load a deferred advisor tool from the first system message. Anthropic shows the
- * model a `defer_loading` tool only once something references it, so a request that
- * merely declares the advisor never lets Claude call it. Claude Code 2.1.352 with its
- * advisor on declares it deferred too and ends its first system message with a
- * `tool_addition` reference to it, with that message's cache marker moved onto the
- * reference. This does the same for an advisor that was on from the first turn
- * (`atStart`). One turned on or off later is referenced where that happened, in the
- * system message for that turn (prepareNativeTranscript), so the prefix before it
- * stays the same and keeps the prompt cache.
- */
-export function referenceDeferredAdvisor(messages: NativeRequestMessage[], tools: unknown, atStart: boolean): void {
-  if (!atStart) return;
-  const declared =
-    Array.isArray(tools) && tools.some((tool) => isBlock(tool) && tool.name === "advisor" && tool.defer_loading === true);
-  if (!declared) return;
-
-  const reference: ContentBlock = { type: "tool_addition", tool: { type: "tool_reference", name: "advisor" } };
-  const first = messages[1];
-  if (first?.role === "system" && Array.isArray(first.content) && first.content.some((block) => isToolReference(block, "advisor"))) {
-    return;
-  }
-  if (first?.role !== "system") {
-    messages.splice(1, 0, { role: "system", content: [reference] });
-    return;
-  }
-  const content: unknown[] =
-    typeof first.content === "string" ? [{ type: "text", text: first.content }] : Array.isArray(first.content) ? first.content : [];
-  const last = content.at(-1);
-  if (isBlock(last) && last.cache_control) {
-    reference.cache_control = last.cache_control;
-    delete last.cache_control;
-  }
-  first.content = [...content, reference];
-}
-
 /**
  * Drop thinking from every replayed assistant message. Claude Code drops it when it
  * replays Pi's history into a fresh process, but a warm process keeps it on the turn
@@ -1148,7 +1107,6 @@ export function rewriteInitialRequest(
   effortPlan?: EffortMessagePlan,
   claudeToolDefinitions?: readonly ClaudeToolDefinition[],
   keepThinking = false,
-  advisorAtStart = false,
   cacheRetention: CacheRetention = "short",
 ): Buffer {
   // Claude Code's cache markers stay on the wire for every retention, "none" included.
@@ -1197,7 +1155,6 @@ export function rewriteInitialRequest(
     });
     payload.messages = messages;
   }
-  if (messages) referenceDeferredAdvisor(messages, payload.tools, advisorAtStart);
 
   if (nativeSystemInjections) {
     messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
@@ -1287,12 +1244,11 @@ const PI_RUNS_TOOLS = "Pi runs this tool; Claude Code must not.";
 export function workerSettings(
   extraBody: Record<string, unknown>,
   claudeTools: string[],
-  options: { fastMode?: boolean; advisorModel?: string } = {},
+  options: { fastMode?: boolean } = {},
 ): Record<string, unknown> {
   const settings: Record<string, unknown> = {
     env: { CLAUDE_CODE_EXTRA_BODY: JSON.stringify(extraBody) },
     ...(options.fastMode ? { fastMode: true } : {}),
-    ...(options.advisorModel ? { advisorModel: options.advisorModel } : {}),
   };
   if (!claudeTools.length) return settings;
   const deny = denyRulesForTools(claudeTools);
@@ -1325,7 +1281,6 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
       claudeTools: input.claudeTools ?? [],
       keepThinking: input.keepThinking === true,
       fastMode: input.fastMode === true,
-      advisorModel: input.advisorModel ?? null,
       model: input.model,
       systemPrompt: input.systemPrompt,
       timeoutMs,
@@ -1379,7 +1334,6 @@ class ClaudeProcess {
           JSON.stringify(
             workerSettings(input.extraBody, input.claudeTools ?? [], {
               fastMode: input.fastMode,
-              advisorModel: input.advisorModel,
             }),
           ),
           "utf8",
@@ -1536,7 +1490,6 @@ class ClaudeProcess {
           input.effortPlan,
           input.claudeToolDefinitions,
           input.keepThinking,
-          input.advisorAtStart,
           resolveCacheRetention(input.cacheRetention, input.env),
         ),
       input.betas,
