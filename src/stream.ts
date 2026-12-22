@@ -23,7 +23,7 @@ import { runClaudeRequest } from "./claude-cli.ts";
 import { takeCommandTurn } from "./command-reply.ts";
 import { settingOn } from "./env.ts";
 import { FAST_MODE_BETA, getSessionOptions } from "./claude-session-options.ts";
-import { nativeModel, routeIdentity, supportsFastMode, supportsNativeToolChanges } from "./model-catalog.ts";
+import { modelRoute, supportsFastMode, supportsNativeToolChanges } from "./model-catalog.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
 import {
   buildExtraBody,
@@ -496,8 +496,7 @@ export function streamClaudeCode(
 
       stream.push({ type: "start", partial: output });
       const response = await runClaudeRequest({
-        model: nativeModel(model.id),
-        modelIdentity: routeIdentity(model.id),
+        model: modelRoute(model),
         cwd: process.cwd(),
         frames,
         systemPrompt,

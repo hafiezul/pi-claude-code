@@ -55,8 +55,6 @@ export interface ClaudeStatus {
 export interface RunClaudeInput {
   /** The name Claude Code is started with. */
   model: string;
-  /** What `model` stands for, when an alias can (see `routeIdentity`). A process is reused by this. */
-  modelIdentity?: string;
   /** Working directory exposed to Claude and used for Pi tool paths. */
   cwd?: string;
   frames: NativeFrame[];
@@ -1316,7 +1314,7 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
       claudeTools: input.claudeTools ?? [],
       keepThinking: input.keepThinking === true,
       fastMode: input.fastMode === true,
-      model: input.modelIdentity ?? input.model,
+      model: input.model,
       systemPrompt: input.systemPrompt,
       timeoutMs,
       upstreamUrl: input.upstreamUrl ?? "https://api.anthropic.com",

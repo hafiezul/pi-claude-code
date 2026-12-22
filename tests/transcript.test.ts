@@ -223,6 +223,8 @@ test("normalizes tool schemas and builds native generation fields", () => {
     thinking: { type: "adaptive", display: "summarized" },
     output_config: { effort: "low" },
   });
+  // Haiku 4.5 rejects adaptive thinking; without discovery only Pi's catalog says so.
+  assert.equal("thinking" in buildExtraBody("claude-haiku-4-5-20251001", [], { reasoning: "medium" }), false);
   assert.deepEqual(buildExtraBody("claude-haiku-4-5-20251001", [], {}), {
     tools: [],
     thinking: { type: "disabled" },

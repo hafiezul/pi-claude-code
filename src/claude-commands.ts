@@ -6,7 +6,7 @@ import { captureClaudeCodeRequest, claudeCodeModelId, type CaptureInput } from "
 import { CLAUDE_CODE_TOOL_NAMES } from "./claude-tools/names.ts";
 import { activePrimaryCwd } from "./claude-tools/state.ts";
 import { commandToolCallId, queueCommand, withUnrunCommands } from "./command-reply.ts";
-import { PROVIDER_ID } from "./model-catalog.ts";
+import { PROVIDER_ID, resolvedModelId } from "./model-catalog.ts";
 import { claudeCodeEnv } from "./provider.ts";
 
 /**
@@ -160,7 +160,7 @@ const CLOSE_REMINDER = "</system-reminder>";
 
 /**
  * A text block of the command, or null for one of Claude Code's reminders. Claude
- * Code (2.1.352, recorded for each command) sends each reminder as a text block of
+ * Code (2.1.355, recorded for each command) sends each reminder as a text block of
  * its own, with one opening and one closing tag, and never puts one in the
  * command's blocks; a command's text (a diff, say) may quote the tags anywhere
  * else. Any other layout is refused rather than guessed at, since a wrong guess
@@ -258,8 +258,9 @@ function shellLineFailure(name: ClaudeCodeSkillName, error: unknown): Error | un
 }
 
 /** The capture input for the session's model, folder and Claude Code installation. */
-export function commandCaptureInput(ctx: { model?: { id: string }; cwd: string; signal?: AbortSignal }): CaptureInput {
-  const model = ctx.model && /claude/iu.test(ctx.model.id) ? claudeCodeModelId(ctx.model.id) : undefined;
+export function commandCaptureInput(ctx: { model?: { id: string; baseUrl?: string }; cwd: string; signal?: AbortSignal }): CaptureInput {
+  const id = ctx.model && resolvedModelId(ctx.model);
+  const model = id && /claude/iu.test(id) ? claudeCodeModelId(id) : undefined;
   return { ...(model ? { model } : {}), cwd: ctx.cwd, env: claudeCodeEnv(), signal: ctx.signal };
 }
 
