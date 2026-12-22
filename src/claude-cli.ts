@@ -893,14 +893,10 @@ function isBlock(value: unknown): value is ContentBlock {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Claude Code's note after an image it downscaled, mapping coordinates to the original. */
-function isImageScaleNote(block: unknown): boolean {
-  return (
-    isBlock(block) &&
-    block.type === "text" &&
-    typeof block.text === "string" &&
-    /^\[Image: original \d+x\d+/u.test(block.text)
-  );
+/** The note a text block starts with after a downscaled image, mapping coordinates to the original. */
+function imageScaleNote(block: unknown): string | undefined {
+  if (!isBlock(block) || block.type !== "text" || typeof block.text !== "string") return undefined;
+  return /^\[Image: original \d+x\d+[^\]]*\]/u.exec(block.text)?.[0];
 }
 
 /**
@@ -909,33 +905,50 @@ function isImageScaleNote(block: unknown): boolean {
  * appends them to tool-result text; none of that is Pi history. Canonical
  * blocks are matched in order to Claude Code's blocks by type, and anything
  * Claude Code added is dropped. Images are the exception: Claude Code may
- * downscale them and add a coordinate note, so its copies are kept.
+ * downscale them and add a coordinate note, after the image or at the end of
+ * the message, so its copies and notes are kept. Pi writes the same note after
+ * an image it downscaled itself; that one is a canonical block like any other.
  */
 function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: string): unknown[] {
   const output: unknown[] = [];
+  const piNotes = canonical.map(imageScaleNote);
+  // Claude Code's own notes, by wire position. Only the note itself is kept: Claude Code
+  // ends it with a newline or not depending on what it put next.
+  const addedNotes = wire.map((block) => {
+    const note = imageScaleNote(block);
+    const index = note === undefined ? -1 : piNotes.indexOf(note);
+    if (index < 0) return note;
+    piNotes.splice(index, 1);
+    return undefined;
+  });
   let cursor = 0;
+  const keepAddedNotes = (end: number) => {
+    for (const note of addedNotes.slice(cursor, end)) if (note) output.push({ type: "text", text: note });
+  };
   for (const block of canonical) {
     if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
     const index = wire.findIndex(
       (candidate, position) =>
         position >= cursor &&
+        !addedNotes[position] &&
         isBlock(candidate) &&
         candidate.type === block.type &&
         (block.type !== "tool_result" || candidate.tool_use_id === block.tool_use_id),
     );
     if (index < 0) throw new Error(`Claude Code request lost a ${String(block.type)} block in ${where}`);
     const native = wire[index] as ContentBlock;
+    keepAddedNotes(index);
     cursor = index + 1;
 
     if (block.type === "image") {
       output.push(withoutCacheControl(native));
-      if (isImageScaleNote(wire[cursor])) output.push(withoutCacheControl(wire[cursor++]));
     } else if (block.type === "tool_result" && Array.isArray(block.content) && Array.isArray(native.content)) {
       output.push({ ...structuredClone(block), content: alignCanonicalContent(block.content, native.content, where) });
     } else {
       output.push(structuredClone(block));
     }
   }
+  keepAddedNotes(wire.length);
   return output;
 }
 
