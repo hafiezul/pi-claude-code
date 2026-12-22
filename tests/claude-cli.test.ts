@@ -965,6 +965,32 @@ test("caches what sessions share of the system prompt apart from the session's o
   assert.equal(countMarkers(changed.rewritten.tools), 1);
 });
 
+test("sends a reminder that came with the date as later requests repeat it", () => {
+  const date = "Today's date is 2026-12-22.";
+  const nudge = "The task tools haven't been used recently.\n";
+  const initial = [{ role: "system", content: [text(`# Environment\n\n${date}`)] }];
+  const history: WireMessage[] = [
+    { role: "user", content: [text("first")] },
+    { role: "assistant", content: [text("answer")] },
+    { role: "user", content: [text("second")] },
+  ];
+  const send = (nudged: unknown, rest: WireMessage[] = []) => {
+    const canonical = [...history, ...rest];
+    const wire = [...structuredClone(history), { role: "system", content: nudged }, ...structuredClone(rest)];
+    return withoutMarkers(rewrite(wire, framesFor(canonical), initial)) as WireMessage[];
+  };
+  const later = send([text(nudge)], [{ role: "assistant", content: [text("answer 2")] }, { role: "user", content: [text("third")] }]);
+  assert.deepEqual(later[4], { role: "system", content: [text(nudge)] });
+  // Claude Code sends the reminder as a string or as a block.
+  for (const nudged of [`${nudge}\n\n${date}`, [text(`${nudge}\n\n${date}`)]]) {
+    assert.deepEqual(send(nudged), later.slice(0, 5));
+  }
+  // Another day is news, and so is anything else that ends a reminder.
+  for (const ending of ["Today's date is 2026-12-23.", "Something else."]) {
+    assert.deepEqual(send([text(`${nudge}\n\n${ending}`)])[4], { role: "system", content: [text(`${nudge}\n\n${ending}`)] });
+  }
+});
+
 test("reads as much from the cache as sessions have in common, and never pays twice in one", () => {
   const long = (name: string) => `${name} `.repeat(2_000);
   const request = (cwd: string, skills: string, messages: WireMessage[]) => {

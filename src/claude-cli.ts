@@ -782,6 +782,19 @@ function contentText(content: unknown): string {
     .join("");
 }
 
+/** Drop the last paragraph of a message's text when `known` already says it. */
+function dropKnownEnding(message: NativeRequestMessage, known: string): void {
+  const strip = (text: string) => {
+    const at = text.lastIndexOf("\n\n");
+    const last = at < 0 ? "" : text.slice(at + 2).trim();
+    return last && known.includes(last) ? text.slice(0, at) : text;
+  };
+  if (typeof message.content === "string") message.content = strip(message.content);
+  for (const block of messageBlocks(message)) {
+    if (typeof block.text === "string") block.text = strip(block.text);
+  }
+}
+
 /** Mark a message's last block. False when it has no block that can carry a marker. */
 function setCacheBreakpoint(message: NativeRequestMessage, marker: CacheControl): boolean {
   if (typeof message.content === "string") {
@@ -1230,6 +1243,11 @@ export function rewriteInitialRequest(
       const text = contentText(message.content);
       return !text || !initialText.includes(text);
     });
+    // The date can also end another reminder at the tail. Later requests repeat that one
+    // without it.
+    for (const message of messages.slice(initialEnd)) {
+      if (message.role === "system") dropKnownEnding(message, initialText);
+    }
     payload.messages = messages;
   }
 
