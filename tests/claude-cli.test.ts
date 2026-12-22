@@ -222,6 +222,88 @@ test("strips reminder blocks from text-array tool results and keeps Claude Code'
   ]);
 });
 
+// Claude Code 2.1.355 ends a text block with a newline when it puts another after it, and adds its
+// own image notes at the end of a user message. A reminder in the note's block and a Claude Code
+// note ahead of Pi's were not seen on the wire; they are covered in case a version sends them.
+test("keeps image notes from Pi and from Claude Code once each, in order", () => {
+  const image = (data: string): Block => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+  const note = (from: string, to: string) =>
+    text(`[Image: original ${from}, displayed at ${to}. Multiply coordinates by 2.00 to map to original image.]`);
+  const newline = (block: Block) => text(`${block.text}\n`);
+  const small = image("small");
+  const large = image("large");
+  const resized = image("resized");
+  const pi = note("780x4000", "390x2000");
+  const piLarge = note("6000x6000", "3000x3000");
+  const native = note("3000x3000", "1500x1500");
+
+  const cases: Array<{ name: string; canonical: Block[]; wire: Block[]; expected?: Block[] }> = [
+    { name: "Pi's note", canonical: [text("result"), small, pi], wire: [text("result"), small, pi] },
+    {
+      name: "Pi's note, then a reminder",
+      canonical: [text("result"), small, pi],
+      wire: [text("result"), small, newline(pi), text(account)],
+    },
+    {
+      name: "Pi's note with a reminder in the same block",
+      canonical: [text("result"), small, pi],
+      wire: [text("result"), small, text(`${pi.text}\n\n${account}`)],
+    },
+    {
+      name: "Pi's note, then Claude Code's",
+      canonical: [text("look"), large, piLarge],
+      wire: [text(memory), text("look"), resized, newline(piLarge), native],
+      expected: [text("look"), resized, piLarge, native],
+    },
+    {
+      name: "Claude Code's note, then Pi's",
+      canonical: [text("look"), large, piLarge],
+      wire: [text("look"), resized, native, newline(piLarge), text(account)],
+      expected: [text("look"), resized, native, piLarge],
+    },
+    {
+      name: "several images with Pi's notes",
+      canonical: [small, pi, small, pi, large, piLarge, text("tail")],
+      wire: [small, pi, small, pi, large, piLarge, newline(text("tail")), text(account)],
+    },
+    {
+      name: "several images with notes from both",
+      canonical: [large, piLarge, large, text("after")],
+      wire: [text(memory), resized, piLarge, resized, newline(text("after")), native, native],
+      expected: [resized, piLarge, resized, text("after"), native, native],
+    },
+    {
+      name: "Claude Code's note behind a reminder",
+      canonical: [text("look"), large],
+      wire: [text("look"), resized, text(account), native],
+      expected: [text("look"), resized, native],
+    },
+    {
+      name: "Claude Code's note, then a reminder",
+      canonical: [text("look"), large],
+      wire: [text("look"), resized, newline(native), text(account)],
+      expected: [text("look"), resized, native],
+    },
+    {
+      name: "a note the user typed, without an image",
+      canonical: [text("what is this?"), pi],
+      wire: [text(memory), newline(text("what is this?")), pi],
+    },
+  ];
+  for (const { name, canonical, wire, expected = canonical } of cases) {
+    const user = rewrite([{ role: "user", content: wire }], framesFor([{ role: "user", content: canonical }]));
+    assert.deepEqual(user[0]?.content, expected, `${name}, in a user message`);
+
+    const turn = (content: Block[]): WireMessage[] => [
+      { role: "user", content: [text("inspect")] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content }] },
+    ];
+    const tool = rewrite(turn(wire), framesFor(turn(canonical)));
+    assert.deepEqual(tool, turn(expected), `${name}, in a tool result`);
+  }
+});
+
 test("keeps user-authored reminder-like text and ordinary output unchanged", () => {
   const canonical = [
     { role: "user", content: [text("<system-reminder>mine</system-reminder>"), text("inspect")] },
