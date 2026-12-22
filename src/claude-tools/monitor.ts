@@ -3,6 +3,7 @@ import { createWriteStream } from "node:fs";
 import { defineTool, getShellConfig } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { killProcessTree } from "../claude-cli.ts";
+import { formatDuration } from "./core.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import {
   activeShellCwd,
@@ -28,6 +29,7 @@ const monitorParameters = Type.Object(
         maximum: 3600000,
       }),
     ),
+    persistent: Type.Optional(Type.Boolean({ description: "No longer has an effect: every monitor has a deadline. Re-arm it when it expires." })),
     command: Type.Optional(Type.String({ description: "Shell command or script. Each stdout line is an event; exit ends the watch." })),
     ws: Type.Optional(
       Type.Object(
@@ -49,18 +51,16 @@ export const claudeMonitorTool = defineTool({
   parameters: monitorParameters,
   defaultActive: false,
   async execute(toolCallId, params, _signal, _onUpdate, ctx) {
-    if (!params.command && !params.ws) {
-      throw new Error("<tool_use_error>Monitor requires either command or ws.</tool_use_error>");
-    }
-    if (params.command && params.ws) {
-      throw new Error("<tool_use_error>Monitor accepts either command or ws, not both.</tool_use_error>");
+    if (!params.command === !params.ws) {
+      const issue = [{ code: "custom", path: [], message: "exactly one of command or ws" }];
+      throw new Error(`<tool_use_error>InputValidationError: ${JSON.stringify(issue, null, 2)}</tool_use_error>`);
     }
 
     const timeoutMs = Math.max(
       MONITOR_MIN_TIMEOUT_MS,
       Math.min(MONITOR_MAX_TIMEOUT_MS, params.timeout_ms ?? MONITOR_DEFAULT_TIMEOUT_MS),
     );
-    const timeoutSecs = Math.round(timeoutMs / 1000);
+    const duration = formatDuration(timeoutMs);
     const taskId = generateTaskId("b");
     const outputFile = await ensureTaskOutputPath(ctx, taskId);
     const state = getSessionState(ctx);
@@ -108,36 +108,39 @@ export const claudeMonitorTool = defineTool({
     const endMonitor = (status: "completed" | "failed" | "stopped", summary: string, notify: boolean, expiryEvent?: string) => {
       if (ended) return;
       ended = true;
-      flushEvents();
+      // Lines that came just before the end go out with it, in one notification.
+      clearTimeout(batchTimer);
+      const lastLines = pendingEvents.join("\n");
+      pendingEvents = [];
       clearTimeout(deadlineTimer);
       stopSource();
       outStream.end();
       const entry = state.bgTasks.get(taskId);
       if (entry) entry.status = status;
-      if (notify) {
-        if (expiryEvent) {
-          emitTaskNotification({
-            taskId,
-            summary: `Monitor event: "${params.description}"`,
-            event: expiryEvent,
-          });
-        } else {
-          emitTaskNotification({
-            taskId,
-            toolUseId: toolCallId,
-            outputFile,
-            status: status === "failed" ? "failed" : "completed",
-            summary,
-          });
-        }
+      if (!notify) return;
+      if (expiryEvent) {
+        emitTaskNotification({
+          taskId,
+          summary: `Monitor event: "${params.description}"`,
+          event: lastLines ? `${lastLines}\n${expiryEvent}` : expiryEvent,
+        });
+        return;
       }
+      emitTaskNotification({
+        taskId,
+        toolUseId: toolCallId,
+        outputFile,
+        status: status === "failed" ? "failed" : "completed",
+        summary,
+        ...(lastLines ? { event: lastLines } : {}),
+      });
     };
 
     const deadlineTimer = setTimeout(() => {
       const msg =
         eventCount === 0
-          ? `[Monitor expired after ${timeoutSecs}s with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]`
-          : `[Monitor expired after ${timeoutSecs}s (${eventCount} event${eventCount === 1 ? "" : "s"} delivered). Re-arm it if you still need the watch.]`;
+          ? `[Monitor expired after ${duration} with no events delivered. Re-arm it if you still need the watch — and widen the filter if silence was unexpected.]`
+          : `[Monitor expired after ${duration} with ${eventCount} event${eventCount === 1 ? "" : "s"} delivered. Re-arm it if you still need the watch.]`;
       endMonitor("completed", `Monitor "${params.description}" expired`, true, msg);
     }, timeoutMs);
     deadlineTimer.unref();
@@ -171,8 +174,9 @@ export const claudeMonitorTool = defineTool({
       });
       child.once("close", (code) => {
         if (stdoutBuf.trim()) queueEvent(stdoutBuf.trim());
-        const exitSuffix = code && code !== 0 ? ` (exit code ${code})` : "";
-        endMonitor(code && code !== 0 ? "failed" : "completed", `Monitor "${params.description}" stream ended${exitSuffix}`, true);
+        const silent = eventCount === 0 && !pendingEvents.length;
+        if (code) endMonitor("failed", `Monitor "${params.description}" script failed (exit ${code})`, true);
+        else endMonitor("completed", `Monitor "${params.description}" ${silent ? "ended without producing output (exit 0)" : "stream ended"}`, true);
       });
     } else if (params.ws) {
       const WebSocketCtor = globalThis.WebSocket;
@@ -229,9 +233,8 @@ export const claudeMonitorTool = defineTool({
     });
 
     const text =
-      `Monitor started (task ${taskId}, expires in ${timeoutSecs}s unless the source ends first; ` +
-      "you get one notice at expiry — re-arm if you still need the watch). You will be notified on each event. " +
-      "Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply.";
+      `Monitor started (task ${taskId}, expires in ${duration} unless the source ends first; you get one notice at expiry — re-arm if you still need the watch). ` +
+      "You will be notified on each event. Keep working — do not poll or sleep. Events may arrive while you are waiting for the user — an event is not their reply.";
     return { content: [{ type: "text", text }], details: { taskId, outputFile, timeoutMs } };
   },
 });

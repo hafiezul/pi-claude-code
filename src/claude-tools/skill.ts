@@ -1,11 +1,20 @@
 import { readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { defineTool, stripFrontmatter, type Skill } from "@earendil-works/pi-coding-agent";
+import { defineTool, parseFrontmatter, stripFrontmatter, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { formatCodeReview, forkedSkillResult, runReviewSubagent } from "../claude-code-review.ts";
-import { captureClaudeCodeCommand, commandCaptureInput, resolveClaudeCodeSkillName, skillArguments } from "../claude-commands.ts";
+import {
+  commandCaptureInput,
+  expandClaudeCodeCommand,
+  isUserOnlySkill,
+  launchClaudeCodeSkill,
+  resolveClaudeCodeSkillName,
+  skillArguments,
+  userOnlySkillError,
+} from "../claude-commands.ts";
 import { claudeConfigDir } from "../claude-md.ts";
 import { queuedCommandCall } from "../command-reply.ts";
+import { applyReviewChoices } from "../review-arguments.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { activePrimaryCwd, emitSteerMessage, getSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "./state.ts";
 
@@ -66,6 +75,32 @@ async function resolveSkillFile(
   return undefined;
 }
 
+interface LocalSkill {
+  name: string;
+  baseDir: string;
+  instructions: string;
+}
+
+/** A skill of the user's or project's own, or undefined when `name` isn't one. */
+async function loadLocalSkill(ctx: Partial<ExtensionContext>, name: string, args: string | undefined): Promise<LocalSkill | undefined> {
+  const resolved = await resolveSkillFile(name, activePrimaryCwd(ctx), getSessionState(ctx).skills);
+  if (!resolved) return undefined;
+  const raw = await readFile(resolved.filePath, "utf8");
+  if (parseFrontmatter<{ "disable-model-invocation"?: unknown }>(raw).frontmatter["disable-model-invocation"] === true) {
+    throw new Error(`<tool_use_error>${userOnlySkillError(resolved.name)}</tool_use_error>`);
+  }
+  return {
+    name: resolved.name,
+    baseDir: resolved.baseDir,
+    instructions: `Base directory for this skill: ${resolved.baseDir}\n\n${expandSkillBody(raw, args)}`,
+  };
+}
+
+/** For a scheduled `/name args`: a local skill's instructions, or undefined when there is none Claude may start. */
+export async function localSkillInstructions(ctx: Partial<ExtensionContext>, name: string, args: string | undefined): Promise<string | undefined> {
+  return (await loadLocalSkill(ctx, name, args).catch(() => undefined))?.instructions;
+}
+
 export const claudeSkillTool = defineTool({
   name: "Skill",
   label: "Skill",
@@ -73,55 +108,51 @@ export const claudeSkillTool = defineTool({
   parameters: skillParameters,
   defaultActive: false,
   async execute(toolCallId, params, signal, _onUpdate, ctx) {
-    const state = getSessionState(ctx);
-    const cwd = activePrimaryCwd(ctx);
     // A typed /code-review, which the provider called this for (see command-reply.ts).
     // Claude chooses the arguments of its own calls, so only those are limited.
     const typed = params.skill === "code-review" ? queuedCommandCall(toolCallId) : undefined;
-    const resolved = typed ? undefined : await resolveSkillFile(params.skill, cwd, state.skills);
-    if (!resolved) {
-      // Claude Code's built-in commands and skills (code-review, simplify, loop, claude-api, ...) come from the local Claude Code.
-      const name = resolveClaudeCodeSkillName(params.skill);
-      if (!name) {
-        throw new Error(`<tool_use_error>Unknown skill: ${params.skill}</tool_use_error>`);
-      }
-      const { args, error } = typed ? { args: typed.args.trim() || undefined, error: undefined } : skillArguments(name, params.args);
-      if (error) throw new Error(`<tool_use_error>${error}</tool_use_error>`);
-      let body: string;
-      let report: string | undefined;
-      try {
-        const input = commandCaptureInput({ model: ctx.model, cwd, signal });
-        body = await captureClaudeCodeCommand({ ...input, name, args });
-        // Claude Code forks code-review into a subagent and hands Claude its final text.
-        if (name === "code-review") {
-          const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-          report = await runReviewSubagent({ prompt: body, cwd, model, effort: ctx.thinkingLevel, signal });
-          // Typed, its findings are the command's result, as Claude Code formats them for the user.
-          if (typed) typed.finish(await formatCodeReview({ ...input, args, report }));
-        }
-      } catch (failure) {
-        if (signal?.aborted) throw failure;
-        const detail = failure instanceof Error ? failure.message : String(failure);
-        throw new Error(`<tool_use_error>${detail.length > 600 ? `${detail.slice(0, 600)}…` : detail}</tool_use_error>`);
-      }
-      if (report !== undefined) {
-        return { content: [{ type: "text", text: forkedSkillResult(name, report) }], details: { skill: name, baseDir: "Claude Code" } };
-      }
-      emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, body);
+    const local = typed ? undefined : await loadLocalSkill(ctx, params.skill, params.args);
+    if (local) {
+      // Deliver as a user-role follow-up message, matching Claude Code's skill invocation
+      // (and keeping instructions out of untrusted tool output).
+      emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, local.instructions);
       return {
-        content: [{ type: "text", text: `Launching skill: ${name}` }],
-        details: { skill: name, baseDir: "Claude Code" },
+        content: [{ type: "text", text: `Launching skill: ${local.name}` }],
+        details: { skill: local.name, baseDir: local.baseDir },
       };
     }
-    const raw = await readFile(resolved.filePath, "utf8");
-    const expanded = expandSkillBody(raw, params.args);
-    const instructions = `Base directory for this skill: ${resolved.baseDir}\n\n${expanded}`;
-    // Deliver as a user-role follow-up message, matching Claude Code's skill invocation
-    // (and keeping instructions out of untrusted tool output).
-    emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, instructions);
-    return {
-      content: [{ type: "text", text: `Launching skill: ${resolved.name}` }],
-      details: { skill: resolved.name, baseDir: resolved.baseDir },
-    };
+
+    // Claude Code's built-in commands and skills (code-review, simplify, loop, claude-api, ...) come from the local Claude Code.
+    const skill = params.skill.trim().replace(/^\//u, "");
+    const name = resolveClaudeCodeSkillName(skill);
+    if (!name) throw new Error(`<tool_use_error>Unknown skill: ${params.skill}</tool_use_error>`);
+    if (isUserOnlySkill(name)) throw new Error(`<tool_use_error>${userOnlySkillError(skill)}</tool_use_error>`);
+    const { args, error } = typed ? { args: typed.args.trim() || undefined, error: undefined } : skillArguments(name, params.args);
+    if (error) throw new Error(`<tool_use_error>${error}</tool_use_error>`);
+    const cwd = activePrimaryCwd(ctx);
+    const input = commandCaptureInput({ model: ctx.model, cwd, signal, thinkingLevel: ctx.thinkingLevel });
+    const details = { skill: name, baseDir: "Claude Code" };
+    try {
+      if (name === "code-review") {
+        // Claude Code forks code-review into a subagent and hands Claude its final text. Without a
+        // level it reuses the one the user typed last (a typed review has it already).
+        const reviewArgs = typed ? args : applyReviewChoices(args ?? "", { remember: false }).args || undefined;
+        const expanded = await expandClaudeCodeCommand({ ...input, name, args: reviewArgs });
+        const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+        const report = await runReviewSubagent({ prompt: expanded.prompt, cwd, model, effort: expanded.effort ?? ctx.thinkingLevel, signal });
+        // Typed, its findings are the command's result, as Claude Code formats them for the user.
+        if (typed) typed.finish(await formatCodeReview({ ...input, args: reviewArgs, report }));
+        return { content: [{ type: "text", text: forkedSkillResult(skill, report) }], details };
+      }
+      const launch = await launchClaudeCodeSkill({ ...input, skill, name, args });
+      if (launch.isError) throw new Error(launch.result);
+      if (launch.instructions) emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, launch.instructions);
+      return { content: [{ type: "text", text: launch.result }], details };
+    } catch (failure) {
+      if (signal?.aborted) throw failure;
+      const detail = failure instanceof Error ? failure.message : String(failure);
+      if (detail.startsWith("<tool_use_error>")) throw failure;
+      throw new Error(`<tool_use_error>${detail.length > 600 ? `${detail.slice(0, 600)}…` : detail}</tool_use_error>`);
+    }
   },
 });

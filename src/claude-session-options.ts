@@ -1,5 +1,6 @@
+import { mkdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import {
   parseFrontmatter,
   stripFrontmatter,
@@ -8,11 +9,13 @@ import {
   type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { workerSettings } from "./claude-cli.ts";
+import { ALLOW_USAGE_CREDITS_ENV, usageCreditsAllowed } from "./billing.ts";
+import { usesApiKeyLogin } from "./cache-retention.ts";
 import { claudeConfigDir } from "./claude-md.ts";
 import { captureClaudeCodeRequest } from "./claude-prompt.ts";
 import { activePrimaryCwd } from "./claude-tools/state.ts";
 import { claudeCodeEnv, envFlagEnabled } from "./env.ts";
-import { PROVIDER_ID, supportsFastMode } from "./model-catalog.ts";
+import { PROVIDER_ID, resolvedModelId, supportsFastMode } from "./model-catalog.ts";
 
 /** Anthropic beta header enabling fast mode (`speed: "fast"`). Verified against Claude Code 2.1.352. */
 export const FAST_MODE_BETA = "fast-mode-2026-02-01";
@@ -27,7 +30,16 @@ export const ADVISOR_ENV = "PI_CLAUDE_CODE_ADVISOR";
 export const ADVISOR_REMOVED =
   "The advisor was removed: Claude Code has deprecated it and turns it off on January 5, 2027. Choose a stronger model with /model instead.";
 
-export const BUILTIN_OUTPUT_STYLES = ["default", "Concise", "Explanatory", "Learning", "Proactive"] as const;
+/** Claude Code's own styles, in the order and with the words `/output-style` lists them (2.1.355). */
+const BUILTIN_STYLE_DESCRIPTIONS = {
+  default: undefined,
+  Proactive: "Claude executes immediately, minimizes interruptions, and prefers action over planning",
+  Concise: "Claude responds tersely, leading with results and skipping preamble and narration",
+  Explanatory: "Claude explains its implementation choices and codebase patterns",
+  Learning: "Claude pauses and asks you to write small pieces of code for hands-on practice",
+} as const;
+
+export const BUILTIN_OUTPUT_STYLES = Object.keys(BUILTIN_STYLE_DESCRIPTIONS) as Array<keyof typeof BUILTIN_STYLE_DESCRIPTIONS>;
 
 export interface ClaudeSessionOptions {
   fastMode: boolean;
@@ -45,11 +57,71 @@ const FALLBACK_STYLE_PROMPTS: Record<string, string> = {
     "# Output Style: Proactive\nWork proactively and autonomously: execute immediately with reasonable assumptions, minimize routine interruptions, prefer action over planning, and still confirm before destructive or external actions.",
 };
 
-function defaultOptions(env: Record<string, string | undefined> = process.env): ClaudeSessionOptions {
+function localSettingsFile(cwd: string): string {
+  return join(cwd, ".claude", "settings.local.json");
+}
+
+/** `outputStyle` from Claude Code's settings files, where /output-style saves it; the most specific file wins. */
+function savedOutputStyle(cwd: string): string | undefined {
+  for (const path of [localSettingsFile(cwd), join(cwd, ".claude", "settings.json"), join(claudeConfigDir(), "settings.json")]) {
+    try {
+      const style: unknown = JSON.parse(readFileSync(path, "utf8"))?.outputStyle;
+      if (typeof style === "string" && style.trim()) return style.trim();
+    } catch {
+      // No such file, or not JSON.
+    }
+  }
+  return undefined;
+}
+
+/** Save the style for the project, as Claude Code does. Returns false when that can't be done safely. */
+function saveOutputStyle(cwd: string, outputStyle: string): boolean {
+  const path = localSettingsFile(cwd);
+  try {
+    let settings: unknown = {};
+    try {
+      settings = JSON.parse(readFileSync(path, "utf8"));
+    } catch (error) {
+      // A file that is there but can't be read keeps what it holds.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+    }
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) return false;
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify({ ...settings, outputStyle }, null, 2)}\n`, "utf8");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function defaultOptions(cwd?: string, env: Record<string, string | undefined> = process.env): ClaudeSessionOptions {
   return {
     fastMode: envFlagEnabled(env[FAST_MODE_ENV]),
-    outputStyle: env[OUTPUT_STYLE_ENV]?.trim() || "default",
+    outputStyle: env[OUTPUT_STYLE_ENV]?.trim() || (cwd ? savedOutputStyle(cwd) : undefined) || "default",
   };
+}
+
+/** Prices per million tokens in fast mode (https://code.claude.com/docs/en/fast-mode). */
+const FAST_MODE_PRICES: Array<[RegExp, string]> = [
+  [/opus-5-5/u, "$8/$40"],
+  [/fable-5-2/u, "$16/$80"],
+  [/opus-5(?!-\d)/u, "$10/$50"],
+];
+/** The model Claude Code moves to when fast mode is turned on with one that lacks it. */
+const FAST_MODE_MODEL = "claude-opus-5-5";
+
+/**
+ * Whether fast requests may be sent. On a plan every one of them is paid with usage credits,
+ * which this extension otherwise stops only once a turn has been charged.
+ */
+export function fastModePaid(env: Record<string, string | undefined> = claudeCodeEnv()): boolean {
+  return usageCreditsAllowed(env) || usesApiKeyLogin();
+}
+
+/** Tell the user a command's result: `pi -p` prints it, as `claude -p` does. */
+function answer(ctx: ExtensionCommandContext, text: string, level: "info" | "warning" = "info"): void {
+  if (ctx.mode === "print") writeSync(1, `${text}\n`);
+  else ctx.ui.notify(text, level);
 }
 
 const DEFAULT_SESSION_KEY = "__default__";
@@ -102,7 +174,7 @@ export function updateSessionOptions(
 export function hydrateSessionOptions(ctx: Partial<ExtensionContext>): ClaudeSessionOptions {
   const key = sessionKey(ctx);
   activeSessionKey = key;
-  const base = defaultOptions();
+  const base = defaultOptions(ctx.cwd);
   try {
     const branch = ctx.sessionManager?.getBranch?.();
     if (Array.isArray(branch)) {
@@ -194,7 +266,10 @@ export async function listOutputStyles(
     seen.add(key);
     all.push(style);
   };
-  for (const name of BUILTIN_OUTPUT_STYLES) push({ name, source: "builtin" });
+  for (const name of BUILTIN_OUTPUT_STYLES) {
+    const description = BUILTIN_STYLE_DESCRIPTIONS[name];
+    push({ name, source: "builtin", ...(description ? { description } : {}) });
+  }
   for (const style of projectStyles) push(style);
   for (const style of userStyles) push(style);
   return all;
@@ -317,15 +392,33 @@ export function registerClaudeSessionCommands(
         return;
       }
 
-      if (nextFast && !(ctx.model && fastModeSupported(ctx.model) && supportsFastMode(ctx.model.id))) {
-        ctx.ui.notify(
-          `Model ${ctx.model?.id ?? "(none)"} does not advertise fast mode (available on Opus 5.5, Fable 5.2, Mythos 5.2).`,
+      if (!nextFast) {
+        updateSessionOptions(ctx, { fastMode: false }, pi);
+        answer(ctx, "Fast mode OFF (this session only)");
+        return;
+      }
+      if (!fastModePaid()) {
+        answer(
+          ctx,
+          `Fast mode unavailable: on a Claude plan it draws from usage credits, which this extension only allows with ${ALLOW_USAGE_CREDITS_ENV}=1.`,
           "warning",
         );
         return;
       }
-      updateSessionOptions(ctx, { fastMode: nextFast }, pi);
-      ctx.ui.notify(`Fast mode ${nextFast ? "enabled (speed: fast)" : "disabled"} for this session.`, "info");
+      let model = ctx.model;
+      if (!model || !fastModeSupported(model) || !supportsFastMode(model.id)) {
+        const other = ctx.modelRegistry?.getAvailable().find((entry) => entry.provider === PROVIDER_ID && resolvedModelId(entry) === FAST_MODE_MODEL);
+        if (!other || !(await pi.setModel(other))) {
+          answer(ctx, `Fast mode unavailable: ${model?.id ?? "no model"} does not have it (Opus 5.5 and Fable 5.2 do).`, "warning");
+          return;
+        }
+        model = other;
+      }
+      updateSessionOptions(ctx, { fastMode: true }, pi);
+      const id = resolvedModelId(model);
+      const price = FAST_MODE_PRICES.find(([pattern]) => pattern.test(id))?.[1];
+      const switched = model === ctx.model ? "" : ` · model set to ${model.name}`;
+      answer(ctx, `↯ Fast mode ON${switched}${price ? ` · ${price} per Mtok` : ""} (this session only)${usesApiKeyLogin() ? "" : " · draws from usage credits"}`);
     },
   });
 
@@ -354,24 +447,21 @@ export function registerClaudeSessionCommands(
       const current = getSessionOptions(ctx);
       const arg = args.trim();
       if (!arg) {
-        const lines = styles.map((s) => {
-          const mark = s.name.toLowerCase() === current.outputStyle.toLowerCase() ? "*" : " ";
-          const suffix = s.description ? ` — ${s.description}` : s.source !== "builtin" ? ` (${s.source})` : "";
-          return `${mark} ${s.name}${suffix}`;
+        const lines = styles.map((style) => {
+          const mark = style.name.toLowerCase() === current.outputStyle.toLowerCase() ? " (current)" : "";
+          return `- ${style.name}${mark}${style.description ? `: ${style.description}` : ""}`;
         });
-        ctx.ui.notify(`Output styles (active: ${current.outputStyle}):\n${lines.join("\n")}`, "info");
+        answer(ctx, `Output style: ${current.outputStyle}\n\nAvailable styles:\n${lines.join("\n")}\n\nUsage: /output-style <style>`);
         return;
       }
       const match = styles.find((s) => s.name.toLowerCase() === arg.toLowerCase());
       if (!match) {
-        ctx.ui.notify(
-          `Unknown output style "${arg}". Available: ${styles.map((s) => s.name).join(", ")}`,
-          "warning",
-        );
+        answer(ctx, `Unknown output style "${arg}". Available styles: ${styles.map((s) => s.name).join(", ")}`, "warning");
         return;
       }
       updateSessionOptions(ctx, { outputStyle: match.name }, pi);
-      ctx.ui.notify(`Output style set to "${match.name}" for this session.`, "info");
+      const saved = saveOutputStyle(cwd, match.name);
+      answer(ctx, `Output style set to ${match.name}${saved ? "" : " for this session (.claude/settings.local.json couldn't be updated)"}`);
     },
   });
 }

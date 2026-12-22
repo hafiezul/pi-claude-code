@@ -174,7 +174,15 @@ test("/output-style lists built-in and custom styles and injects selected style 
   });
   await emit(fake, "session_start", {}, ctx);
   await fake.commands.get("output-style").handler("Terse", ctx);
-  assert.match(notes.at(-1) ?? "", /Output style set to "Terse"/u);
+  assert.equal(notes.at(-1), "Output style set to Terse");
+  // Saved for the project, as Claude Code does, next to what the file already holds.
+  const local = join(repo, ".claude", "settings.local.json");
+  assert.deepEqual(JSON.parse(await readFile(local, "utf8")), { outputStyle: "Terse" });
+  await writeFile(local, JSON.stringify({ env: { A: "1" }, outputStyle: "Terse" }), "utf8");
+  await fake.commands.get("output-style").handler("", ctx);
+  assert.match(notes.at(-1) ?? "", /^Output style: Terse\n\nAvailable styles:\n- default\n- Proactive: Claude executes[\s\S]*\n- Terse \(current\): Ultra brief answers\n[\s\S]*\nUsage: \/output-style <style>$/u);
+  await fake.commands.get("output-style").handler("nope", ctx);
+  assert.match(notes.at(-1) ?? "", /^Unknown output style "nope"\. Available styles: default, Proactive, Concise, Explanatory, Learning, Terse, mentor$/u);
   const opts = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
   await emit(fake, "before_agent_start", { systemPromptOptions: opts }, ctx);
   assert.equal(opts.sections.claude_output_style, "# Output Style: Terse\nAnswer in bullet points only.");
@@ -183,11 +191,23 @@ test("/output-style lists built-in and custom styles and injects selected style 
   const optsDefault = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
   await emit(fake, "before_agent_start", { systemPromptOptions: optsDefault }, ctx);
   assert.equal(optsDefault.sections.claude_output_style, undefined);
+  assert.deepEqual(JSON.parse(await readFile(local, "utf8")), { env: { A: "1" }, outputStyle: "default" });
+
+  // A new session starts with the saved style, and a settings file that can't be read is left alone.
+  await writeFile(local, JSON.stringify({ outputStyle: "Learning" }), "utf8");
+  const later = { ...ctx, sessionManager: { getSessionId: () => "style-later", getBranch: () => [] } };
+  t.after(() => clearSessionOptions(later as any));
+  assert.equal(hydrateSessionOptions(later as any).outputStyle, "Learning");
+  await writeFile(local, "{ not json", "utf8");
+  await fake.commands.get("output-style").handler("Concise", ctx);
+  assert.match(notes.at(-1) ?? "", /^Output style set to Concise for this session/u);
+  assert.equal(await readFile(local, "utf8"), "{ not json");
 });
 
 // ---------------------------------------------------------------- 3. Fast mode (/fast) & the removed advisor
 
 test("/fast relays speed, its beta header, and server_tool_use SSE end-to-end", async (t) => {
+  withEnv(t, { PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS: "1" });
   assert.equal(supportsFastMode("claude-opus-5-5"), true);
   assert.equal(supportsFastMode("claude-sonnet-5"), false);
 
@@ -321,7 +341,7 @@ test("/fast relays speed, its beta header, and server_tool_use SSE end-to-end", 
   });
   await emit(fake, "session_start", {}, ownCtx);
   await fake.commands.get("fast").handler("on", ownCtx);
-  assert.equal(notes.at(-1), "Fast mode enabled (speed: fast) for this session.");
+  assert.equal(notes.at(-1), "↯ Fast mode ON · $8/$40 per Mtok (this session only) · draws from usage credits");
   assert.equal(getSessionOptions(ownCtx as any).fastMode, true);
 
   // A Claude model on another provider stays on normal Pi: the command refuses.
@@ -552,11 +572,11 @@ test("PreToolUse / PostToolUse hooks bridge runs .claude/settings*.json command 
   });
   await emit(fake, "session_start", {}, ctx);
   const offRes = await emit(fake, "tool_call", { toolName: "Write", input: { file_path: "/tmp/x", content: "y" }, toolCallId: "tu_3" }, ctx);
-  assert.deepEqual(offRes, [undefined], "hooks must not run without PI_CLAUDE_CODE_HOOKS=1");
+  assert.ok(offRes.every((result: unknown) => result === undefined), "hooks must not run without PI_CLAUDE_CODE_HOOKS=1");
 
   process.env[HOOKS_ENV] = "1";
   const onBlock = await emit(fake, "tool_call", { toolName: "Write", input: { file_path: "/tmp/x", content: "y" }, toolCallId: "tu_4" }, ctx);
-  assert.deepEqual(onBlock, [{ block: true, reason: "no writes allowed" }]);
+  assert.deepEqual(onBlock.filter(Boolean), [{ block: true, reason: "no writes allowed" }]);
 
   const bashEvent = { toolName: "Bash", input: { command: "echo orig" }, toolCallId: "tu_5" };
   await emit(fake, "tool_call", bashEvent, ctx);
@@ -659,9 +679,23 @@ test("/fast and /output-style need a claude-code model; other providers' Claude 
     clearSessionOptions(sonnetCtx as any);
   });
   await emit(fake, "session_start", {}, sonnetCtx);
+  // On a plan every fast request is paid with usage credits, so it needs the user's leave first.
   await fake.commands.get("fast").handler("on", sonnetCtx);
-  assert.match(notes.at(-1)!, /claude-sonnet-5 does not advertise fast mode/u);
+  assert.match(notes.at(-1)!, /^Fast mode unavailable: on a Claude plan it draws from usage credits, .*PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS=1/u);
+  withEnv(t, { PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS: "1" });
+  await fake.commands.get("fast").handler("on", sonnetCtx);
+  assert.match(notes.at(-1)!, /^Fast mode unavailable: claude-sonnet-5 does not have it/u);
   assert.equal(getSessionOptions(sonnetCtx as any).fastMode, false);
+
+  // As in Claude Code, a model without fast mode makes way for Opus 5.5.
+  const opus = { provider: PROVIDER_ID, id: "claude-opus-5-5", name: "Opus 5.5" };
+  const picked: unknown[] = [];
+  fake.pi.setModel = async (model: unknown) => picked.push(model) > 0;
+  await fake.commands.get("fast").handler("", { ...sonnetCtx, modelRegistry: { getAvailable: () => [sonnetCtx.model, opus] } });
+  assert.deepEqual(picked, [opus]);
+  assert.equal(notes.at(-1), "↯ Fast mode ON · model set to Opus 5.5 · $8/$40 per Mtok (this session only) · draws from usage credits");
+  await fake.commands.get("fast").handler("", sonnetCtx);
+  assert.equal(notes.at(-1), "Fast mode OFF (this session only)");
 
   assert.equal(fastModeSupported({ provider: PROVIDER_ID }), true);
   assert.equal(fastModeSupported({ provider: "anthropic" }), false);

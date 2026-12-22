@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ToolDefinition, ToolExposure } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { claudeAgentTool, claudeListAgentsTool, claudeSendMessageTool, claudeWorkflowTool } from "./agents.ts";
+import { claudeAgentTool, claudeListAgentsTool, claudeSendMessageTool } from "./agents.ts";
 import {
   bashTimeoutSeconds,
   claudeBashTool,
@@ -10,6 +10,7 @@ import {
   formatNotebookCells,
   numberLines,
   parsePdfPageRange,
+  readWithinLimit,
   replaceAll,
   resolveToolPath,
   type NumberedText,
@@ -24,6 +25,7 @@ import {
   type ClaudeCodeToolName,
 } from "./names.ts";
 import { claudeNotebookEditTool } from "./notebook.ts";
+import { claudeAskUserQuestionTool, claudeEnterPlanModeTool, claudeExitPlanModeTool } from "./plan.ts";
 import { claudeCronCreateTool, claudeCronDeleteTool, claudeCronListTool, claudeScheduleWakeupTool } from "./schedule.ts";
 import { claudeGlobTool, claudeGrepTool } from "./search.ts";
 import { claudeSkillTool } from "./skill.ts";
@@ -36,18 +38,22 @@ import {
   claudeTaskUpdateTool,
 } from "./tasks.ts";
 import { claudeWebFetchTool, claudeWebSearchTool } from "./web.ts";
+import { claudeWorkflowTool } from "./workflow.ts";
 import { claudeEnterWorktreeTool, claudeExitWorktreeTool } from "./worktree.ts";
 
 export {
   bashTimeoutSeconds,
   claudeAgentTool,
+  claudeAskUserQuestionTool,
   claudeBashTool,
   claudeCronCreateTool,
   claudeCronDeleteTool,
   claudeCronListTool,
   claudeDesignSyncTool,
   claudeEditTool,
+  claudeEnterPlanModeTool,
   claudeEnterWorktreeTool,
+  claudeExitPlanModeTool,
   claudeExitWorktreeTool,
   claudeGlobTool,
   claudeGrepTool,
@@ -72,6 +78,7 @@ export {
   formatNotebookCells,
   numberLines,
   parsePdfPageRange,
+  readWithinLimit,
   replaceAll,
   resolveToolPath,
   type NumberedText,
@@ -108,6 +115,9 @@ export const CLAUDE_CODE_TOOLS: readonly ToolDefinition<any, any, any>[] = [
   claudePushNotificationTool,
   claudeReportFindingsTool,
   claudeDesignSyncTool,
+  claudeEnterPlanModeTool,
+  claudeExitPlanModeTool,
+  claudeAskUserQuestionTool,
 ];
 
 const TOOL_BY_NAME = new Map<ClaudeCodeToolName, ToolDefinition<any, any, any>>(
@@ -131,11 +141,13 @@ function buildRegistration(
   tool: ToolDefinition<any, any, any>,
   deferredMode: DeferredExposureMode,
   directOverrides: ReadonlySet<string>,
+  interactive: boolean,
+  workflows: boolean,
   captured?: CapturedToolOverride,
 ): ToolDefinition<any, any, any> {
   const spec = CLAUDE_CODE_TOOL_REGISTRY[tool.name as ClaudeCodeToolName];
   const forcedDirect = directOverrides.has(tool.name);
-  const exposure: ToolExposure | undefined = spec.unavailable
+  const exposure: ToolExposure | undefined = spec.unavailable || (spec.interactive && !interactive) || (tool.name === "Workflow" && !workflows)
     ? "hidden"
     : spec.deferred
       ? forcedDirect || deferredMode === "direct"
@@ -169,16 +181,22 @@ function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean 
 export class ClaudeCodeToolRegistrar {
   private deferredMode: DeferredExposureMode = "hidden";
   private directOverrides = new Set<string>();
+  private interactive = false;
+  private workflows = false;
   private captured = new Map<ClaudeCodeToolName, CapturedToolOverride>();
 
   constructor(private readonly pi: ExtensionAPI) {
     bindToolRuntime(pi);
   }
 
+  private build(tool: ToolDefinition<any, any, any>, captured?: CapturedToolOverride): ToolDefinition<any, any, any> {
+    return buildRegistration(tool, this.deferredMode, this.directOverrides, this.interactive, this.workflows, captured);
+  }
+
   registerAll(): void {
     for (const tool of CLAUDE_CODE_TOOLS) {
       const name = tool.name as ClaudeCodeToolName;
-      this.pi.registerTool(buildRegistration(tool, this.deferredMode, this.directOverrides, this.captured.get(name)));
+      this.pi.registerTool(this.build(tool, this.captured.get(name)));
     }
   }
 
@@ -190,8 +208,30 @@ export class ClaudeCodeToolRegistrar {
     for (const tool of CLAUDE_CODE_TOOLS) {
       const name = tool.name as ClaudeCodeToolName;
       if (!CLAUDE_CODE_TOOL_REGISTRY[name].deferred) continue;
-      this.pi.registerTool(buildRegistration(tool, this.deferredMode, this.directOverrides, this.captured.get(name)));
+      this.pi.registerTool(this.build(tool, this.captured.get(name)));
     }
+  }
+
+  /** Offer the tools that ask the user something, or hide them where nobody can answer. */
+  setInteractive(interactive: boolean): void {
+    if (this.interactive === interactive) return;
+    this.interactive = interactive;
+    for (const tool of CLAUDE_CODE_TOOLS) {
+      const name = tool.name as ClaudeCodeToolName;
+      if (CLAUDE_CODE_TOOL_REGISTRY[name].interactive) this.pi.registerTool(this.build(tool, this.captured.get(name)));
+    }
+  }
+
+  get offersWorkflows(): boolean {
+    return this.workflows;
+  }
+
+  /** Offer Workflow when Claude Code itself does: that depends on the plan and on its settings. */
+  setWorkflows(workflows: boolean): boolean {
+    if (this.workflows === workflows) return false;
+    this.workflows = workflows;
+    this.pi.registerTool(this.build(claudeWorkflowTool, this.captured.get("Workflow")));
+    return true;
   }
 
   applyCapturedDefinitions(tools: Partial<Record<ClaudeCodeToolName, CapturedToolOverride>>): void {
@@ -205,7 +245,7 @@ export class ClaudeCodeToolRegistrar {
         continue;
       }
       this.captured.set(name, def);
-      this.pi.registerTool(buildRegistration(tool, this.deferredMode, this.directOverrides, def));
+      this.pi.registerTool(this.build(tool, def));
     }
   }
 }

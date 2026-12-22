@@ -20,7 +20,7 @@ import { resolveCacheRetention } from "./cache-retention.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
 import { takeCommandTurn } from "./command-reply.ts";
 import { settingOn } from "./env.ts";
-import { FAST_MODE_BETA, getSessionOptions } from "./claude-session-options.ts";
+import { FAST_MODE_BETA, fastModePaid, getSessionOptions } from "./claude-session-options.ts";
 import { modelRoute, supportsFastMode, supportsNativeToolChanges } from "./model-catalog.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
 import { layoutSystemPrompt } from "./system-prompt.ts";
@@ -472,7 +472,7 @@ export function streamClaudeCode(
       const frames = prepareFrames(transcript.messages, replayNames, keepThinking);
       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
       const preparedTools = prepareTools(tools.filter((tool) => !isClaudeCodeTool(tool)));
-      const fastMode = sessionOpts.fastMode && supportsFastMode(model.id);
+      const fastMode = sessionOpts.fastMode && supportsFastMode(model.id) && fastModePaid({ ...process.env, ...options?.env });
       const effortPlan = planEffortMessages(model, transcript.messages, options);
       const extraBody = buildExtraBody(
         model.id,

@@ -1,13 +1,21 @@
+import { randomBytes } from "node:crypto";
 import { writeSync } from "node:fs";
-import { BorderedLoader, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BorderedLoader, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { workerSettings } from "./claude-cli.ts";
-import { formatCodeReview, runReviewSubagent } from "./claude-code-review.ts";
+import { formatCodeReview, reviewSubagentRunner, runReviewSubagent } from "./claude-code-review.ts";
 import { captureClaudeCodeRequest, claudeCodeModelId, type CaptureInput } from "./claude-prompt.ts";
+import { startBackgroundAgent } from "./claude-tools/agents.ts";
 import { CLAUDE_CODE_TOOL_NAMES } from "./claude-tools/names.ts";
-import { activePrimaryCwd } from "./claude-tools/state.ts";
+import { activePrimaryCwd, announceBackgroundEvent, ensureSubagentSessionPath, getSessionState, type SubagentRecord } from "./claude-tools/state.ts";
+import { backgroundTasksDisabled } from "./claude-tools/subagent-env.ts";
 import { commandToolCallId, queueCommand, withUnrunCommands } from "./command-reply.ts";
+import { debugPromptForPi, enableDebugLog } from "./debug-log.ts";
 import { PROVIDER_ID, resolvedModelId } from "./model-catalog.ts";
 import { claudeCodeEnv } from "./env.ts";
+import { applyReviewChoices, CODE_REVIEW_LEVELS, parseReviewArguments } from "./review-arguments.ts";
 
 /**
  * Claude Code's built-in prompt commands, as Pi commands and as skills Claude can
@@ -30,6 +38,8 @@ export const CLAUDE_CODE_COMMANDS = {
   verify: "Verify your code change end-to-end with Claude Code's /verify",
   batch: "Plan and run a large-scale change across parallel worktree agents with Claude Code's /batch",
   debug: "Investigate and diagnose an issue with Claude Code's /debug",
+  doctor: "Check your Claude Code setup for problems with Claude Code's /doctor",
+  "run-skill-generator": "Write a skill that launches this project's app with Claude Code's /run-skill-generator",
 } as const;
 
 export type ClaudeCodeCommandName = keyof typeof CLAUDE_CODE_COMMANDS;
@@ -43,14 +53,13 @@ export const CLAUDE_CODE_EXTRA_SKILLS = [
   "dataviz",
   "claude-api",
   "run",
-  "run-skill-generator",
   "eval-builder",
   "claude-approvals",
-  "doctor",
   "fewer-permission-prompts",
   "update-config",
   "plugin-authoring",
   "schedule",
+  "workflow-authoring",
 ] as const;
 
 export type ClaudeCodeSkillName = ClaudeCodeCommandName | (typeof CLAUDE_CODE_EXTRA_SKILLS)[number];
@@ -59,7 +68,30 @@ export type ClaudeCodeSkillName = ClaudeCodeCommandName | (typeof CLAUDE_CODE_EX
 const SKILL_ALIASES: Record<string, ClaudeCodeSkillName> = {
   review: "code-review",
   proactive: "loop",
+  checkup: "doctor",
 };
+
+/** Aliases that work as typed commands too, where no other command has the name. */
+const COMMAND_ALIASES: Record<string, ClaudeCodeCommandName> = { review: "code-review", proactive: "loop" };
+
+/**
+ * Commands only the user may start: Claude Code marks them `disable-model-invocation`
+ * (checked with 2.1.355). A command another version adds to these is refused by Claude Code
+ * itself, which answers Claude's Skill calls (`launchClaudeCodeSkill`).
+ */
+const USER_ONLY_SKILLS = new Set<ClaudeCodeSkillName>(["verify", "batch", "debug", "run-skill-generator", "doctor"]);
+
+export function isUserOnlySkill(name: ClaudeCodeSkillName): boolean {
+  return USER_ONLY_SKILLS.has(name);
+}
+
+/** Claude Code's answer when Claude tries to start a skill that is the user's to start. */
+export function userOnlySkillError(name: string): string {
+  return (
+    `Skill ${name} cannot be used with Skill tool due to disable-model-invocation. Ask the user to run /${name} themselves — ` +
+    "it cannot be invoked via the Skill tool. Do not replicate this skill's workflow by other means — it is reserved for explicit user invocation."
+  );
+}
 
 const EXTRA_SKILL_SET = new Set<string>(CLAUDE_CODE_EXTRA_SKILLS);
 
@@ -77,7 +109,6 @@ export function resolveClaudeCodeSkillName(name: string): ClaudeCodeSkillName | 
   return undefined;
 }
 
-const CODE_REVIEW_LEVELS = ["low", "medium", "high", "xhigh", "max"];
 const CODE_REVIEW_FLAGS = [
   "--fix",
   "--comment",
@@ -100,11 +131,13 @@ const USER_ONLY_ARGUMENTS: Record<string, string> = {
 /** Built-in skills that accept a free-text prompt/question argument. */
 const FREE_TEXT_ARG_SKILLS = new Set<ClaudeCodeSkillName>([
   "loop",
-  "batch",
-  "debug",
   "eval-builder",
   "claude-approvals",
-  "doctor",
+  "claude-api",
+  "dataviz",
+  "run",
+  "schedule",
+  "update-config",
 ]);
 
 const TARGET_TOKEN = /^[\w#][\w#./@+-]*$/u;
@@ -226,18 +259,107 @@ export function commandSettings(): Record<string, unknown> {
   return { ...settings, permissions: { ...permissions, allow: ["Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)"] } };
 }
 
+export interface ExpandedCommand {
+  prompt: string;
+  /** The effort Claude Code runs it at: /code-review's level, or else the session's. */
+  effort?: string;
+}
+
+function requestEffort(payload: unknown): string | undefined {
+  const config = isRecord(payload) ? payload.output_config : undefined;
+  return isRecord(config) && typeof config.effort === "string" ? config.effort : undefined;
+}
+
 /** Ask the local Claude Code to expand `/name args`, without sending anything to Anthropic. */
-export async function captureClaudeCodeCommand(input: CaptureInput & { name: ClaudeCodeSkillName; args?: string }): Promise<string> {
+export async function expandClaudeCodeCommand(input: CaptureInput & { name: ClaudeCodeSkillName; args?: string }): Promise<ExpandedCommand> {
   const { name, args, ...capture } = input;
   const typed = `/${name}${args?.trim() ? ` ${args.trim()}` : ""}`;
+  if (name === "code-review" && parseReviewArguments(args ?? "").cloud) throw new Error(CLOUD_REVIEW);
   try {
     return await captureClaudeCodeRequest({
       ...capture,
       what: `Claude Code's /${name}`,
       prompt: typed,
-      parse: (payload) => parseCapturedCommand(payload, typed),
+      parse: (payload) => {
+        const effort = requestEffort(payload);
+        return { prompt: parseCapturedCommand(payload, typed), ...(effort ? { effort } : {}) };
+      },
       settings: commandSettings(),
       // security-review runs git diff and git log first, which takes a while on a big branch.
+      timeoutMs: capture.timeoutMs ?? 180_000,
+    });
+  } catch (error) {
+    throw shellLineFailure(name, error) ?? error;
+  }
+}
+
+export async function captureClaudeCodeCommand(input: CaptureInput & { name: ClaudeCodeSkillName; args?: string }): Promise<string> {
+  return (await expandClaudeCodeCommand(input)).prompt;
+}
+
+/**
+ * Why `/code-review ultra` isn't run here. Expanding it would start it: `claude -p` launches
+ * the cloud review and exits without the findings, having used one of the plan's free runs
+ * or its usage credits (https://code.claude.com/docs/en/ultrareview).
+ */
+const CLOUD_REVIEW =
+  "/code-review ultra runs in Anthropic's cloud and can use a free run or usage credits, so it isn't started from Pi. " +
+  "Run `claude ultrareview` in your terminal (with a PR number or base branch if you like); it waits for the findings and prints them.";
+
+/** What Claude gets for a Skill call: the tool's result, and the instructions that follow it. */
+export interface SkillLaunch {
+  result: string;
+  isError: boolean;
+  instructions: string;
+}
+
+function blockText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.map((block) => (isRecord(block) && typeof block.text === "string" ? block.text : "")).join("\n");
+}
+
+/** Read what Claude Code answered the Skill call `callId` with from its next request. */
+export function parseSkillLaunch(payload: unknown, callId: string): SkillLaunch {
+  const messages = isRecord(payload) && Array.isArray(payload.messages) ? payload.messages : [];
+  for (const message of messages) {
+    if (!isRecord(message) || message.role !== "user" || !Array.isArray(message.content)) continue;
+    const at = message.content.findIndex((block) => isRecord(block) && block.type === "tool_result" && block.tool_use_id === callId);
+    if (at < 0) continue;
+    const result = message.content[at] as Record<string, unknown>;
+    const instructions = message.content
+      .slice(at + 1)
+      .map((block) => (isRecord(block) && block.type === "text" && typeof block.text === "string" ? commandBlock(block.text) : null))
+      .filter((text): text is string => !!text)
+      .join("\n\n");
+    return { result: blockText(result.content), isError: result.is_error === true, instructions };
+  }
+  throw new Error("Claude Code's request had no answer to the Skill call");
+}
+
+/**
+ * Have the local Claude Code load a built-in skill the way it does for Claude: the recorder
+ * answers its first request with a `Skill` call, and the next request holds what Claude Code
+ * tells Claude. That is worded differently from a typed command, and says so when Claude
+ * may not start the skill. Nothing reaches Anthropic.
+ */
+export async function launchClaudeCodeSkill(input: CaptureInput & { skill: string; name: ClaudeCodeSkillName; args?: string }): Promise<SkillLaunch> {
+  const { skill, name, args, ...capture } = input;
+  const settings = commandSettings();
+  const permissions = settings.permissions as { allow: string[] };
+  const callId = `toolu_pi${randomBytes(12).toString("hex")}`;
+  try {
+    return await captureClaudeCodeRequest({
+      ...capture,
+      what: `Claude Code's ${name} skill`,
+      prompt: "Load the skill.",
+      settings: { ...settings, permissions: { ...permissions, allow: [...permissions.allow, "Skill"] } },
+      // Side requests (a title, say) have no tools.
+      answer: (payload) =>
+        Array.isArray(payload.tools) && payload.tools.length
+          ? { type: "tool_use", id: callId, name: "Skill", input: { skill, ...(args ? { args } : {}) } }
+          : undefined,
+      parse: (payload) => parseSkillLaunch(payload, callId),
       timeoutMs: capture.timeoutMs ?? 180_000,
     });
   } catch (error) {
@@ -257,11 +379,18 @@ function shellLineFailure(name: ClaudeCodeSkillName, error: unknown): Error | un
   return new Error(`/${name} couldn't start: Claude Code ran \`${failed[1]}\` for it, which failed: ${failed[2]!.trim() || "no output"}`);
 }
 
-/** The capture input for the session's model, folder and Claude Code installation. */
-export function commandCaptureInput(ctx: { model?: { id: string; baseUrl?: string }; cwd: string; signal?: AbortSignal }): CaptureInput {
+/** Pi's thinking level as Claude Code's effort, whose lowest level is `low`. */
+function captureEffort(level: string | undefined): string | undefined {
+  if (!level) return undefined;
+  return level === "off" || level === "minimal" ? "low" : level;
+}
+
+/** The capture input for the session's model, effort, folder and Claude Code installation. */
+export function commandCaptureInput(ctx: { model?: { id: string; baseUrl?: string }; cwd: string; signal?: AbortSignal; thinkingLevel?: string }): CaptureInput {
   const id = ctx.model && resolvedModelId(ctx.model);
   const model = id && /claude/iu.test(id) ? claudeCodeModelId(id) : undefined;
-  return { ...(model ? { model } : {}), cwd: ctx.cwd, env: claudeCodeEnv(), signal: ctx.signal };
+  const effort = captureEffort(ctx.thinkingLevel);
+  return { ...(model ? { model } : {}), ...(effort ? { effort } : {}), cwd: ctx.cwd, env: claudeCodeEnv(), signal: ctx.signal };
 }
 
 /** Why a queued /code-review didn't run on the model that got its turn. */
@@ -292,6 +421,39 @@ export function commandMessage(name: ClaudeCodeSkillName, body: string): string 
   // A diff may hold `</skill>`, which would end the block early and show it whole.
   const safe = body.replaceAll("</skill>", "<\\/skill>");
   return `<skill name="${name}" location="Claude Code">\n${safe}\n</skill>`;
+}
+
+const COMMAND_MESSAGE = /^<skill name="[a-z-]+" location="Claude Code">\n([\s\S]*)\n<\/skill>$/u;
+
+/** The command inside {@link commandMessage}: the block is only for Pi's display. */
+export function unwrapCommandMessage(text: string): string | undefined {
+  return COMMAND_MESSAGE.exec(text)?.[1]?.replaceAll("<\\/skill>", "</skill>");
+}
+
+type ContextMessage = { role: string; content?: unknown };
+
+/** Pi's messages with each command as Claude Code sends it, or undefined when there is none. */
+export function withPlainCommands<T extends ContextMessage>(messages: readonly T[]): T[] | undefined {
+  let changed = false;
+  const result = messages.map((message) => {
+    if (message.role !== "user") return message;
+    const { content } = message;
+    if (typeof content === "string") {
+      const plain = unwrapCommandMessage(content);
+      if (plain === undefined) return message;
+      changed = true;
+      return { ...message, content: plain };
+    }
+    if (!Array.isArray(content)) return message;
+    const blocks = content.map((block) => {
+      const plain = isRecord(block) && block.type === "text" && typeof block.text === "string" ? unwrapCommandMessage(block.text) : undefined;
+      if (plain === undefined) return block;
+      changed = true;
+      return { ...block, text: plain };
+    });
+    return { ...message, content: blocks };
+  });
+  return changed ? result : undefined;
 }
 
 function codeReviewCompletions(prefix: string) {
@@ -354,19 +516,137 @@ function sameSession(ctx: ExtensionCommandContext, id: string): boolean {
   }
 }
 
+/** Whether /code-review can be a turn of its own, which the provider answers (command-reply.ts). */
+function canRunReviewTurn(pi: ExtensionAPI, ctx: Partial<ExtensionContext>): boolean {
+  return ctx.model?.provider === PROVIDER_ID && pi.getActiveTools().includes("Skill");
+}
+
 /**
- * Register `/code-review`, `/simplify`, `/security-review` and `/init`. They need
- * Claude Code mode, since Claude Code's prompts call its tools by name. code-review
- * runs as in Claude Code: a subagent reviews, and the findings, as Claude Code
- * formats them, are the command's result (a turn of its own on this extension's
- * provider, see command-reply.ts; otherwise a notice). The others go to Claude as a
- * user message.
+ * Run /code-review as a turn: the provider has the Skill tool run the review, so hosts show it
+ * as work with its duration (and stopping the turn stops it), then answers with the findings
+ * as a normal reply. A running turn finishes first. `typed` is what the user sees the command
+ * as, `args` what it runs with. Returns false when this session can't.
+ */
+export function startReviewTurn(pi: ExtensionAPI, ctx: Partial<ExtensionContext>, args: string, typed = args): boolean {
+  if (!canRunReviewTurn(pi, ctx) || !ctx.sessionManager) return false;
+  const prompt = codeReviewPrompt(typed);
+  const toolArgs: Record<string, string> = { skill: "code-review" };
+  if (args.trim()) toolArgs.args = args.trim();
+  queueCommand(ctx.sessionManager.getSessionId(), prompt, args, { id: commandToolCallId(), name: "Skill", arguments: toolArgs });
+  pi.sendMessage(
+    { customType: CODE_REVIEW_MESSAGE, content: prompt, display: false, details: { args: typed.trim() } },
+    ctx.isIdle?.() === false ? { deliverAs: "followUp", triggerTurn: true } : { triggerTurn: true },
+  );
+  announceBackgroundEvent();
+  return true;
+}
+
+const REVIEW_STATUS = "claude-code-review";
+
+/** Reviews that run in the background, by session. */
+function runningReviews(ctx: Partial<ExtensionContext>): SubagentRecord[] {
+  return [...getSessionState(ctx).agents.values()].filter((agent) => agent.subagentType === "code-review" && agent.status === "running");
+}
+
+/**
+ * Run a typed /code-review as Claude Code's terminal does: in a background subagent, while the
+ * user goes on. Claude is told that it runs, and gets the findings as a notification that
+ * starts a turn once the review ends.
+ */
+async function startBackgroundReview(
+  pi: ExtensionAPI,
+  ctx: ExtensionCommandContext,
+  args: string,
+  typed: string,
+  notices: readonly string[],
+): Promise<void> {
+  const state = getSessionState(ctx);
+  const cwd = activePrimaryCwd(ctx);
+  const description = `/code-review${typed.trim() ? ` ${typed.trim()}` : ""}`;
+  const number = [...state.agents.values()].filter((agent) => agent.subagentType === "code-review").length + 1;
+  const name = number === 1 ? "code-review" : `code-review-${number}`;
+  const id = `a${randomBytes(8).toString("hex")}`;
+  const startedAt = Date.now();
+  const record: SubagentRecord = {
+    id,
+    name,
+    description,
+    subagentType: "code-review",
+    cwd,
+    sessionFile: await ensureSubagentSessionPath(ctx, id),
+    status: "running",
+    history: [],
+    launch: { ...(ctx.model ? { model: `${ctx.model.provider}/${ctx.model.id}` } : {}) },
+  };
+  const input = commandCaptureInput({ model: ctx.model, cwd, thinkingLevel: ctx.thinkingLevel });
+  const fallbackEffort = ctx.thinkingLevel;
+  const running = `Running in the background as @${name}`;
+  await startBackgroundAgent(ctx, {
+    record,
+    prompt: async (signal) => {
+      const expanded = await expandClaudeCodeCommand({ ...input, signal, name: "code-review", args });
+      const effort = expanded.effort ?? fallbackEffort;
+      if (effort) record.launch = { ...record.launch, effort };
+      return expanded.prompt;
+    },
+    run: reviewSubagentRunner(),
+    onEnd: () => {
+      try {
+        if (!runningReviews(ctx).length) ctx.ui.setStatus(REVIEW_STATUS, undefined);
+        const how = record.status === "completed" ? "finished" : record.status;
+        ctx.ui.notify(`Agent "${description}" ${how} · ${Math.round((Date.now() - startedAt) / 1000)}s`, "info");
+      } catch {
+        // The session, and its UI, are gone.
+      }
+    },
+  });
+  ctx.ui.setStatus(REVIEW_STATUS, `◯ ${name}  ${description}`);
+  // In one notice: Pi replaces a notice that directly follows another.
+  ctx.ui.notify([description, ...notices.map((notice) => `∷ ${notice}`), `  ⎿  ${running}`].join("\n"), "info");
+  // What Claude Code keeps of the command in the conversation, so Claude knows of the review.
+  pi.sendMessage(
+    {
+      customType: CODE_REVIEW_MESSAGE,
+      content: [
+        "<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request, and its output goes straight to the user. It's recorded here as context for later messages.</local-command-caveat>",
+        description,
+        `<local-command-stdout>${running}</local-command-stdout>\n<forked-skill-launch>${JSON.stringify({ agentId: id, skillName: "code-review", description })}</forked-skill-launch>`,
+      ].join("\n\n"),
+      display: false,
+      details: { args: typed.trim() },
+    },
+    { triggerTurn: false },
+  );
+}
+
+/** Expand a command, with /debug pointed at a log of this Pi session. */
+async function expandForSession(ctx: ExtensionCommandContext, input: CaptureInput, name: ClaudeCodeCommandName, args: string): Promise<ExpandedCommand> {
+  if (name !== "debug") return expandClaudeCodeCommand({ ...input, name, args });
+  // Claude Code turns its own log on too; keep that out of the user's ~/.claude/debug.
+  const scratch = join(tmpdir(), `pi-claude-code-debug-${randomBytes(8).toString("hex")}.txt`);
+  try {
+    const expanded = await expandClaudeCodeCommand({ ...input, env: { ...input.env, CLAUDE_CODE_DEBUG_LOGS_DIR: scratch }, name, args });
+    return { ...expanded, prompt: debugPromptForPi(expanded.prompt, enableDebugLog(ctx), input.cwd) };
+  } finally {
+    await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Register Claude Code's commands. They need Claude Code mode, since Claude Code's prompts
+ * call its tools by name. code-review runs as in Claude Code: a subagent reviews, in the
+ * background in Pi's terminal, and as a turn of its own in other hosts (command-reply.ts),
+ * where Claude Code waits for it too. The others go to Claude as a user message.
  */
 export function registerClaudeCodeCommands(pi: ExtensionAPI, modeOn: (ctx: ExtensionCommandContext) => boolean): void {
-  // A queued /code-review whose turn went to another provider, which can't run it (see
-  // command-reply.ts): that model is told it didn't run, and so is the user.
   pi.on("context", (event, ctx) => {
-    if (ctx.model?.provider === PROVIDER_ID) return undefined;
+    // On this extension's provider Claude gets commands as Claude Code sends them.
+    if (ctx.model?.provider === PROVIDER_ID) {
+      const messages = withPlainCommands(event.messages);
+      return messages ? { messages } : undefined;
+    }
+    // A queued /code-review whose turn went to another provider, which can't run it (see
+    // command-reply.ts): that model is told it didn't run, and so is the user.
     const unrun = withUnrunCommands(ctx.sessionManager.getSessionId(), event.messages, (args) =>
       `The user typed /code-review${args.trim() ? ` ${args.trim()}` : ""}, but it didn't run: ${CODE_REVIEW_UNRUN}`,
     );
@@ -374,81 +654,43 @@ export function registerClaudeCodeCommands(pi: ExtensionAPI, modeOn: (ctx: Exten
     if (ctx.hasUI) ctx.ui.notify(`/code-review didn't run: ${CODE_REVIEW_UNRUN}`, "warning");
     return { messages: unrun.messages };
   });
-  for (const [name, description] of Object.entries(CLAUDE_CODE_COMMANDS) as Array<[ClaudeCodeCommandName, string]>) {
-    pi.registerCommand(name, {
+
+  const register = (command: string, name: ClaudeCodeCommandName, description: string) => {
+    pi.registerCommand(command, {
       description,
       ...(name === "code-review" ? { getArgumentCompletions: codeReviewCompletions } : {}),
       handler: async (args, ctx) => {
         const session = ctx.sessionManager.getSessionId();
         if (!modeOn(ctx)) {
-          ctx.ui.notify(`/${name} needs Claude Code mode: select a ${PROVIDER_ID} model (and leave PI_CLAUDE_CODE_TOOLS on).`, "warning");
+          ctx.ui.notify(`/${command} needs Claude Code mode: select a ${PROVIDER_ID} model (and leave PI_CLAUDE_CODE_TOOLS on).`, "warning");
           return;
         }
-        const review = name === "code-review";
-        // On this extension's provider, /code-review is a turn of its own: the provider has
-        // the Skill tool run the review, so hosts show it as work with its duration (and
-        // stopping the turn stops it), then answers with the findings as a normal reply
-        // (command-reply.ts). A running turn finishes first.
-        if (
-          review &&
-          ctx.mode !== "print" &&
-          ctx.mode !== "json" &&
-          ctx.model?.provider === PROVIDER_ID &&
-          pi.getActiveTools().includes("Skill")
-        ) {
-          const prompt = codeReviewPrompt(args);
-          const toolArgs: Record<string, string> = { skill: "code-review" };
-          if (args.trim()) toolArgs.args = args.trim();
-          queueCommand(session, prompt, args, { id: commandToolCallId(), name: "Skill", arguments: toolArgs });
-          pi.sendMessage(
-            { customType: CODE_REVIEW_MESSAGE, content: prompt, display: false, details: { args: args.trim() } },
-            ctx.isIdle() ? { triggerTurn: true } : { deliverAs: "followUp", triggerTurn: true },
-          );
+        if (name === "code-review") {
+          await runTypedReview(pi, ctx, args, session);
           return;
         }
-        // Otherwise the command isn't part of the running turn, so stopping that turn doesn't
-        // drop it. It runs where Claude's tools do: in the worktree, after EnterWorktree.
-        const input = commandCaptureInput({ model: ctx.model, cwd: activePrimaryCwd(ctx) });
-        const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-        let body: string | undefined;
+        // The command isn't part of a running turn, so stopping that turn doesn't drop it.
+        // It runs where Claude's tools do: in the worktree, after EnterWorktree.
+        const input = commandCaptureInput({ model: ctx.model, cwd: activePrimaryCwd(ctx), thinkingLevel: ctx.thinkingLevel });
+        let expanded: ExpandedCommand | undefined;
         try {
-          body = await withLoader(ctx, review ? "Reviewing your changes with Claude Code's /code-review…" : `Claude Code is expanding /${name}…`, async (signal) => {
-            const expanded = await captureClaudeCodeCommand({ ...input, signal, name, args });
-            if (!review) return expanded;
-            const report = await runReviewSubagent({ prompt: expanded, cwd: input.cwd, model, effort: ctx.thinkingLevel, signal });
-            return formatCodeReview({ ...input, signal, args, report });
-          });
+          expanded = await withLoader(ctx, `Claude Code is expanding /${name}…`, (signal) => expandForSession(ctx, { ...input, signal }, name, args));
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          ctx.ui.notify(detail, "error");
+          ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
           return;
         }
-        if (body === undefined) {
+        if (!expanded) {
           ctx.ui.notify(`/${name} cancelled.`, "info");
           return;
         }
-        // Expanding (and reviewing) can take minutes. The user may have moved to another
-        // session meanwhile (Pi's old ctx then throws), or left Claude Code mode.
-        if (!sameSession(ctx, session)) {
-          try {
-            ctx.ui.notify(`/${name} wasn't sent: the session changed while ${review ? "it ran" : "Claude Code expanded it"}.`, "warning");
-          } catch {
-            // The old session's UI is gone.
-          }
-          return;
-        }
-        if (review) {
-          // As in Claude Code, the findings are the command's output; Claude sees them from the next turn on.
-          pi.sendMessage({ customType: CODE_REVIEW_MESSAGE, content: codeReviewMessage(args, body), display: true, details: { args: args.trim() } }, { triggerTurn: false });
-          // `pi -p` prints only an assistant reply, and Pi sends other stdout writes to stderr.
-          if (ctx.mode === "print") writeSync(1, `${body.trim()}\n`);
-          return;
-        }
+        // Expanding can take minutes. The user may have moved to another session meanwhile
+        // (Pi's old ctx then throws), or left Claude Code mode.
+        if (!stillHere(ctx, session, name, "Claude Code expanded it")) return;
         if (!modeOn(ctx)) {
           ctx.ui.notify(`/${name} wasn't sent: Claude Code mode was turned off while Claude Code expanded it.`, "warning");
           return;
         }
-        const message = commandMessage(name, body);
+        const message = commandMessage(name, expanded.prompt);
         if (ctx.isIdle()) pi.sendUserMessage(message);
         else pi.sendUserMessage(message, { deliverAs: "followUp" });
         // `pi -p /init` ends the session once the command returns, before the run it
@@ -456,5 +698,79 @@ export function registerClaudeCodeCommands(pi: ExtensionAPI, modeOn: (ctx: Exten
         if (ctx.mode === "print" || ctx.mode === "json") await untilRunEnds(ctx);
       },
     });
+  };
+  for (const [name, description] of Object.entries(CLAUDE_CODE_COMMANDS) as Array<[ClaudeCodeCommandName, string]>) {
+    register(name, name, description);
   }
+  // Pi renames both commands when two share a name, so an alias only takes a free one.
+  const aliased = new Set<string>();
+  pi.on("session_start", () => {
+    const taken = new Set((pi.getCommands?.() ?? []).map((command) => command.name));
+    for (const [alias, name] of Object.entries(COMMAND_ALIASES)) {
+      if (aliased.has(alias) || taken.has(alias)) continue;
+      aliased.add(alias);
+      register(alias, name, `Alias of /${name}`);
+    }
+  });
+}
+
+/** Whether the user is still in the session a command was typed in; says so when not. */
+function stillHere(ctx: ExtensionCommandContext, session: string, name: string, meanwhile: string): boolean {
+  if (sameSession(ctx, session)) return true;
+  try {
+    ctx.ui.notify(`/${name} wasn't sent: the session changed while ${meanwhile}.`, "warning");
+  } catch {
+    // The old session's UI is gone.
+  }
+  return false;
+}
+
+async function runTypedReview(pi: ExtensionAPI, ctx: ExtensionCommandContext, typed: string, session: string): Promise<void> {
+  if (parseReviewArguments(typed).cloud) {
+    ctx.ui.notify(CLOUD_REVIEW, "warning");
+    return;
+  }
+  const watched = ctx.mode !== "print" && ctx.mode !== "json";
+  const { args, notices } = applyReviewChoices(typed, { remember: watched });
+
+  if (watched && canRunReviewTurn(pi, ctx)) {
+    // Claude Code's terminal reviews in the background, unless a review already runs there or
+    // background tasks are off. Other hosts wait for the review, as its SDK does.
+    if (ctx.mode === "tui" && !backgroundTasksDisabled() && !runningReviews(ctx).length) {
+      const start = () => startBackgroundReview(pi, ctx, args, typed, notices);
+      if (ctx.isIdle()) await start();
+      // A running turn finishes first, and may still change what there is to review.
+      else void ctx.waitForIdle().then(() => (sameSession(ctx, session) ? start() : undefined)).catch(() => undefined);
+      return;
+    }
+    if (notices.length) ctx.ui.notify(notices.join(" "), "info");
+    startReviewTurn(pi, ctx, args, typed);
+    return;
+  }
+  if (watched && notices.length) ctx.ui.notify(notices.join(" "), "info");
+
+  const input = commandCaptureInput({ model: ctx.model, cwd: activePrimaryCwd(ctx), thinkingLevel: ctx.thinkingLevel });
+  const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+  let findings: string | undefined;
+  try {
+    findings = await withLoader(ctx, "Reviewing your changes with Claude Code's /code-review…", async (signal) => {
+      const expanded = await expandClaudeCodeCommand({ ...input, signal, name: "code-review", args });
+      const report = await runReviewSubagent({ prompt: expanded.prompt, cwd: input.cwd, model, effort: expanded.effort ?? ctx.thinkingLevel, signal });
+      // `claude -p` prints the findings as the review wrote them, for scripts to read.
+      if (ctx.mode === "print") return report;
+      return formatCodeReview({ ...input, signal, args, report });
+    });
+  } catch (error) {
+    ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
+    return;
+  }
+  if (findings === undefined) {
+    ctx.ui.notify("/code-review cancelled.", "info");
+    return;
+  }
+  if (!stillHere(ctx, session, "code-review", "it ran")) return;
+  // As in Claude Code, the findings are the command's output; Claude sees them from the next turn on.
+  pi.sendMessage({ customType: CODE_REVIEW_MESSAGE, content: codeReviewMessage(typed, findings), display: true, details: { args: typed.trim() } }, { triggerTurn: false });
+  // `pi -p` prints only an assistant reply, and Pi sends other stdout writes to stderr.
+  if (ctx.mode === "print") writeSync(1, `${findings.trim()}\n`);
 }

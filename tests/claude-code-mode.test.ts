@@ -24,6 +24,7 @@ import {
   CLAUDE_CODE_ACTIVE_TOOL_NAMES,
   CLAUDE_CODE_DEFERRED_TOOL_NAMES,
   CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
+  CLAUDE_CODE_INTERACTIVE_TOOL_NAMES,
   CLAUDE_CODE_TOOL_DESCRIPTIONS,
   CLAUDE_CODE_TOOL_NAMES,
   hasCapturedDefinition,
@@ -36,6 +37,7 @@ import {
   claudeEditTool,
   claudeReadTool,
   numberLines,
+  readWithinLimit,
   replaceAll,
   resolveToolPath,
 } from "../src/claude-tools/tools.ts";
@@ -210,14 +212,19 @@ for await (const line of input) {
 
 // ---------------------------------------------------------------- Pi-side tools
 
-test("numbers lines like cat -n and points to the next offset", () => {
+test("numbers lines like cat -n, and pages files that are too long", () => {
   assert.equal(numberLines("a\r\nb\n").text, "1\ta\n2\tb\n3\t");
   const part = numberLines("a\nb\nc\nd", { offset: 2, limit: 2 });
-  assert.equal(part.text, "2\tb\n3\tc\n\n[Showed lines 2-3 of 4. Use offset=4 to read more.]");
   assert.throws(() => numberLines("a", { offset: 5 }), /past the end/u);
-  const long = numberLines("x".repeat(3_000));
-  assert.match(long.text, /line cut at 2000 characters/u);
-  assert.equal(numberLines("x".repeat(3_000), { allowLarge: true }).text.length, 3_002);
+  assert.equal(part.text, "2\tb\n3\tc", "no note about what Claude left out itself");
+
+  // Longer than 25,000 tokens: the first page, or an excerpt when the lines are too long for pages.
+  const page = readWithinLimit(Array.from({ length: 3_000 }, () => "x".repeat(70)).join("\n"), "/f", {});
+  assert.equal(page.lastLine, 1_197);
+  assert.match(page.text, /\n\n\[Truncated: PARTIAL view — \/f: showing lines 1-1197 of 3000 total \(53250 tokens, cap 25000\)\. Call Read with offset=1198 limit=1197/u);
+  assert.match(readWithinLimit("y".repeat(150_000), "/f", {}).text, /showing the first 85000 of 150000 characters/u);
+  assert.throws(() => readWithinLimit("z\n".repeat(90_000), "/f", { offset: 2 }), /That count is for the range asked for\. With this offset, set limit to 42500 or less/u);
+  assert.equal(readWithinLimit("x".repeat(3_000), "/f", {}).text.length, 3_002, "long lines aren't cut");
 });
 
 test("maps Claude Code's parameters to Pi's", () => {
@@ -238,7 +245,7 @@ test("runs Read, Edit and Bash with Claude Code's parameters", async (t) => {
   const text = (result: { content: Array<{ type: string; text?: string }> }) =>
     result.content.map((block) => block.text ?? "").join("");
 
-  assert.equal(text(await claudeReadTool.execute("1", { file_path: "notes.txt", limit: 1 }, undefined, undefined, ctx)), "1\tone\n\n[Showed lines 1-1 of 4. Use offset=2 to read more.]");
+  assert.equal(text(await claudeReadTool.execute("1", { file_path: "notes.txt", limit: 1 }, undefined, undefined, ctx)), "1\tone");
   await assert.rejects(claudeReadTool.execute("2", { file_path: "missing.txt" }, undefined, undefined, ctx), /does not exist/u);
 
   await claudeEditTool.execute("3", { file_path: file, old_string: "one", new_string: "1", replace_all: true }, undefined, undefined, ctx);
@@ -263,8 +270,14 @@ test("runs Read, Edit and Bash with Claude Code's parameters", async (t) => {
 test("swaps Pi's core tools for Claude Code's and back", () => {
   const state: ModeState = { on: false, removed: [] };
   const on = planActiveTools(["read", "bash", "edit", "write", "grep", "find", "ls", "todo"], state, true, { platform: "linux" });
-  assert.deepEqual(on.sort(), [...CLAUDE_CODE_ACTIVE_TOOL_NAMES, "todo"].sort());
+  const interactive: readonly string[] = CLAUDE_CODE_INTERACTIVE_TOOL_NAMES;
+  assert.deepEqual(on.sort(), [...CLAUDE_CODE_ACTIVE_TOOL_NAMES.filter((name) => !interactive.includes(name) && name !== "Workflow"), "todo"].sort());
   assert.equal(on.includes("DesignSync"), false, "unavailable tools stay out by default");
+  // Plan mode and questions come with someone who can answer.
+  const answered = planActiveTools(["read", "bash"], { on: false, removed: [] }, true, { platform: "linux", interactive: true });
+  for (const name of interactive) assert.ok(answered.includes(name), name);
+  // Workflow comes when Claude Code offers it with this plan and these settings.
+  assert.ok(planActiveTools(["read", "bash"], { on: false, removed: [] }, true, { platform: "linux", workflows: true }).includes("Workflow"));
   const off = planActiveTools(on, state, false, { platform: "linux" });
   assert.deepEqual(off.sort(), ["bash", "edit", "find", "grep", "ls", "read", "todo", "write"].sort());
 
@@ -472,7 +485,7 @@ test("keeps skills listed and sends subfolder instructions as a reminder", async
     { toolName: "Read", input: { file_path: join(root, "api", "a.ts") }, content, isError: false },
     ctx,
   );
-  assert.deepEqual(results, [undefined], "the tool result itself stays unchanged");
+  assert.ok(results.every((result: unknown) => result === undefined), "the tool result itself stays unchanged");
   assert.equal(fake.sent.length, 1);
   assert.equal(fake.sent[0]!.message.customType, SUBFOLDER_INSTRUCTIONS_MESSAGE);
   assert.match(fake.sent[0]!.message.content, /^<system-reminder>\nContents of .*api\/CLAUDE\.md:\n\napi rules/u);
@@ -578,7 +591,7 @@ test("tells captured Claude Code definitions from the fallback ones", () => {
   const captured = "Reads a file from the local filesystem (captured for this test).";
   rememberClaudeCodeDescription("Read", captured);
   assert.equal(hasCapturedDefinition({ name: "Read", description: captured + "\n\nCodemode: ..." }), true);
-  // Claude Code never sends Workflow on this provider, so Pi's definition is the real one.
+  // Claude Code sends Workflow only when it is on, so Pi's definition does as well.
   assert.equal(hasCapturedDefinition({ name: "Workflow", description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Workflow }), true);
   assert.equal(hasCapturedDefinition({ name: "todo", description: "x" }), false);
 });

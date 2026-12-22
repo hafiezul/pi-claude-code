@@ -69,6 +69,11 @@ export function relayCacheControl(retention: CacheRetention | undefined, request
  */
 const billing = { apiKey: false, usageCredits: false };
 
+/** Whether Claude Code is logged in with an API key, so that no plan or usage credits are involved. */
+export function usesApiKeyLogin(): boolean {
+  return billing.apiKey;
+}
+
 /** Record how the login pays: from `claude auth status` and from each response's rate limits. */
 export function rememberBilling(seen: Partial<typeof billing>): void {
   Object.assign(billing, seen);

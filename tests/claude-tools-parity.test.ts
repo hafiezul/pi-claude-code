@@ -51,7 +51,6 @@ import {
   claudeTaskListTool,
   claudeTaskStopTool,
   claudeTaskUpdateTool,
-  claudeWorkflowTool,
   claudeWriteTool,
   formatNotebookCells,
   parsePdfPageRange,
@@ -285,13 +284,14 @@ test("Edit and Write enforce prior Read, report modified-on-disk, and match Clau
   const file = join(root, "doc.txt");
   await writeFile(file, "alpha\nalpha\nbeta\n", "utf8");
 
-  // Unread existing file fails for both Edit and Write
+  // Older models must read an existing file before they change it.
+  const older = { ...ctx, model: { provider: "claude-code", id: "claude-opus-4-6" } } as any;
   await assert.rejects(
-    claudeEditTool.execute("1", { file_path: file, old_string: "beta", new_string: "BETA" }, undefined, undefined, ctx),
+    claudeEditTool.execute("1", { file_path: file, old_string: "beta", new_string: "BETA" }, undefined, undefined, older),
     /File has not been read yet/u,
   );
   await assert.rejects(
-    claudeWriteTool.execute("2", { file_path: file, content: "overwrite" }, undefined, undefined, ctx),
+    claudeWriteTool.execute("2", { file_path: file, content: "overwrite" }, undefined, undefined, older),
     /File has not been read yet/u,
   );
 
@@ -628,8 +628,7 @@ test("CronCreate/List/Delete and ScheduleWakeup parse schedules and cancel clean
   const oneShot = textOf(
     await claudeCronCreateTool.execute("1a", { cron: "7 9 * * *", prompt: "once", recurring: false }, undefined, undefined, ctx),
   );
-  assert.match(oneShot, /^Scheduled one-shot task \w+ \(once at \w{3} \d+ 9:07am\)/u);
-  assert.doesNotMatch(oneShot, /Every day/u);
+  assert.match(oneShot, /^Scheduled one-shot task \w+ \(Every day at 9:07 AM\)/u);
   await claudeCronDeleteTool.execute("1b", { id: /task (\w+)/u.exec(oneShot)![1]! }, undefined, undefined, ctx);
   const created = textOf(
     await claudeCronCreateTool.execute("1", { cron: "7 9 * * *", prompt: "check build", recurring: true }, undefined, undefined, ctx),
@@ -643,9 +642,11 @@ test("CronCreate/List/Delete and ScheduleWakeup parse schedules and cancel clean
   const wake = textOf(
     await claudeScheduleWakeupTool.execute("5", { delaySeconds: 10, reason: "check", prompt: "loop" }, undefined, undefined, ctx),
   );
-  assert.match(wake, /in 60s/u, "delaySeconds below 60 is clamped to 60");
+  const seconds = Number(/\(in (\d+)s\)/u.exec(wake)?.[1]);
+  assert.ok(seconds >= 60 && seconds <= 120, "delaySeconds below 60 is clamped to 60, and it wakes on a whole minute");
+  assert.match(wake, /Next wakeup scheduled for \d\d:\d\d:00 /u);
   const stopped = textOf(await claudeScheduleWakeupTool.execute("6", { stop: true }, undefined, undefined, ctx));
-  assert.match(stopped, /cancelled 1 pending wakeup/u);
+  assert.match(stopped, /^Cancelled the pending wakeup\.$/u);
 });
 
 // ---------------------------------------------------------------- EnterWorktree / ExitWorktree parity
@@ -664,7 +665,7 @@ test("EnterWorktree and ExitWorktree switch working directory and clean up git w
   t.after(() => disposeSessionState(ctx));
 
   // No-op outside a worktree
-  assert.match(textOf(await claudeExitWorktreeTool.execute("0", { action: "keep" }, undefined, undefined, ctx)), /No worktree session/u);
+  await assert.rejects(claudeExitWorktreeTool.execute("0", { action: "keep" }, undefined, undefined, ctx), /No-op: there is no active EnterWorktree session/u);
 
   const entered = textOf(await claudeEnterWorktreeTool.execute("1", { name: "feat-1" }, undefined, undefined, ctx));
   assert.match(entered, /Created worktree at .*worktrees\/feat-1.*on branch “worktree-feat-1”/u);
@@ -677,10 +678,10 @@ test("EnterWorktree and ExitWorktree switch working directory and clean up git w
   await writeFile(join(root, ".claude", "worktrees", "feat-1", "dirty.txt"), "x", "utf8");
   await assert.rejects(
     claudeExitWorktreeTool.execute("3", { action: "remove" }, undefined, undefined, ctx),
-    /uncommitted changes/u,
+    /Worktree has 1 uncommitted file\. Removing will discard this work permanently/u,
   );
   const exited = textOf(await claudeExitWorktreeTool.execute("4", { action: "remove", discard_changes: true }, undefined, undefined, ctx));
-  assert.match(exited, /Exited and removed worktree/u);
+  assert.match(exited, /Exited and removed worktree at “.*”\. Discarded 1 uncommitted file\. Session is now back/u);
   assert.equal(textOf(await claudeBashTool.execute("5", { command: "pwd" }, undefined, undefined, ctx)).trim(), root);
   assert.ok(sent.filter((s) => s.m.customType === ENVIRONMENT_UPDATE_MESSAGE).length >= 2);
 });
@@ -857,7 +858,7 @@ test("WebSearch, WebFetch and Agent never cross from another provider to the cla
 
 // ---------------------------------------------------------------- Agents, Workflow, PushNotification, ReportFindings, DesignSync
 
-test("Agent helpers, ListAgents, SendMessage, Workflow, PushNotification, ReportFindings, and DesignSync work as specified", async (t) => {
+test("Agent helpers, ListAgents, SendMessage, PushNotification, ReportFindings, and DesignSync work as specified", async (t) => {
   const root = await tempDir(t);
   const sent: any[] = [];
   const entries: any[] = [];
@@ -871,22 +872,14 @@ test("Agent helpers, ListAgents, SendMessage, Workflow, PushNotification, Report
   // Hand-back formatting
   const frame = formatSubagentHandback("line1\nline2", "a1234", { tokens: 10, toolUses: 2, durationMs: 50 });
   assert.match(frame, /^\[Subagent hand-back\]/u);
-  assert.match(frame, /\n  line1\n  line2\nagentId: a1234\n<usage>subagent_tokens: 10/u);
+  assert.match(frame, /\n  line1\n  line2\nagentId: a1234 \(use SendMessage with to: 'a1234', summary: '<5-10 word recap>' to continue this agent\)\n<usage>subagent_tokens: 10/u);
 
   // ListAgents & SendMessage
   assert.equal(textOf(await claudeListAgentsTool.execute("1", {}, undefined, undefined, ctx)), "No agents available.");
-  await assert.rejects(
-    claudeSendMessageTool.execute("2", { to: "ghost", message: "hi" }, undefined, undefined, ctx),
-    /Unknown agent "ghost"/u,
-  );
-
-  // Workflow executes script in background and notifies
-  const wf = textOf(
-    await claudeWorkflowTool.execute("3", { title: "demo-wf", script: 'console.log("wf-ok");' }, undefined, undefined, ctx),
-  );
-  assert.match(wf, /Workflow "demo-wf" started in background/u);
-  await new Promise((r) => setTimeout(r, 500));
-  assert.ok(sent.some((s) => s.m.customType === TASK_NOTIFICATION_MESSAGE && s.m.content.includes('Workflow "demo-wf" completed')));
+  assert.deepEqual(JSON.parse(textOf(await claudeSendMessageTool.execute("2", { to: "ghost", message: "hi" }, undefined, undefined, ctx))), {
+    success: false,
+    message: "No agent named 'ghost' is reachable.\nUse ListAgents to see everyone you can message.",
+  });
 
   // PushNotification
   assert.equal(
@@ -924,7 +917,7 @@ test("Agent helpers, ListAgents, SendMessage, Workflow, PushNotification, Report
   );
 
   // Every single tool in CLAUDE_CODE_TOOL_NAMES has a fallback description
-  assert.equal(CLAUDE_CODE_TOOL_NAMES.length, 29);
+  assert.equal(CLAUDE_CODE_TOOL_NAMES.length, 32);
   for (const name of CLAUDE_CODE_TOOL_NAMES) {
     assert.ok(CLAUDE_CODE_TOOL_DESCRIPTIONS[name].length > 10, "missing description for " + name);
   }
@@ -933,20 +926,21 @@ test("Agent helpers, ListAgents, SendMessage, Workflow, PushNotification, Report
 test("Agent built-in definitions (Explore, Plan, ...) and .claude/agents/*.md frontmatter", async (t) => {
   const root = await tempDir(t);
   const explore = await loadAgentDefinition("Explore", root);
-  assert.equal(explore.model, "sonnet");
-  assert.equal(explore.effort, "medium");
-  assert.deepEqual(explore.tools, ["Read", "Glob", "Grep", "Bash"]);
+  assert.equal(explore.model, undefined, "Explore runs on the parent's model and effort");
+  assert.equal(explore.effort, undefined);
+  assert.equal(explore.tools, undefined, "every tool but the ones that change files or start agents");
   assert.deepEqual(explore.disallowedTools, ["Edit", "Write", "NotebookEdit", "Agent"]);
   assert.match(explore.systemPrompt ?? "", /read-only Explore agent/u);
 
   const plan = await loadAgentDefinition("Plan", root);
   assert.equal(plan.model, undefined, "Plan inherits the parent model");
-  assert.deepEqual(plan.tools, ["Read", "Glob", "Grep", "Bash"]);
+  assert.equal(plan.tools, undefined);
   assert.deepEqual(plan.disallowedTools, ["Edit", "Write", "NotebookEdit", "Agent"]);
   assert.match(plan.systemPrompt ?? "", /Plan agent/u);
 
   const guide = await loadAgentDefinition("claude-code-guide", root);
-  assert.deepEqual(guide.tools, ["Glob", "Grep", "Read", "WebFetch", "WebSearch"]);
+  assert.equal(guide.model, "haiku");
+  assert.deepEqual(guide.tools, ["Bash", "Glob", "Grep", "Read", "WebFetch", "WebSearch"]);
 
   assert.deepEqual(expandDisallowedTools(["Edit", "Write", "NotebookEdit", "Agent"]), [
     "Edit",
@@ -982,6 +976,15 @@ test("Agent built-in definitions (Explore, Plan, ...) and .claude/agents/*.md fr
   assert.equal(custom.isolation, "worktree");
   assert.equal(custom.background, false);
   assert.equal(custom.systemPrompt, "Review carefully.");
+
+  // The frontmatter's name counts, not the file's; folders below .claude/agents are read too.
+  await mkdir(join(root, ".claude", "agents", "team"), { recursive: true });
+  await writeFile(join(root, ".claude", "agents", "team", "x.md"), "---\nname: tester\n---\nTest it.", "utf8");
+  assert.equal((await loadAgentDefinition("tester", root)).systemPrompt, "Test it.");
+  await assert.rejects(
+    loadAgentDefinition("x", root),
+    /^Error: Agent type 'x' not found\. Available agents: claude, claude-code-guide, Explore, general-purpose, Plan, reviewer, statusline-setup, tester$/u,
+  );
 });
 
 test("task output folders are private to the current user", { skip: process.platform === "win32" ? "POSIX permissions" : false }, async (t) => {

@@ -343,7 +343,8 @@ test("claude-code models get Claude Code's captured tool definitions; other prov
   };
 
   await emit("session_start", {}, ctx);
-  assert.deepEqual(active.sort(), [...CLAUDE_CODE_ACTIVE_TOOL_NAMES].sort());
+  // The capture holds no Workflow: this Claude Code doesn't offer it.
+  assert.deepEqual(active.sort(), CLAUDE_CODE_ACTIVE_TOOL_NAMES.filter((name) => name !== "Workflow").sort());
   assert.deepEqual(await emit("input", { text: "hi" }, ctx), [{ action: "continue" }, { action: "continue" }]);
   // Pi's declarations carry Claude Code's captured definitions (codemode, cache-preserving tool additions).
   assert.equal(registered.get("Read")?.description, "CC Read");

@@ -7,7 +7,8 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveToolPath } from "./core.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
-import { activePrimaryCwd, emitSteerMessage, ENVIRONMENT_UPDATE_MESSAGE, getSessionState } from "./state.ts";
+import { activePrimaryCwd, emitSteerMessage, ENVIRONMENT_UPDATE_MESSAGE, getSessionState, type WorktreeSession } from "./state.ts";
+import { copyWorktreeIncludes, worktreeBase } from "./worktree-base.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -37,16 +38,23 @@ async function git(args: string[], cwd: string, signal?: AbortSignal): Promise<s
 }
 
 function validateWorktreeName(name: string): void {
-  if (!name || name.length > 64) {
-    throw new Error(`<tool_use_error>Invalid worktree name "${name}". Must be 1-64 characters.</tool_use_error>`);
-  }
-  for (const segment of name.split("/")) {
-    if (!segment || segment === "." || segment === ".." || !/^[A-Za-z0-9._-]+$/u.test(segment)) {
-      throw new Error(
-        `<tool_use_error>Invalid worktree name "${name}". Each segment may contain only letters, digits, dots, underscores, and dashes.</tool_use_error>`,
-      );
-    }
-  }
+  const valid = name.length <= 64 && name.split("/").every((segment) => segment !== "." && segment !== ".." && /^[A-Za-z0-9._-]+$/u.test(segment));
+  if (valid) return;
+  const message =
+    name.length > 64
+      ? `Invalid worktree name "${name}": must be 64 characters or fewer`
+      : `Invalid worktree name "${name}": each "/"-separated segment must be non-empty and contain only letters, digits, dots, underscores, and dashes`;
+  throw new Error(`<tool_use_error>InputValidationError: ${JSON.stringify([{ code: "custom", message, path: ["name"] }], null, 2)}</tool_use_error>`);
+}
+
+const counted = (count: number, what: string) => `${count} ${what}${count === 1 ? "" : "s"}`;
+
+/** What removing a worktree would lose: `2 uncommitted files`, `1 commit`. */
+async function unsavedWork(wt: WorktreeSession, signal?: AbortSignal): Promise<{ files?: string; commits?: string }> {
+  const status = await git(["status", "--porcelain"], wt.path, signal).catch(() => "");
+  const files = status.split("\n").filter(Boolean).length;
+  const own = wt.base ? await git(["rev-list", "--count", `${wt.base}..HEAD`], wt.path, signal).catch(() => "0") : "0";
+  return { ...(files ? { files: counted(files, "uncommitted file") } : {}), ...(own === "0" ? {} : { commits: counted(Number(own), "commit") }) };
 }
 
 async function listWorktreePaths(cwd: string, signal?: AbortSignal): Promise<string[]> {
@@ -61,6 +69,8 @@ async function listWorktreePaths(cwd: string, signal?: AbortSignal): Promise<str
   return paths;
 }
 
+const IN_WORKTREE = "The session is now working in the worktree. Use ExitWorktree to leave mid-session, or exit the session to be prompted.";
+
 export const claudeEnterWorktreeTool = defineTool({
   name: "EnterWorktree",
   label: "EnterWorktree",
@@ -71,7 +81,7 @@ export const claudeEnterWorktreeTool = defineTool({
     const state = getSessionState(ctx);
     const currentCwd = activePrimaryCwd(ctx);
     const repoRoot = await git(["rev-parse", "--show-toplevel"], currentCwd, signal).catch(() => {
-      throw new Error("<tool_use_error>EnterWorktree requires a git repository.</tool_use_error>");
+      throw new Error("Cannot create a worktree: not in a git repository.");
     });
 
     if (params.path) {
@@ -83,7 +93,8 @@ export const claudeEnterWorktreeTool = defineTool({
         throw new Error(`<tool_use_error>Path "${params.path}" is not a registered git worktree.</tool_use_error>`);
       }
       const originalCwd = state.worktree?.originalCwd ?? currentCwd;
-      state.worktree = { originalCwd, path: target, createdByTool: false };
+      const branch = await git(["branch", "--show-current"], target, signal).catch(() => "");
+      state.worktree = { originalCwd, path: target, ...(branch ? { branch } : {}), createdByTool: false };
       state.primaryCwd = target;
       state.shellCwd = target;
       emitSteerMessage(
@@ -91,14 +102,14 @@ export const claudeEnterWorktreeTool = defineTool({
         `# Environment update\n - Primary working directory: ${target} (was ${currentCwd})\n - The primary working directory is now a git worktree.`,
       );
       return {
-        content: [{ type: "text", text: `Switched into existing worktree at “${target}”. The session is now working in the worktree.` }],
+        content: [{ type: "text", text: `Entered worktree at “${target}”${branch ? ` on branch “${branch}”` : ""}. ${IN_WORKTREE}` }],
         details: { path: target },
       };
     }
 
     if (state.worktree?.createdByTool) {
       throw new Error(
-        `<tool_use_error>Already in a worktree session (${state.worktree.path}). Use ExitWorktree first or pass path to switch to an existing worktree.</tool_use_error>`,
+        "<tool_use_error>Already in a worktree session. Pass `path` to switch into another existing worktree, or use ExitWorktree to leave this one before creating a new worktree.</tool_use_error>",
       );
     }
 
@@ -109,11 +120,13 @@ export const claudeEnterWorktreeTool = defineTool({
     await mkdir(worktreesRoot, { recursive: true });
     const wtPath = join(worktreesRoot, name);
 
-    await git(["worktree", "add", "-b", branch, wtPath, "HEAD"], repoRoot, signal);
+    const base = await worktreeBase(repoRoot);
+    await git(["worktree", "add", "-b", branch, wtPath, base], repoRoot, signal);
+    await copyWorktreeIncludes(repoRoot, wtPath);
     const resolvedWt = await realpath(wtPath).catch(() => resolve(wtPath));
     const originalCwd = await realpath(currentCwd).catch(() => resolve(currentCwd));
 
-    state.worktree = { originalCwd, path: resolvedWt, branch, createdByTool: true };
+    state.worktree = { originalCwd, path: resolvedWt, branch, base, createdByTool: true };
     state.primaryCwd = resolvedWt;
     state.shellCwd = resolvedWt;
 
@@ -123,8 +136,7 @@ export const claudeEnterWorktreeTool = defineTool({
     );
 
     const text =
-      `Created worktree at “${resolvedWt}” on branch “${branch}”. The session is now working in the worktree. ` +
-      "Use ExitWorktree to leave mid-session, or exit the session to be prompted.";
+      `Created worktree at “${resolvedWt}” on branch “${branch}”. ${IN_WORKTREE}`;
     return { content: [{ type: "text", text }], details: { path: resolvedWt, branch } };
   },
 });
@@ -139,27 +151,27 @@ export const claudeExitWorktreeTool = defineTool({
     const state = getSessionState(ctx);
     const wt = state.worktree;
     if (!wt) {
-      return {
-        content: [{ type: "text", text: "No worktree session is active; no action taken." }],
-        details: undefined,
-      };
+      throw new Error(
+        "<tool_use_error>No-op: there is no active EnterWorktree session to exit. This tool only operates on worktrees created by EnterWorktree in the current session — it will not touch worktrees created manually or in a previous session. No filesystem changes were made.</tool_use_error>",
+      );
     }
 
     let branchNote = "";
+    let discarded = "";
     if (params.action === "remove") {
       if (!wt.createdByTool) {
         throw new Error(
-          '<tool_use_error>This worktree was not created by EnterWorktree in this session; use action: "keep" to leave it intact.</tool_use_error>',
+          `<tool_use_error>This session is not the owner of the worktree at “${wt.path}”, so this tool will not remove it. The session entered it with EnterWorktree({path}), found it locked by another running Claude Code session, or was resumed in it and couldn't confirm that Claude Code made it for this project. Use action: "keep" to return to “${wt.originalCwd}”. If no other session is using it, remove it yourself with \`git worktree remove\`; while a live session's lock is present, git will refuse and name the owner.</tool_use_error>`,
         );
       }
-      if (!params.discard_changes) {
-        const dirty = await git(["status", "--porcelain"], wt.path, signal).catch(() => "");
-        if (dirty) {
-          throw new Error(
-            '<tool_use_error>Worktree has uncommitted changes. Commit/stash them, pass action: "keep", or pass discard_changes: true to remove anyway.</tool_use_error>',
-          );
-        }
+      const { files, commits } = await unsavedWork(wt, signal);
+      if (!params.discard_changes && (files || commits)) {
+        const work = [files, commits && `${commits} on “${wt.branch}”`].filter(Boolean).join(" and ");
+        throw new Error(
+          `<tool_use_error>Worktree has ${work}. Removing will discard this work permanently. Confirm with the user, then re-invoke with discard_changes: true — or use action: "keep" to preserve the worktree.</tool_use_error>`,
+        );
       }
+      if (files || commits) discarded = ` Discarded ${[files, commits].filter(Boolean).join(" and ")}.`;
       await git(
         ["worktree", "remove", ...(params.discard_changes ? ["--force"] : []), wt.path],
         wt.originalCwd,
@@ -167,7 +179,8 @@ export const claudeExitWorktreeTool = defineTool({
       );
       if (wt.branch) {
         try {
-          await git(["branch", params.discard_changes ? "-D" : "-d", wt.branch], wt.originalCwd, signal);
+          // Anything of its own was confirmed above. Git's own check only knows the current branch.
+          await git(["branch", "-D", wt.branch], wt.originalCwd, signal);
         } catch {
           branchNote = ` (Note: branch “${wt.branch}” could not be deleted.)`;
         }
@@ -187,8 +200,8 @@ export const claudeExitWorktreeTool = defineTool({
 
     const text =
       params.action === "remove"
-        ? `Exited and removed worktree at “${oldPath}”. Session is now back in “${originalCwd}”.${branchNote}`
-        : `Exited worktree at “${oldPath}” (kept on disk). Session is now back in “${originalCwd}”.`;
+        ? `Exited and removed worktree at “${oldPath}”.${discarded} Session is now back in “${originalCwd}”.${branchNote}`
+        : `Exited worktree. Your work is preserved at “${oldPath}”${wt.branch ? ` on branch “${wt.branch}”` : ""}. Session is now back in “${originalCwd}”.`;
     return { content: [{ type: "text", text }], details: { path: originalCwd, action: params.action } };
   },
 });

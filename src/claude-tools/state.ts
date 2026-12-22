@@ -21,7 +21,11 @@ export const SYSTEM_NOTIFICATION_PREAMBLE =
 export interface ReadFileRecord {
   mtimeMs: number;
   size: number;
-  partial: boolean;
+  hash?: string;
+  /** The lines Claude has seen, as first and last; unset once it has seen or written them all. */
+  seen?: Array<[number, number]>;
+  /** Claude's own Write or Edit made it what it is. */
+  own?: boolean;
 }
 
 export interface TaskItem {
@@ -44,7 +48,8 @@ export interface BgTask {
   description?: string;
   outputFile?: string;
   status: "running" | "completed" | "failed" | "stopped";
-  stop: () => void | Promise<void>;
+  /** `by` names who stopped it, for tasks that report being stopped (subagents). */
+  stop: (by?: "claude") => void | Promise<void>;
 }
 
 export interface CronJob {
@@ -78,12 +83,33 @@ export interface SubagentRecord {
   status: "running" | "completed" | "failed" | "stopped";
   history: Array<{ role: "user" | "assistant"; text: string }>;
   stop?: () => void;
+  /** Messages for a running subagent, which reads them at its next tool round. */
+  inboxFile?: string;
+  /** What its first run was started with, so a resumed run keeps its model, prompt and tools. */
+  launch?: SubagentLaunchOptions;
+}
+
+export interface SubagentLaunchOptions {
+  model?: string;
+  effort?: string;
+  systemPrompt?: string;
+  tools?: string[];
+  disallowedTools?: string[];
+  directTools?: string[];
+}
+
+export interface PlanModeState {
+  active: boolean;
+  /** The one file Claude may write while plan mode is on. */
+  file: string;
 }
 
 export interface WorktreeSession {
   originalCwd: string;
   path: string;
   branch?: string;
+  /** The commit a worktree made here started from. */
+  base?: string;
   createdByTool: boolean;
 }
 
@@ -108,6 +134,11 @@ export interface ClaudeSessionState {
   webFetchCache: Map<string, WebFetchCacheEntry>;
   taskDir?: string;
   isIdleFn?: () => boolean;
+  /** A print or JSON run has answered and only waits for background work (see background.ts). */
+  waitingForBackground?: boolean;
+  planMode?: PlanModeState;
+  /** The autonomous loop's instructions as last sent, so later ticks get the short reminder. */
+  autonomousLoopSent?: string;
 }
 
 let boundPi: ExtensionAPI | undefined;
@@ -235,42 +266,108 @@ export async function ensureSubagentSessionPath(ctx: Partial<ExtensionContext>, 
   return join(dir, `${agentId}.session.jsonl`);
 }
 
-export function formatTaskNotification(input: {
+export interface TaskNotification {
   taskId: string;
   toolUseId?: string;
   outputFile?: string;
-  status?: "completed" | "failed" | "stopped";
+  status?: "completed" | "failed" | "killed";
   summary: string;
+  note?: string;
+  /** A subagent's final report. */
+  result?: string;
+  usage?: { tokens: number; toolUses: number; durationMs: number };
+  worktree?: { path: string; branch: string };
+  /** A Monitor's output lines. */
   event?: string;
-}): string {
+  /** Tools a subagent used, which Claude Code names in a reminder of their own. */
+  toolsUsed?: readonly string[];
+  /** What a workflow's report adds. */
+  workflow?: {
+    diagnostics?: string;
+    recovery?: string;
+    failures: readonly string[];
+    agents: { total: number; done: number; failed: number; empty: number };
+    tokens: number;
+    toolUses: number;
+    durationMs: number;
+  };
+}
+
+/** Text from a command, a subagent or a script can't add tags of its own to a notification. */
+function escapeText(text: string): string {
+  return text.replace(/&/gu, "&amp;").replace(/</gu, "&lt;").replace(/>/gu, "&gt;");
+}
+
+/** A background event as Claude Code (2.1.355) words it for Claude. */
+export function formatTaskNotification(input: TaskNotification): string {
   const lines = ["<task-notification>", `<task-id>${input.taskId}</task-id>`];
   if (input.toolUseId) lines.push(`<tool-use-id>${input.toolUseId}</tool-use-id>`);
   if (input.outputFile) lines.push(`<output-file>${input.outputFile}</output-file>`);
   if (input.status) lines.push(`<status>${input.status}</status>`);
-  lines.push(`<summary>${input.summary}</summary>`);
-  if (input.event !== undefined) lines.push(`<event>${input.event}</event>`);
+  lines.push(`<summary>${escapeText(input.summary)}</summary>`);
+  if (input.note) lines.push(`<note>${input.note}</note>`);
+  if (input.result !== undefined) lines.push(`<result>${escapeText(input.result)}</result>`);
+  if (input.workflow) {
+    const { diagnostics, recovery, failures, agents, tokens, toolUses, durationMs } = input.workflow;
+    if (diagnostics) lines.push(`<diagnostics>${diagnostics}</diagnostics>`);
+    if (recovery) lines.push(`<recovery>${recovery}</recovery>`);
+    if (failures.length) lines.push(`<failures>${escapeText(failures.join("\n"))}</failures>`);
+    lines.push(
+      `<usage><agent_count>${agents.total}</agent_count><agents_done>${agents.done}</agents_done><agents_error>${agents.failed}</agents_error><agents_skipped>0</agents_skipped>` +
+        `<agents_empty_result>${agents.empty}</agents_empty_result><subagent_tokens>${tokens}</subagent_tokens><tool_uses>${toolUses}</tool_uses><duration_ms>${durationMs}</duration_ms></usage>`,
+    );
+  }
+  if (input.usage) {
+    const { tokens, toolUses, durationMs } = input.usage;
+    lines.push(
+      `<usage><subagent_tokens>${tokens}</subagent_tokens><tool_uses>${toolUses}</tool_uses><duration_ms>${durationMs}</duration_ms></usage>`,
+    );
+  }
+  if (input.worktree) {
+    const { path, branch } = input.worktree;
+    lines.push(`<worktree><worktreePath>${path}</worktreePath><worktreeBranch>${branch}</worktreeBranch></worktree>`);
+  }
+  if (input.event !== undefined) lines.push(`<event>${escapeText(input.event)}</event>`);
   lines.push("</task-notification>");
-  return `${SYSTEM_NOTIFICATION_PREAMBLE}\n\n${lines.join("\n")}`;
+  const used = input.toolsUsed?.length
+    ? `<system-reminder>\n<tools-used-before-summary>${input.toolsUsed.join(", ")}</tools-used-before-summary>\n</system-reminder>\n\n`
+    : "";
+  return `${used}<system-reminder>\n${SYSTEM_NOTIFICATION_PREAMBLE}\n\n${lines.join("\n")}\n</system-reminder>`;
 }
 
-export function emitTaskNotification(
-  input: Parameters<typeof formatTaskNotification>[0],
-  options: { triggerTurn?: boolean } = { triggerTurn: true },
-): void {
+const wakeWaiters = new Set<() => void>();
+
+/** Call `listener` whenever background work starts a turn. Returns the unsubscribe function. */
+export function onBackgroundEvent(listener: () => void): () => void {
+  wakeWaiters.add(listener);
+  return () => wakeWaiters.delete(listener);
+}
+
+/** Tell a waiting print or JSON run that a message for its next turn is queued. */
+export function announceBackgroundEvent(): void {
+  for (const listener of [...wakeWaiters]) listener();
+}
+
+/** Whether scheduled prompts may fire: Pi is idle, or only waits for background work. */
+export function sessionIdle(state: ClaudeSessionState): boolean {
+  return state.waitingForBackground === true || !state.isIdleFn || state.isIdleFn();
+}
+
+/** Start a turn (or join the running one) with a background message Claude reads. */
+export function emitBackgroundMessage(customType: string, content: string, options: { triggerTurn?: boolean } = {}): void {
   const pi = boundPi;
   if (!pi) return;
   try {
-    pi.sendMessage(
-      {
-        customType: TASK_NOTIFICATION_MESSAGE,
-        content: formatTaskNotification(input),
-        display: false,
-      },
-      { triggerTurn: options.triggerTurn ?? true, deliverAs: "steer" },
-    );
+    pi.sendMessage({ customType, content, display: false }, { triggerTurn: options.triggerTurn ?? true, deliverAs: "steer" });
   } catch {
     // Ignore if session already closed.
+    return;
   }
+  announceBackgroundEvent();
+}
+
+export function emitTaskNotification(input: TaskNotification, options: { triggerTurn?: boolean } = {}): void {
+  emitBackgroundMessage(TASK_NOTIFICATION_MESSAGE, formatTaskNotification(input), options);
 }
 
 export function emitSteerMessage(customType: string, content: string): void {

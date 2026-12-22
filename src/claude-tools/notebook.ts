@@ -1,11 +1,12 @@
 import { randomBytes } from "node:crypto";
 import { readFile, stat, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { extname } from "node:path";
 import { defineTool, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveToolPath } from "./core.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
-import { activePrimaryCwd, getSessionState } from "./state.ts";
+import { activePrimaryCwd } from "./state.ts";
+import { changedSince, fileRecord, MODIFIED_SINCE_READ, NOT_READ, recordFileState } from "./file-state.ts";
 
 interface IpynbCell {
   id?: string;
@@ -78,11 +79,14 @@ export const claudeNotebookEditTool = defineTool({
 
     return withFileMutationQueue(path, async () => {
       signal?.throwIfAborted();
+      if (extname(path).toLowerCase() !== ".ipynb") {
+        throw new Error("<tool_use_error>File must be a Jupyter notebook (.ipynb file). For editing other file types, use the FileEdit tool.</tool_use_error>");
+      }
       const info = await stat(path).catch(() => undefined);
       if (!info) throw new Error(`<tool_use_error>File does not exist: ${path}</tool_use_error>`);
-      if (!getSessionState(ctx).readFiles.has(resolve(path))) {
-        throw new Error("<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>");
-      }
+      const record = fileRecord(ctx, path);
+      if (!record) throw new Error(NOT_READ);
+      if (await changedSince(record, path)) throw new Error(MODIFIED_SINCE_READ);
 
       const notebook = JSON.parse(await readFile(path, "utf8")) as IpynbDocument;
       if (!Array.isArray(notebook.cells)) {
@@ -92,7 +96,7 @@ export const claudeNotebookEditTool = defineTool({
       let message: string;
       if (mode === "insert") {
         if (!params.cell_type) {
-          throw new Error("<tool_use_error>cell_type is required when edit_mode is insert.</tool_use_error>");
+          throw new Error("<tool_use_error>Cell type is required when using edit_mode=insert.</tool_use_error>");
         }
         const newId = randomBytes(4).toString("hex");
         const newCell: IpynbCell =
@@ -140,10 +144,7 @@ export const claudeNotebookEditTool = defineTool({
       }
 
       await writeFile(path, `${JSON.stringify(notebook, null, 1)}\n`, "utf8");
-      const updated = await stat(path).catch(() => undefined);
-      if (updated) {
-        getSessionState(ctx).readFiles.set(resolve(path), { mtimeMs: updated.mtimeMs, size: updated.size, partial: false });
-      }
+      await recordFileState(ctx, path, { own: true });
       return { content: [{ type: "text", text: message }], details: undefined };
     });
   },
