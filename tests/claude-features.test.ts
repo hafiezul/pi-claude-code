@@ -13,10 +13,8 @@ import { HOOKS_ENV, loadClaudeSettingsHooks, matchesHookMatcher, runClaudeToolHo
 import { autoMemoryPromptSection, captureGitStatusSnapshot, claudeProjectSlug } from "../src/claude-md.ts";
 import { AUTO_MEMORY_ENV, GIT_STATUS_ENV } from "../src/claude-mode.ts";
 import {
-  ADVISOR_PROMPT_SECTION,
-  ADVISOR_TOOL_BETA,
-  advisorSupported,
-  buildAdvisorServerTool,
+  ADVISOR_ENV,
+  ADVISOR_REMOVED,
   clearSessionOptions,
   FAST_MODE_BETA,
   fastModeSupported,
@@ -30,7 +28,7 @@ import {
 import { resolveAgentModel, writeForkedSessionFile } from "../src/claude-tools/agents.ts";
 import { bindToolRuntime, disposeSessionState } from "../src/claude-tools/state.ts";
 import claudeCodeExtension from "../src/index.ts";
-import { PROVIDER_ID, resolveAdvisorModelId, supportsFastMode } from "../src/model-catalog.ts";
+import { PROVIDER_ID, supportsFastMode } from "../src/model-catalog.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -187,50 +185,35 @@ test("/output-style lists built-in and custom styles and injects selected style 
   assert.equal(optsDefault.sections.claude_output_style, undefined);
 });
 
-// ---------------------------------------------------------------- 3. Fast mode (/fast) & Advisor (/advisor)
+// ---------------------------------------------------------------- 3. Fast mode (/fast) & the removed advisor
 
-test("/fast and /advisor relay speed, advisor_20260301, beta headers, and server_tool_use SSE end-to-end", async (t) => {
+test("/fast relays speed, its beta header, and server_tool_use SSE end-to-end", async (t) => {
   assert.equal(supportsFastMode("claude-opus-5-5"), true);
   assert.equal(supportsFastMode("claude-sonnet-5"), false);
 
   // Session persistence & hydration across /tree
   const sid = "opt-persist-test";
   t.after(() => clearSessionOptions(sid));
-  updateSessionOptions(sid, { fastMode: true, advisorModel: "opus", outputStyle: "Concise" });
-  assert.deepEqual(getSessionOptions(sid), { fastMode: true, advisorModel: "opus", lastAdvisorModel: "opus", outputStyle: "Concise" });
-  // Turning the advisor off keeps the last model, which stays declared in later requests.
-  updateSessionOptions(sid, { advisorModel: undefined });
-  assert.deepEqual(getSessionOptions(sid), { fastMode: true, advisorModel: undefined, lastAdvisorModel: "opus", outputStyle: "Concise" });
+  updateSessionOptions(sid, { fastMode: true, outputStyle: "Concise" });
+  assert.deepEqual(getSessionOptions(sid), { fastMode: true, outputStyle: "Concise" });
+  // An entry saved before the advisor was removed still restores the other options.
   const hydrated = hydrateSessionOptions({
     sessionManager: {
       getSessionId: () => sid,
       getBranch: () => [
-        { type: "custom", customType: SESSION_OPTIONS_ENTRY_TYPE, data: { fastMode: false, advisorModel: "fable", outputStyle: "Learning" } },
+        { type: "custom", customType: SESSION_OPTIONS_ENTRY_TYPE, data: { fastMode: true, advisorModel: "fable", lastAdvisorModel: "fable", outputStyle: "Learning" } },
       ],
     },
   } as any);
-  assert.deepEqual(hydrated, { fastMode: false, advisorModel: "fable", lastAdvisorModel: "fable", outputStyle: "Learning" });
-  const hydratedOff = hydrateSessionOptions({
-    sessionManager: {
-      getSessionId: () => sid,
-      getBranch: () => [
-        { type: "custom", customType: SESSION_OPTIONS_ENTRY_TYPE, data: { fastMode: false, lastAdvisorModel: "sonnet", outputStyle: "default" } },
-      ],
-    },
-  } as any);
-  assert.deepEqual(hydratedOff, { fastMode: false, advisorModel: undefined, lastAdvisorModel: "sonnet", outputStyle: "default" });
+  assert.deepEqual(hydrated, { fastMode: true, outputStyle: "Learning" });
   // Querying another session must never leak the active session's toggles.
   assert.deepEqual(getSessionOptions("isolated-other-session"), {
     fastMode: false,
-    advisorModel: undefined,
-    lastAdvisorModel: undefined,
     outputStyle: "default",
   });
   clearSessionOptions("isolated-other-session");
-  // Default advisor alias before live discovery resolves to the current Claude 5.5 family, not stale fallback aliases.
-  assert.equal(buildAdvisorServerTool("sonnet").model, "claude-sonnet-5-5");
 
-  // Real TurnRelay round-trip verifying HTTP anthropic-beta, speed:fast, advisor tool, and server_tool_use SSE capture
+  // Real TurnRelay round-trip verifying HTTP anthropic-beta, speed:fast, and server_tool_use SSE capture
   const root = await tempDir(t);
   let relayedHeaders: http.IncomingHttpHeaders | undefined;
   let relayedBody: Record<string, unknown> | undefined;
@@ -301,31 +284,27 @@ test("/fast and /advisor relay speed, advisor_20260301, beta headers, and server
     frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "hi" }] } }],
     systemPrompt: "sys",
     manifest: [],
-    extraBody: { speed: "fast", tools: [buildAdvisorServerTool("fable")] },
-    betas: [FAST_MODE_BETA, ADVISOR_TOOL_BETA],
+    extraBody: { speed: "fast" },
+    betas: [FAST_MODE_BETA],
     fastMode: true,
-    advisorModel: "fable",
     env: { PI_CLAUDE_CODE_COMMAND: fakeCli },
     upstreamUrl: `http://127.0.0.1:${upstreamPort}`,
     timeoutMs: 10_000,
   });
   const recorded = JSON.parse(await readFile(settingsRecord, "utf8"));
   assert.equal(recorded.fastMode, true);
-  assert.equal(recorded.advisorModel, "fable");
   assert.equal(relayedBody?.speed, "fast");
-  assert.deepEqual((relayedBody?.tools as any[])?.[0], buildAdvisorServerTool("fable"));
   const betaHeader = String(relayedHeaders?.["anthropic-beta"] ?? "");
   assert.ok(betaHeader.includes(FAST_MODE_BETA));
-  assert.ok(betaHeader.includes(ADVISOR_TOOL_BETA));
   assert.deepEqual(out.message.content[0], { type: "server_tool_use", id: "srv_1", name: "advisor", input: {} });
   assert.equal(out.message.content[1]?.type, "advisor_tool_result");
   assert.deepEqual(out.message.content[2], { type: "text", text: "Done." });
 
-  // /fast and /advisor on this extension's provider: the session options the provider sends (above).
+  // /fast on this extension's provider: the session options the provider sends (above).
   const fake = makeFakePi();
   withEnv(t, { PI_CLAUDE_CODE_TOOLS: undefined, [GIT_STATUS_ENV]: "0" });
   claudeCodeExtension(fake.pi);
-  // No header or request hooks: /fast and /advisor never reach other providers' requests.
+  // No header or request hooks: /fast never reaches other providers' requests.
   assert.equal(fake.handlers.has("before_provider_headers"), false);
   assert.equal(fake.handlers.has("before_provider_request"), false);
   const notes: string[] = [];
@@ -343,36 +322,65 @@ test("/fast and /advisor relay speed, advisor_20260301, beta headers, and server
   await emit(fake, "session_start", {}, ownCtx);
   await fake.commands.get("fast").handler("on", ownCtx);
   assert.equal(notes.at(-1), "Fast mode enabled (speed: fast) for this session.");
-  await fake.commands.get("advisor").handler("opus", ownCtx);
-  assert.equal(notes.at(-1), `Advisor set to opus (${resolveAdvisorModelId("opus")}) for this session.`);
   assert.equal(getSessionOptions(ownCtx as any).fastMode, true);
-  assert.equal(getSessionOptions(ownCtx as any).advisorModel, "opus");
-  // The guidance goes in (the tool travels in the request body, above).
-  const sysOpts = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
-  await emit(fake, "before_agent_start", { systemPromptOptions: sysOpts }, ownCtx);
-  assert.equal(sysOpts.sections.claude_advisor, ADVISOR_PROMPT_SECTION);
 
-  // A Claude model on another provider stays on normal Pi: the commands refuse, and a
-  // persisted advisor adds no guidance there.
+  // A Claude model on another provider stays on normal Pi: the command refuses.
   const otherCtx = { ...ownCtx, model: { provider: "example-gateway", api: "anthropic-messages", id: "claude-sonnet-5.5" } };
   await emit(fake, "model_select", {}, otherCtx);
   const notesBefore = notes.length;
   await fake.commands.get("fast").handler("off", otherCtx);
-  await fake.commands.get("advisor").handler("sonnet", otherCtx);
   assert.deepEqual(notes.slice(notesBefore), [
     "/fast needs Claude Code mode: select a claude-code model.",
-    "/advisor needs Claude Code mode: select a claude-code model.",
   ]);
   assert.equal(getSessionOptions(ownCtx as any).fastMode, true, "unchanged");
-  assert.equal(getSessionOptions(ownCtx as any).advisorModel, "opus", "unchanged");
   const otherOpts = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
   await emit(fake, "before_agent_start", { systemPromptOptions: otherOpts }, otherCtx);
   assert.deepEqual(otherOpts.sections, {});
-  assert.equal(notes.length, notesBefore + 2, "no further notices on the other provider");
+  assert.equal(notes.length, notesBefore + 1, "no further notices on the other provider");
+});
 
-  assert.equal(advisorSupported({ provider: PROVIDER_ID }), true);
-  assert.equal(advisorSupported({ provider: "example-gateway" }), false);
-  assert.equal(advisorSupported(undefined), false);
+test("/advisor and PI_CLAUDE_CODE_ADVISOR say the advisor was removed, and add nothing to the prompt", async (t) => {
+  withEnv(t, { PI_CLAUDE_CODE_TOOLS: undefined, [GIT_STATUS_ENV]: "0", [ADVISOR_ENV]: "opus" });
+  const fake = makeFakePi();
+  claudeCodeExtension(fake.pi);
+  const notes: string[] = [];
+  const context = (id: string, provider: string, hasUI = true) => {
+    const ctx = {
+      cwd: process.cwd(),
+      model: { provider, api: "test", id: "claude-opus-5-5" },
+      // Saved by a session that had the advisor on.
+      sessionManager: {
+        getSessionId: () => id,
+        getBranch: () => [{ type: "custom", customType: SESSION_OPTIONS_ENTRY_TYPE, data: { fastMode: false, advisorModel: "opus", outputStyle: "default" } }],
+      },
+      hasUI,
+      ui: { notify: (msg: string) => notes.push(msg) },
+    };
+    t.after(() => {
+      disposeSessionState(ctx as any);
+      clearSessionOptions(ctx as any);
+    });
+    return ctx;
+  };
+
+  // Not for other providers, nor in a subagent, which inherits the variable.
+  const other = context("adv-other", "example-gateway");
+  await emit(fake, "session_start", {}, other);
+  await emit(fake, "session_start", {}, context("adv-subagent", PROVIDER_ID, false));
+  assert.deepEqual(notes, []);
+  // Once, however many sessions start.
+  const own = context("adv-own", PROVIDER_ID);
+  await emit(fake, "session_start", {}, own);
+  await emit(fake, "session_start", {}, own);
+  assert.deepEqual(notes, [`${ADVISOR_ENV} no longer has any effect. ${ADVISOR_REMOVED}`]);
+
+  for (const [args, ctx] of [["", own], ["opus", own], ["off", other]] as const) {
+    await fake.commands.get("advisor").handler(args, ctx);
+    assert.equal(notes.at(-1), ADVISOR_REMOVED);
+  }
+  const options = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
+  await emit(fake, "before_agent_start", { systemPromptOptions: options }, own);
+  assert.equal("claude_advisor" in options.sections, false);
 });
 
 // ---------------------------------------------------------------- 4. True context-forking (SessionManager.open verified!)
@@ -607,7 +615,7 @@ test("captureGitStatusSnapshot captures branch, status, and recent commits witho
   assert.equal(turn2.sections.claude_git_status, turn1.sections.claude_git_status);
 });
 
-test("/fast, /advisor and /output-style need a claude-code model; other providers' Claude models stay on normal Pi", async (t) => {
+test("/fast and /output-style need a claude-code model; other providers' Claude models stay on normal Pi", async (t) => {
   withEnv(t, { PI_CLAUDE_CODE_TOOLS: undefined, [GIT_STATUS_ENV]: "0" });
   const fake = makeFakePi();
   claudeCodeExtension(fake.pi);

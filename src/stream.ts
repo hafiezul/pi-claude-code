@@ -22,13 +22,8 @@ import { resolveCacheRetention } from "./cache-retention.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
 import { takeCommandTurn } from "./command-reply.ts";
 import { settingOn } from "./env.ts";
-import {
-  ADVISOR_TOOL_BETA,
-  buildAdvisorServerTool,
-  FAST_MODE_BETA,
-  getSessionOptions,
-} from "./claude-session-options.ts";
-import { nativeModel, resolveAdvisorModelId, supportsFastMode, supportsNativeToolChanges } from "./model-catalog.ts";
+import { FAST_MODE_BETA, getSessionOptions } from "./claude-session-options.ts";
+import { nativeModel, supportsFastMode, supportsNativeToolChanges } from "./model-catalog.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
 import {
   buildExtraBody,
@@ -41,8 +36,6 @@ import {
   prepareFrames,
   THINKING_BINDING_BETA,
   prepareMessages,
-  advisorTimeline,
-  dropAdvisorReferences,
   prepareNativeTranscript,
   prepareTools,
   TOOL_PREFIX,
@@ -60,69 +53,6 @@ interface IndexedText {
   type: "text";
   text: string;
   nativeIndex: number;
-  advisor?: true;
-}
-
-/**
- * Anthropic's server-side advisor, shown as Claude Code 2.1.352 shows it (recorded
- * against a local server):
- *
- *   ⏺ Advising using Opus 5.5
- *     ⎿  ✔ Advisor has reviewed the conversation and will apply the feedback
- *
- * or `⎿  Advisor unavailable (overloaded)` on an error. The advice itself comes back
- * encrypted, so this is all Claude Code shows too. Pi has no content type for a tool
- * the server runs, and a tool call would make Pi's agent loop run it, so the advisor
- * is a text block marked `advisor: true`: the first line while it runs, the outcome
- * appended when the result arrives. Replay sends the native server_tool_use and
- * advisor_tool_result instead (see transcript.ts), so the model never sees this text.
- */
-export const ADVISOR_REVIEWED = "✔ Advisor has reviewed the conversation and will apply the feedback";
-
-/**
- * The advisor for a request whose tool list Pi sets (`tools`; undefined when Claude
- * Code's own list stands). The advisor is declared deferred, and Anthropic rejects a
- * request whose tools are all deferred ("At least one tool must have
- * defer_loading=false"), so it needs a loaded tool beside it. A request with no tools of
- * its own, such as Pi's compaction summary, goes without it.
- */
-export function advisorForRequest<T>(advisor: T | undefined, tools: unknown): T | undefined {
-  if (!Array.isArray(tools)) return advisor;
-  const loaded = tools.some(
-    (tool) => !!tool && typeof tool === "object" && (tool as { defer_loading?: unknown }).defer_loading !== true,
-  );
-  return loaded ? advisor : undefined;
-}
-
-/** "Opus 5.5" for `claude-opus-5-5`, as Claude Code names the advisor model. */
-export function advisorModelName(modelId: string | undefined): string | undefined {
-  const match = modelId && /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:$|[-@])/u.exec(modelId);
-  if (!match) return undefined;
-  const family = match[1]!.charAt(0).toUpperCase() + match[1]!.slice(1);
-  return `${family} ${match[2]}${match[3] ? `.${match[3]}` : ""}`;
-}
-
-export function advisorRunning(modelName?: string): string {
-  return modelName ? `Advising using ${modelName}` : "Advising";
-}
-
-export function advisorOutcome(result: unknown): string {
-  const content = (result as { content?: unknown } | undefined)?.content;
-  const record = content && typeof content === "object" ? (content as Record<string, unknown>) : undefined;
-  if (record?.type === "advisor_tool_result_error") {
-    const code = typeof record.error_code === "string" && record.error_code ? record.error_code : "unknown";
-    return `Advisor unavailable (${code})`;
-  }
-  return ADVISOR_REVIEWED;
-}
-
-/** Appended to the running line; a Markdown hard break keeps it on its own line. */
-function advisorOutcomeLine(result: unknown): string {
-  return `  \n⎿  ${advisorOutcome(result)}`;
-}
-
-function isAdvisorCall(block: NativeContentBlock): block is Extract<NativeContentBlock, { type: "server_tool_use" }> {
-  return block.type === "server_tool_use" && block.name === "advisor";
 }
 
 interface IndexedThinking extends ThinkingContent {
@@ -217,19 +147,10 @@ function piToolName(nativeName: string): string {
   return nativeName.startsWith(TOOL_PREFIX) ? nativeName.slice(TOOL_PREFIX.length) : nativeName;
 }
 
-function nativeContent(content: NativeContentBlock[], advisorName?: string): AssistantMessage["content"] {
+function nativeContent(content: NativeContentBlock[]): AssistantMessage["content"] {
   const converted: AssistantMessage["content"] = [];
-  const advisors = new Map<string, { type: "text"; text: string; advisor: true }>();
   for (const block of content) {
-    if (isAdvisorCall(block)) {
-      const shown = { type: "text" as const, text: advisorRunning(advisorName), advisor: true as const };
-      advisors.set(block.id, shown);
-      converted.push(shown);
-    } else if (block.type === "advisor_tool_result") {
-      const shown = advisors.get(block.tool_use_id);
-      if (shown) shown.text += advisorOutcomeLine(block);
-      else converted.push({ type: "text", text: advisorRunning(advisorName) + advisorOutcomeLine(block), advisor: true } as never);
-    } else if (block.type === "text") {
+    if (block.type === "text") {
       converted.push({ type: "text", text: block.text });
     } else if (block.type === "thinking") {
       converted.push({
@@ -253,16 +174,12 @@ function nativeContent(content: NativeContentBlock[], advisorName?: string): Ass
 
 class EventTranslator {
   private readonly nativeToContent = new Map<number, number>();
-  /** Advisor calls still running, by server tool id: their text ends when the result arrives. */
-  private readonly runningAdvisors = new Map<string, number>();
   private sawContentEvent = false;
 
   constructor(
     private readonly model: Model<any>,
     private readonly output: AssistantMessage,
     private readonly stream: AssistantMessageEventStream,
-    /** Claude Code's name for the session's advisor model ("Opus 5.5"), when one is set. */
-    private readonly advisorName?: string,
   ) {}
 
   event(event: AnthropicStreamEvent): void {
@@ -298,7 +215,7 @@ class EventTranslator {
     usage: NativeUsage,
     initialSystemMessages?: unknown[],
   ): void {
-    const authoritative = nativeContent(message.content, this.advisorName);
+    const authoritative = nativeContent(message.content);
     if (!this.sawContentEvent) {
       this.emitComplete(authoritative);
     } else if (JSON.stringify(comparableContent(this.output.content)) !== JSON.stringify(comparableContent(authoritative))) {
@@ -319,20 +236,7 @@ class EventTranslator {
 
   private startBlock(nativeIndex: number, native: NativeContentBlock): void {
     this.sawContentEvent = true;
-    if (native.type === "advisor_tool_result") {
-      this.finishAdvisor(native);
-      return;
-    }
     const contentIndex = this.output.content.length;
-    if (isAdvisorCall(native)) {
-      this.nativeToContent.set(nativeIndex, contentIndex);
-      this.runningAdvisors.set(native.id, contentIndex);
-      const running = advisorRunning(this.advisorName);
-      this.output.content.push({ type: "text", text: running, advisor: true, nativeIndex } as IndexedText);
-      this.stream.push({ type: "text_start", contentIndex, partial: this.output });
-      this.stream.push({ type: "text_delta", contentIndex, delta: running, partial: this.output });
-      return;
-    }
     this.nativeToContent.set(nativeIndex, contentIndex);
     if (native.type === "text") {
       this.output.content.push({ type: "text", text: native.text ?? "", nativeIndex } as IndexedText);
@@ -367,26 +271,6 @@ class EventTranslator {
     }
   }
 
-  /** The advisor's result appends Claude Code's outcome line under "Advising using …" and ends the block. */
-  private finishAdvisor(native: Extract<NativeContentBlock, { type: "advisor_tool_result" }>): void {
-    const line = advisorOutcomeLine(native);
-    const running = this.runningAdvisors.get(native.tool_use_id);
-    if (running === undefined) {
-      const contentIndex = this.output.content.length;
-      const text = advisorRunning(this.advisorName) + line;
-      this.output.content.push({ type: "text", text, advisor: true } as IndexedText);
-      this.stream.push({ type: "text_start", contentIndex, partial: this.output });
-      this.stream.push({ type: "text_delta", contentIndex, delta: text, partial: this.output });
-      this.stream.push({ type: "text_end", contentIndex, content: text, partial: this.output });
-      return;
-    }
-    this.runningAdvisors.delete(native.tool_use_id);
-    const block = this.output.content[running] as IndexedText;
-    block.text += line;
-    this.stream.push({ type: "text_delta", contentIndex: running, delta: line, partial: this.output });
-    this.stream.push({ type: "text_end", contentIndex: running, content: block.text, partial: this.output });
-  }
-
   private delta(nativeIndex: number, delta: Extract<AnthropicStreamEvent, { type: "content_block_delta" }>["delta"]): void {
     const contentIndex = this.nativeToContent.get(nativeIndex);
     if (contentIndex === undefined) return;
@@ -414,8 +298,6 @@ class EventTranslator {
     const block = this.output.content[contentIndex] as IndexedBlock | undefined;
     if (!block) return;
     delete (block as Partial<IndexedBlock>).nativeIndex;
-    // A running advisor's block stays open until its result arrives.
-    if (block.type === "text" && (block as IndexedText).advisor && [...this.runningAdvisors.values()].includes(contentIndex)) return;
     if (block.type === "text") {
       this.stream.push({ type: "text_end", contentIndex, content: block.text, partial: this.output });
     } else if (block.type === "thinking") {
@@ -528,17 +410,12 @@ export function streamClaudeCode(
       const claudeTools = claudeToolEntries.map((tool) => tool.name);
       const declaredClaudeTools = getDeclaredTools(context.messages).filter(isClaudeCodeTool);
       const sessionOpts = getSessionOptions(options?.sessionId);
-      // In Pi's own tool list the advisor stays declared once it has been on, so the
-      // system message that later turns it off can remove it, and the prefix holds.
-      const advisorHistory = advisorTimeline(context.messages);
-      const nativeAdvisor = sessionOpts.advisorModel ?? (advisorHistory.ever ? sessionOpts.lastAdvisorModel : undefined);
       const cacheRetention = resolveCacheRetention(options?.cacheRetention, options?.env);
       const nativeTranscript = declaredClaudeTools.every(hasCapturedDefinition)
         ? prepareNativeTranscript(
             context.messages,
             supportsNativeToolChanges(model.id),
             new Set(declaredClaudeTools.map((tool) => tool.name)),
-            !!nativeAdvisor,
             cacheRetention,
           )
         : undefined;
@@ -572,38 +449,13 @@ export function streamClaudeCode(
         options,
         effortPlan,
       );
-      const advisorModel = advisorForRequest(
-        nativeTranscript ? nativeAdvisor : sessionOpts.advisorModel,
-        extraBody.tools,
-      );
-      // The plan placed the advisor's references for a request that declares it.
-      if (nativeTranscript && nativeAdvisor && !advisorModel) dropAdvisorReferences(nativeTranscript);
       if (fastMode) extraBody.speed = "fast";
-      const injectAdvisorInExtraBody = !!advisorModel && Array.isArray(extraBody.tools);
-      if (injectAdvisorInExtraBody) {
-        const hasAdvisor = (extraBody.tools as unknown[]).some(
-          (t) => t && typeof t === "object" && (t as { name?: unknown }).name === "advisor",
-        );
-        if (!hasAdvisor) extraBody.tools = [...(extraBody.tools as unknown[]), buildAdvisorServerTool(advisorModel)];
-      }
-      // Where the request loads the deferred advisor from its first system message: when
-      // it was on from the first turn (later changes are placed by prepareNativeTranscript),
-      // or always when the transcript's system messages are collapsed into one.
-      const advisorAtStart =
-        injectAdvisorInExtraBody &&
-        (!nativeTranscript || advisorHistory.fromStart || (!!sessionOpts.advisorModel && !advisorHistory.ever));
       const betas = [
         ...(nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : []),
         ...(effortPlan ? [EFFORT_MESSAGES_BETA, THINKING_BINDING_BETA] : []),
         ...(fastMode ? [FAST_MODE_BETA] : []),
-        ...(advisorModel ? [ADVISOR_TOOL_BETA] : []),
       ];
-      const translator = new EventTranslator(
-        model,
-        output,
-        stream,
-        advisorModel ? advisorModelName(resolveAdvisorModelId(advisorModel)) : undefined,
-      );
+      const translator = new EventTranslator(model, output, stream);
 
       stream.push({ type: "start", partial: output });
       const response = await runClaudeRequest({
@@ -623,10 +475,6 @@ export function streamClaudeCode(
         betas: betas.length ? betas : undefined,
         effortPlan,
         fastMode,
-        // When extraBody.tools carries advisor_20260301 directly, leave advisorModel out of
-        // workerSettings so Claude Code doesn't duplicate the # Advisor Tool section Pi adds.
-        ...(advisorModel && !injectAdvisorInExtraBody ? { advisorModel } : {}),
-        advisorAtStart,
         keepThinking,
         cacheRetention,
         // A warm process continues the session's conversation. Without caching, or for a

@@ -12,52 +12,28 @@ import { claudeConfigDir } from "./claude-md.ts";
 import { captureClaudeCodeRequest } from "./claude-prompt.ts";
 import { activePrimaryCwd } from "./claude-tools/state.ts";
 import { envFlagEnabled } from "./env.ts";
-import { PROVIDER_ID, resolveAdvisorModelId, supportsFastMode } from "./model-catalog.ts";
+import { PROVIDER_ID, supportsFastMode } from "./model-catalog.ts";
 import { claudeCodeEnv } from "./provider.ts";
 
 /** Anthropic beta header enabling fast mode (`speed: "fast"`). Verified against Claude Code 2.1.352. */
 export const FAST_MODE_BETA = "fast-mode-2026-02-01";
-/** Anthropic beta header enabling the server-side `advisor_20260301` tool. Verified against Claude Code 2.1.352. */
-export const ADVISOR_TOOL_BETA = "advisor-tool-2026-03-01";
 
 export const FAST_MODE_ENV = "PI_CLAUDE_CODE_FAST_MODE";
-export const ADVISOR_ENV = "PI_CLAUDE_CODE_ADVISOR";
 export const OUTPUT_STYLE_ENV = "PI_CLAUDE_CODE_OUTPUT_STYLE";
 export const SESSION_OPTIONS_ENTRY_TYPE = "claude-code-options";
 
-export const ADVISOR_ALIASES = ["fable", "opus", "sonnet"] as const;
-export type AdvisorAlias = (typeof ADVISOR_ALIASES)[number];
+/** Turned the advisor on before it was removed. Setting it now only shows {@link ADVISOR_REMOVED}. */
+export const ADVISOR_ENV = "PI_CLAUDE_CODE_ADVISOR";
+/** Shown for `/advisor`, and once when `PI_CLAUDE_CODE_ADVISOR` is still set. */
+export const ADVISOR_REMOVED =
+  "The advisor was removed: Claude Code has deprecated it and turns it off on January 5, 2027. Choose a stronger model with /model instead.";
 
 export const BUILTIN_OUTPUT_STYLES = ["default", "Concise", "Explanatory", "Learning", "Proactive"] as const;
 
 export interface ClaudeSessionOptions {
   fastMode: boolean;
-  advisorModel?: AdvisorAlias;
-  /**
-   * The advisor last turned on in this session, kept after `/advisor off`: the tool stays
-   * declared once used, so the reference that removes it and the cached prefix hold.
-   */
-  lastAdvisorModel?: AdvisorAlias;
   outputStyle: string;
 }
-
-export interface AdvisorServerTool {
-  type: "advisor_20260301";
-  name: "advisor";
-  model: string;
-  defer_loading: true;
-}
-
-/** Exact `# Advisor Tool` guidance from Claude Code 2.1.352. */
-export const ADVISOR_PROMPT_SECTION = [
-  "# Advisor Tool",
-  "You have access to an `advisor` tool backed by a stronger reviewer model. It takes NO parameters -- when you call advisor(), your entire conversation history is automatically forwarded. They see the task, every tool call you've made, every result you've seen.",
-  "Call advisor BEFORE substantive work -- before writing, before committing to an interpretation, before building on an assumption. If the task requires orientation first (finding files, fetching a source, seeing what's there), do that, then call advisor. Orientation is not substantive work. Writing, editing, and declaring an answer are.",
-  "Also call advisor:",
-  "- When you believe the task is complete. BEFORE this call, make your deliverable durable: write the file, save the result, commit the change. The advisor call takes time; if the session ends during it, a durable result persists and an unwritten one doesn't.",
-  "On tasks longer than a few steps, call advisor at least once before committing to an approach and once before declaring done. On short reactive tasks where the next action is dictated by tool output you just read, you don't need to keep calling -- the advisor adds most of its value on the first call, before the approach crystallizes.",
-  `If you've already retrieved data pointing one way and the advisor points another: don't silently switch. Surface the conflict in one more advisor call -- "I found X, you suggest Y, which constraint breaks the tie?" The advisor saw your evidence but may have underweighted it; a reconcile call is cheaper than committing to the wrong branch.`,
-].join("\n");
 
 const FALLBACK_STYLE_PROMPTS: Record<string, string> = {
   Concise:
@@ -70,18 +46,9 @@ const FALLBACK_STYLE_PROMPTS: Record<string, string> = {
     "# Output Style: Proactive\nWork proactively and autonomously: execute immediately with reasonable assumptions, minimize routine interruptions, prefer action over planning, and still confirm before destructive or external actions.",
 };
 
-function parseAdvisorAlias(value: string | undefined): AdvisorAlias | undefined {
-  const lower = value?.trim().toLowerCase();
-  if (lower === "fable" || lower === "opus" || lower === "sonnet") return lower;
-  return undefined;
-}
-
 function defaultOptions(env: Record<string, string | undefined> = process.env): ClaudeSessionOptions {
-  const advisorModel = parseAdvisorAlias(env[ADVISOR_ENV]);
   return {
     fastMode: envFlagEnabled(env[FAST_MODE_ENV]),
-    advisorModel,
-    lastAdvisorModel: advisorModel,
     outputStyle: env[OUTPUT_STYLE_ENV]?.trim() || "default",
   };
 }
@@ -99,7 +66,7 @@ function sessionKey(ctx?: Partial<ExtensionContext> | string): string {
   }
 }
 
-/** Read current fast-mode, advisor, and output-style options for a session. */
+/** Read current fast-mode and output-style options for a session. */
 export function getSessionOptions(ctx?: Partial<ExtensionContext> | string): ClaudeSessionOptions {
   const key = ctx === undefined ? activeSessionKey : sessionKey(ctx);
   let opts = optionsBySession.get(key);
@@ -119,11 +86,8 @@ export function updateSessionOptions(
   const key = sessionKey(ctx);
   activeSessionKey = key;
   const current = optionsBySession.get(key) ?? defaultOptions();
-  const advisorModel = "advisorModel" in patch ? patch.advisorModel : current.advisorModel;
   const next: ClaudeSessionOptions = {
     fastMode: patch.fastMode ?? current.fastMode,
-    advisorModel,
-    lastAdvisorModel: advisorModel ?? current.lastAdvisorModel,
     outputStyle: patch.outputStyle ?? current.outputStyle,
   };
   optionsBySession.set(key, next);
@@ -146,11 +110,8 @@ export function hydrateSessionOptions(ctx: Partial<ExtensionContext>): ClaudeSes
       for (let i = branch.length - 1; i >= 0; i--) {
         const entry = branch[i] as { type?: string; customType?: string; data?: Partial<ClaudeSessionOptions> };
         if (entry?.type === "custom" && entry.customType === SESSION_OPTIONS_ENTRY_TYPE && entry.data) {
-          const advisorModel = parseAdvisorAlias(entry.data.advisorModel);
           const hydrated: ClaudeSessionOptions = {
             fastMode: typeof entry.data.fastMode === "boolean" ? entry.data.fastMode : base.fastMode,
-            advisorModel,
-            lastAdvisorModel: advisorModel ?? parseAdvisorAlias(entry.data.lastAdvisorModel),
             outputStyle: typeof entry.data.outputStyle === "string" && entry.data.outputStyle.trim()
               ? entry.data.outputStyle.trim()
               : base.outputStyle,
@@ -176,28 +137,9 @@ export function clearSessionOptions(ctx?: Partial<ExtensionContext> | string): v
   optionsBySession.delete(sessionKey(ctx));
 }
 
-/**
- * Whether the advisor applies to this model: only this extension's `claude-code`
- * provider, whose Claude Code worker reaches Anthropic's API, which runs the advisor
- * tool. Other providers stay on normal Pi and this extension never touches them.
- */
-export function advisorSupported(model: { provider?: string } | undefined): boolean {
-  return model?.provider === PROVIDER_ID;
-}
-
 /** Whether fast mode (`speed: "fast"` + Anthropic beta header) applies: only `claude-code` models. */
 export function fastModeSupported(model: { provider?: string } | undefined): boolean {
   return model?.provider === PROVIDER_ID;
-}
-
-/** Build Anthropic's native `advisor_20260301` server tool declaration. */
-export function buildAdvisorServerTool(alias: AdvisorAlias): AdvisorServerTool {
-  return {
-    type: "advisor_20260301",
-    name: "advisor",
-    model: resolveAdvisorModelId(alias),
-    defer_loading: true,
-  };
 }
 
 // ---------------------------------------------------------------- Output styles
@@ -389,40 +331,8 @@ export function registerClaudeSessionCommands(
   });
 
   pi.registerCommand("advisor", {
-    description: "Let Claude consult a stronger advisor model mid-turn (/advisor [fable|opus|sonnet|off])",
-    getArgumentCompletions: (prefix) => {
-      const items = [...ADVISOR_ALIASES, "off"]
-        .filter((v) => v.startsWith(prefix.trim().toLowerCase()))
-        .map((v) => ({ value: v, label: v }));
-      return items.length ? items : null;
-    },
-    handler: async (args, ctx) => {
-      if (!modeOn(ctx)) {
-        ctx.ui.notify(`/advisor needs Claude Code mode: select a ${PROVIDER_ID} model.`, "warning");
-        return;
-      }
-      const arg = args.trim().toLowerCase();
-      const current = getSessionOptions(ctx);
-      if (!arg) {
-        const status = current.advisorModel
-          ? `${current.advisorModel} (${resolveAdvisorModelId(current.advisorModel)})`
-          : "off";
-        ctx.ui.notify(`Advisor is currently ${status}. Usage: /advisor [fable|opus|sonnet|off]`, "info");
-        return;
-      }
-      if (arg === "off" || arg === "none" || arg === "disable") {
-        updateSessionOptions(ctx, { advisorModel: undefined }, pi);
-        ctx.ui.notify("Advisor disabled for this session.", "info");
-        return;
-      }
-      const alias = parseAdvisorAlias(arg);
-      if (!alias) {
-        ctx.ui.notify(`Unknown advisor "${arg}". Choose one of: ${ADVISOR_ALIASES.join(", ")}, off`, "warning");
-        return;
-      }
-      updateSessionOptions(ctx, { advisorModel: alias }, pi);
-      ctx.ui.notify(`Advisor set to ${alias} (${resolveAdvisorModelId(alias)}) for this session.`, "info");
-    },
+    description: "Removed: choose a stronger model with /model instead",
+    handler: async (_args, ctx) => ctx.ui.notify(ADVISOR_REMOVED, "warning"),
   });
 
   pi.registerCommand("output-style", {

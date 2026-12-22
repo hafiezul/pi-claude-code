@@ -95,7 +95,7 @@ export function prepareMessages(messages: Message[], model: Model<any>): Message
       content: message.content.flatMap((block): AssistantMessage["content"] => {
         // Like pi-ai, drop thinking from other models: signatures only validate
         // for their own model, and replaying it as text reads as visible reply.
-        if (block.type === "thinking") return [];
+        if (block.type === "thinking" || isAdvisorStatus(block)) return [];
         if (block.type === "text") return [{ type: "text", text: block.text }];
         const id = nativeToolUseId(block.id);
         toolCallIds.set(block.id, id);
@@ -104,6 +104,14 @@ export function prepareMessages(messages: Message[], model: Model<any>): Message
       }),
     };
   });
+}
+
+/**
+ * Whether a block is the status line ("Advising using ...") that sessions from before the
+ * advisor was removed hold. It was for display only, so it is never sent as Claude's words.
+ */
+function isAdvisorStatus(block: AssistantMessage["content"][number]): boolean {
+  return block.type === "text" && (block as { advisor?: unknown }).advisor === true;
 }
 
 function clone<T>(value: T): T {
@@ -139,9 +147,22 @@ export function getInitialSystemMessages(messages: Message[]): unknown[] | undef
     const message = messages[index];
     if (message?.role !== "assistant") continue;
     const value = replayCarrier(message)?.initialSystemMessages;
-    if (value) return clone(value);
+    if (value) return withoutAdvisorReferences(clone(value));
   }
   return undefined;
+}
+
+/**
+ * Sessions from before the advisor was removed can hold Claude Code's reference to that
+ * tool in their first system message. No request declares the tool now, and Anthropic
+ * rejects a reference to an undeclared one.
+ */
+function withoutAdvisorReferences(systemMessages: unknown[]): unknown[] {
+  return (systemMessages as Array<{ content?: unknown }>).flatMap((message) => {
+    if (!Array.isArray(message.content)) return [message];
+    const content = message.content.filter((block) => block?.tool?.name !== "advisor");
+    return content.length ? [{ ...message, content }] : [];
+  });
 }
 
 function projectionsEqual(left: AssistantProjection, right: AssistantProjection): boolean {
@@ -188,8 +209,7 @@ function canonicalAssistantContent(
 ): NativeContentBlock[] {
   const blocks: NativeContentBlock[] = [];
   for (const block of message.content) {
-    // The advisor's status line is for display only (see ADVISOR_RUNNING in stream.ts).
-    if (block.type === "text" && (block as { advisor?: unknown }).advisor === true) continue;
+    if (isAdvisorStatus(block)) continue;
     if (block.type === "text" && block.text.trim()) {
       blocks.push({ type: "text", text: sanitizeSurrogates(block.text) });
     } else if (block.type === "thinking" && block.thinking.trim() && block.thinkingSignature) {
@@ -409,50 +429,15 @@ function nativeSystemBlocks(message: SystemMessage, claudeTools: ReadonlySet<str
   return blocks;
 }
 
-/** The prompt section that carries the advisor guidance while the advisor is on. */
-export const ADVISOR_SECTION = "claude_advisor";
-
-function advisorSectionOn(message: Message | undefined): boolean | undefined {
-  if (message?.role !== "system" || !message.sections || !(ADVISOR_SECTION in message.sections)) return undefined;
-  return typeof message.sections[ADVISOR_SECTION] === "string";
-}
-
-/**
- * When the advisor was on in this transcript. Pi records a section that changes
- * mid-session as a system message patching just that section, at that point, so the
- * advisor's own tool reference can go there and keep the cached prefix before it.
- */
-export function advisorTimeline(messages: Message[]): { fromStart: boolean; ever: boolean } {
-  const fromStart = advisorSectionOn(getInitialSystemMessage(messages)) === true;
-  return { fromStart, ever: fromStart || messages.some((message) => advisorSectionOn(message) === true) };
-}
-
-/**
- * Take the advisor's `tool_addition` / `tool_removal` references out of a plan, for a
- * request that goes without the advisor tool (see advisorForRequest): a reference to a
- * tool the request doesn't declare would be rejected.
- */
-export function dropAdvisorReferences(plan: NativeTranscriptPlan): void {
-  const isAdvisorReference = (block: Record<string, unknown>) =>
-    (block.type === "tool_addition" || block.type === "tool_removal") &&
-    (block.tool as { name?: unknown } | undefined)?.name === "advisor";
-  plan.systemInjections = plan.systemInjections
-    .map((injection) => ({ ...injection, content: injection.content.filter((block) => !isAdvisorReference(block)) }))
-    .filter((injection) => injection.content.length > 0);
-}
-
 /**
  * Build Anthropic's cache-preserving native representation of transcript tool changes.
  * The placeholder keeps deferred-tool prompt scaffolding stable from the first request.
- * `claudeTools` names Claude Code's own tools, which keep their real names. With
- * `advisor` (the request declares the deferred advisor tool), the system message that
- * turns the advisor section on or off also adds or removes the advisor there.
+ * `claudeTools` names Claude Code's own tools, which keep their real names.
  */
 export function prepareNativeTranscript(
   messages: Message[],
   supported: boolean,
   claudeTools: ReadonlySet<string> = new Set(),
-  advisor = false,
   cacheRetention: CacheRetention = "short",
 ): NativeTranscriptPlan | undefined {
   const initial = getInitialSystemMessage(messages);
@@ -483,16 +468,10 @@ export function prepareNativeTranscript(
     pending = [];
   };
 
-  let advisorOn = advisorSectionOn(initial) === true;
   for (let index = 1; index < messages.length; index++) {
     const message = messages[index]!;
     if (message.role === "system") {
       const blocks = nativeSystemBlocks(message, claudeTools);
-      const on = advisorSectionOn(message);
-      if (on !== undefined && on !== advisorOn) {
-        if (advisor) blocks.push({ type: on ? "tool_addition" : "tool_removal", tool: { type: "tool_reference", name: "advisor" } });
-        advisorOn = on;
-      }
       if (blocks.length) pending.push(blocks);
     } else if (message.role === "assistant" && assistantContent(message).length > 0) {
       flush(assistantOrdinal);

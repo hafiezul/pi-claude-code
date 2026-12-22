@@ -15,8 +15,8 @@ import {
   subfolderInstructionText,
 } from "./claude-md.ts";
 import {
-  ADVISOR_PROMPT_SECTION,
-  advisorSupported,
+  ADVISOR_ENV,
+  ADVISOR_REMOVED,
   clearSessionOptions,
   getSessionOptions,
   hydrateSessionOptions,
@@ -384,6 +384,14 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     if (want && model) claudeCodePrompt(model, ctx.cwd).catch(() => undefined);
   };
 
+  // Once per process, and not in subagents: they inherit the variable but have no UI.
+  let advisorNoticeShown = false;
+  const noticeRemovedAdvisor = (ctx: ExtensionContext) => {
+    if (advisorNoticeShown || !state.on || !ctx.hasUI || !process.env[ADVISOR_ENV]?.trim()) return;
+    advisorNoticeShown = true;
+    ctx.ui.notify(`${ADVISOR_ENV} no longer has any effect. ${ADVISOR_REMOVED}`, "warning");
+  };
+
   pi.on("session_start", (_event, ctx) => {
     disposeSessionState(ctx);
     hydrateSessionOptions(ctx);
@@ -392,6 +400,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     gitStatusSnapshot = undefined;
     prompts = new Map();
     sync(ctx);
+    noticeRemovedAdvisor(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
     // Switching branches via /tree may land before earlier subfolder/rule reminders or task mutations.
@@ -405,7 +414,10 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     disposeSessionState(ctx);
     clearSessionOptions(ctx);
   });
-  pi.on("model_select", (_event, ctx) => sync(ctx));
+  pi.on("model_select", (_event, ctx) => {
+    sync(ctx);
+    noticeRemovedAdvisor(ctx);
+  });
 
   // Capture Claude Code's prompt & re-register exact tool definitions BEFORE before_agent_start
   // runs so codemode's system prompt section sees Claude Code's definitions on turn 1.
@@ -443,13 +455,6 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     if (sessionOpts.outputStyle && sessionOpts.outputStyle.toLowerCase() !== "default") {
       const stylePrompt = await resolveOutputStylePrompt(sessionOpts.outputStyle, primaryCwd);
       if (stylePrompt) options.sections.claude_output_style = stylePrompt;
-    }
-
-    // Advisor guidance. Pi records a section that changes mid-session as a system message at
-    // that turn, and with captured tool definitions the advisor tool is added or removed there
-    // too (prepareNativeTranscript), so toggling /advisor keeps the cached prefix before it.
-    if (sessionOpts.advisorModel && advisorSupported(ctx.model)) {
-      options.sections.claude_advisor = ADVISOR_PROMPT_SECTION;
     }
 
     // One-time, email-free git status snapshot (cached per session so prompt cache stays warm).
