@@ -128,6 +128,10 @@ function piSettings(): SettingsManager | undefined {
 
 /** The models' real windows, by id. */
 const realWindows = new Map<string, number>();
+/** The window before it was made smaller for Pi. */
+export const realContextWindow = (model: Pick<ClaudeCodeModel, "id" | "contextWindow">): number =>
+  realWindows.get(model.id) ?? model.contextWindow;
+
 let mapped = new WeakMap<readonly object[], ClaudeCodeModel[]>();
 
 /**
@@ -209,7 +213,7 @@ export function registerAutoCompact(pi: ExtensionAPI, provider: Provider<typeof 
         ctx.ui.notify(`/autocompact needs a ${PROVIDER_ID} model; for others, see Pi's compaction settings.`, "warning");
         return;
       }
-      const model = { ...ctx.model, contextWindow: realWindows.get(ctx.model.id) ?? ctx.model.contextWindow };
+      const model = { ...ctx.model, contextWindow: realContextWindow(ctx.model) };
       const label = `Auto-compact window for ${displayName(model)}`;
       const current = () => chosenWindow(model, readSettings(process.cwd()), process.env);
       const { window, from } = current();

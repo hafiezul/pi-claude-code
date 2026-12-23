@@ -517,9 +517,62 @@ Reading 30K tokens again after each compaction takes the cost saving on Opus 5.6
 A 300K window would have saved 56% of its tokens, and 12% to 16% of the cost. Sessions
 that stay below 400K don't change. How well Claude continues from a summary was not measured.
 
-Compacting idle sessions, as Claude Code also does, was left out: Pi's summary request
-doesn't read the conversation from the cache, and only two breaks of over an hour in
-those sessions came at more than 200K tokens.
+Compacting idle sessions, as Claude Code also does, was left out: only two breaks of over
+an hour in those sessions came at more than 200K tokens.
+
+### Compaction summary
+
+Pi turns the conversation into text and sends that as a new prompt, so its summary request
+reads nothing from the cache, and all of it is billed as a cache write (`none` is sent as
+five minutes, see [Process reuse](#process-reuse)). `cached-compaction.ts` handles
+`session_before_compact` and does what
+[Claude Code does](https://code.claude.com/docs/en/prompt-caching): it repeats the session's
+last request, which `stream.ts` remembers (`last-request.ts`), adds the messages since then
+and asks for the summary in a last user message.
+
+- The model, thinking level, tools and system prompt stay as they were in that request; any
+  change would lose the cache. So tools can't be switched off either, and the instructions
+  tell Claude not to call one.
+- It runs with `disableContinuation`, like cache warming: on a one-shot process that never
+  touches the session's warm one. Claude Code can't run Pi's tools, and nothing here does.
+- Claude sees the whole conversation, also the part Pi keeps (`firstKeptEntryId`). The
+  instructions quote where that part begins and ask not to repeat it. The format is Pi's own,
+  so either kind of summary can follow the other, also in one session.
+- Pi reads the file lists of an earlier compaction only from its own. The handler adds those of
+  an extension's to what Pi prepared, so both kinds of summary keep them.
+- `/tree` branch summaries are still Pi's: they cover a branch the last request may not hold.
+
+Pi writes the summary itself when the handler returns nothing, which it does whenever:
+
+- the context overflowed, or fewer than 12,000 tokens of the model's real window are left;
+- this process sent no request of the session yet (after a resume), or the last one was for
+  another model or wasn't cached;
+- the branch no longer continues that request (`/tree`, a context edit, a compaction since);
+- **the cache has probably expired**: its lifetime, less a minute, has passed since the last
+  request or cache warming. Repeating the request would then write all of the conversation to
+  the cache again, for up to twice the input price, and nothing would read it. Pi's prompt is
+  much shorter, since it holds only what is replaced and cuts tool results to 2,000 characters;
+- Pi's prompt costs less than reading everything from the cache, by both prices of the model.
+  Cached tokens cost 1/25 of a cache write on Opus 5.6, so that is rare, but it happens when one
+  very long recent prompt, which Pi keeps, makes up most of the context;
+- Claude calls a tool, returns no text or runs out of output tokens, or the request fails.
+
+`/debug` logs which of the two wrote a summary, and why.
+
+Measured with real requests (Opus 5.6, `medium`, one session of three prompts on each side with
+`CLAUDE_CODE_AUTO_COMPACT_WINDOW=100k`, compacted at 108K tokens in the middle of a turn):
+
+| Summary | Cache read | Cache write | Output | Cost at API prices |
+| - | - | - | - | - |
+| Pi's | 3,668 | 62,575 | 1,554 | $0.345 |
+| Cached | 107,915 | 1,027 | 1,040 | $0.051 |
+
+A `/compact` with instructions, after one that was cancelled, read 108,226 tokens and wrote 630.
+Each session then finished the turn it was in and answered from both the summary and the kept
+messages. The 23 compactions recorded in real sessions sent prompts that cost $11.61. At their
+size, reading the conversation from the cache instead comes to about $1.71, and none of them
+would have cost more. The number of tokens processed doesn't go down: it goes up, since the
+whole conversation is read. How the two kinds of summary compare in quality over long sessions was not measured.
 
 ### Session toggles, hooks, instructions & subagents
 

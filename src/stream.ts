@@ -21,6 +21,7 @@ import { runClaudeRequest } from "./claude-cli.ts";
 import { takeCommandTurn } from "./command-reply.ts";
 import { settingOn } from "./env.ts";
 import { FAST_MODE_BETA, fastModePaid, getSessionOptions } from "./claude-session-options.ts";
+import { refreshRequest, rememberRequest } from "./last-request.ts";
 import { modelRoute, supportsFastMode, supportsNativeToolChanges } from "./model-catalog.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
 import { layoutSystemPrompt } from "./system-prompt.ts";
@@ -554,6 +555,9 @@ export function streamClaudeCode(
       if (output.stopReason === "error" || output.stopReason === "aborted" || output.stopReason === "pending") {
         throw new Error(output.errorMessage || `Claude Code ended with ${output.stopReason}`);
       }
+      // What the next compaction can read from the cache (cached-compaction.ts).
+      if (disablesContinuation(options)) refreshRequest(options?.sessionId, output.timestamp);
+      else if (options && cacheRetention !== "none") rememberRequest({ model, context: sourceContext, options, answer: output, cachedAt: output.timestamp });
       stream.push({ type: "done", reason: output.stopReason, message: output });
       stream.end();
     } catch (error) {
