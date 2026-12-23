@@ -1433,7 +1433,7 @@ export function rewriteInitialRequest(
   return Buffer.from(JSON.stringify(payload));
 }
 
-const CLAUDE_PROCESS_MAX_IDLE_MS = 5 * 60 * 1_000;
+const CLAUDE_PROCESS_MAX_IDLE_MS = 10 * 60 * 1_000;
 const MAX_CACHED_CLAUDE_PROCESSES = 2;
 
 interface ClaudeLaunchPlan {

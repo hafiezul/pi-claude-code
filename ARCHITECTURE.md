@@ -65,8 +65,11 @@ to the assistant message as a `claude-code.rate-limit` diagnostic.
 Linear conversations may reuse a warm Claude Code process. Only exact linear
 continuations reuse one. Branches, edits, configuration changes and errors fall
 back to a fresh process, which replays Pi's full conversation. At most two
-processes are retained, each until it has been idle for five minutes or the date changes:
-a running process doesn't tell Claude the new date, a fresh one does.
+processes are retained, each until it has been idle for ten minutes or the date changes:
+a running process doesn't tell Claude the new date, a fresh one does. An idle process has
+50 to 60 MB of its own (`ps` shows over 200 MB, mostly the program itself, which all
+processes share) and uses 0.4 ms of CPU per second, so after about 15 minutes it has cost
+as much CPU as the start it would save.
 
 A process also continues after a tool call. By then Claude Code has recorded its own
 answer to the call, an error. The next turn sends Pi's result under the same id; Claude Code keeps its own answer, and the relay puts Pi's result in its place, as
