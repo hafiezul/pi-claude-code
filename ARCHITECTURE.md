@@ -40,6 +40,10 @@ The provider has an ambient API-key-style auth method without a login flow. Its
 `check()` runs `claude auth status` and reports the provider as configured only
 when Claude Code is installed and logged in, so Pi hides the models otherwise.
 Pi asks six times when it starts, partly at once; checks that overlap share one process.
+Pi waits for two of these before it shows its editor, whatever provider is in use, and for one
+on a model switch. So they get the last login right away (`lastClaudeStatus`; only the plan and
+login method are noted, in `~/.cache/pi-claude-code/login-*.json`) while Claude Code is asked again.
+Requests wait for that answer. After a logout elsewhere, Pi can show the models for one more check.
 Requests resolve to a placeholder key. It reports Claude
 subscription logins as OAuth-shaped auth so that Pi labels list-price accounting
 as a subscription. The provider also declares an `oauth` method, marked
