@@ -122,9 +122,16 @@ test("a session whose Claude model is picked after its start joins the others an
 
   on = true;
   await first.fire("model_select", {}, late.ctx);
-  await first.fire("model_select", {}, late.ctx);
-  assert.match(await list(), /Peer sessions \(1\):\n  late /u);
-  assert.deepEqual([...getSessionState(late.ctx).cronJobs.values()].map((job) => job.prompt), ["resumed"]);
+  const joined = await list();
+  assert.match(joined, /Peer sessions \(1\):\n  late /u);
+  const jobs = () => [...getSessionState(late.ctx).cronJobs.values()].map((job) => job.prompt);
+  assert.deepEqual(jobs(), ["resumed"]);
+
+  // Switching away and back starts neither again: the session keeps its address, and a deleted job stays deleted.
+  await claudeCronDeleteTool.execute("d", { id: "own00000" }, undefined, undefined, late.ctx);
+  for (on of [false, true]) await first.fire("model_select", {}, late.ctx);
+  assert.equal(await list(), joined);
+  assert.deepEqual(jobs(), []);
 
   // Messages wait while another provider's model is selected.
   on = false;
@@ -134,7 +141,31 @@ test("a session whose Claude model is picked after its start joins the others an
   on = true;
   await sleep(1_300);
   assert.equal(told.length, 1);
+
+  // A session that ends meanwhile still tells who asked to hear of it.
+  on = false;
+  await claudeSendMessageTool.execute("s", { to: "late", message: "bye", notify_when_idle: true } as any, undefined, undefined, other.ctx);
   await first.fire("session_shutdown", {}, late.ctx);
+  await sleep(1_300);
+  assert.match(told[1] ?? "", /^\[Cross-session idle notice\] "late", .* has exited\./u);
+
+  // The next session in this process starts both again, here in the middle of another model's turn.
+  await first.fire("session_start", {}, late.ctx);
+  assert.doesNotMatch(await list(), /Peer sessions/u);
+  on = true;
+  late.ctx.isIdle = () => false;
+  disposeSessionState(late.ctx);
+  await first.fire("model_select", {}, late.ctx);
+  assert.match(await list(), /  late .*  ·  busy  ·  /u);
+  assert.deepEqual(jobs(), ["resumed"]);
+  await first.fire("session_shutdown", {}, late.ctx);
+
+  // A subagent never does.
+  withEnv(t, "PI_CLAUDE_CODE_SUBAGENT_DEPTH", "1");
+  disposeSessionState(late.ctx);
+  for (const event of ["session_start", "model_select"]) await first.fire(event, {}, late.ctx);
+  assert.doesNotMatch(await list(), /Peer sessions/u);
+  assert.deepEqual(jobs(), []);
   await second.fire("session_shutdown", {}, other.ctx);
 });
 

@@ -278,6 +278,8 @@ export function registerPeers(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) 
     if (!session) return;
     joined = undefined;
     clearInterval(session.timer);
+    // Who asked while another provider's model was selected still hears that it ended.
+    for (const item of takeInbox(session.entry.id)) if (item.type === "watch") session.watchers.set(item.from, Date.now());
     tellWatchers(session, true);
     const path = folder();
     if (path) for (const kind of ["json", "inbox"]) rmSync(join(path, `${session.entry.id}.${kind}`), { force: true });
@@ -293,7 +295,8 @@ export function registerPeers(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) 
       pid: process.pid,
       cwd,
       startedAt: Date.now(),
-      busy: false,
+      // Claude may be picked while another model's turn still runs.
+      busy: ctx.isIdle?.() === false,
       ...(inboundSetting(cwd) === "refuse" ? { refuses: true } : {}),
     };
     const session: OwnSession = {
