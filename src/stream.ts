@@ -209,7 +209,6 @@ function nativeContent(
 class EventTranslator {
   private readonly nativeToContent = new Map<number, number>();
   private readonly argumentProgress = new Map<number, JsonProgress>();
-  private sawContentEvent = false;
 
   constructor(
     private readonly model: Model<any>,
@@ -254,9 +253,7 @@ class EventTranslator {
     reminders?: unknown[],
   ): void {
     const authoritative = nativeContent(message.content, this.piNames);
-    if (!this.sawContentEvent) {
-      this.emitComplete(authoritative);
-    } else if (JSON.stringify(comparableContent(this.output.content)) !== JSON.stringify(comparableContent(authoritative))) {
+    if (JSON.stringify(comparableContent(this.output.content)) !== JSON.stringify(comparableContent(authoritative))) {
       throw new Error("Claude Code final response differs from its incremental stream");
     }
 
@@ -273,7 +270,6 @@ class EventTranslator {
   }
 
   private startBlock(nativeIndex: number, native: NativeContentBlock): void {
-    this.sawContentEvent = true;
     const contentIndex = this.output.content.length;
     this.nativeToContent.set(nativeIndex, contentIndex);
     if (native.type === "text") {
@@ -354,31 +350,6 @@ class EventTranslator {
       block.arguments = parseArguments(block.partialJson, block.arguments);
       delete (block as Partial<IndexedToolCall>).partialJson;
       this.stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: this.output });
-    }
-  }
-
-  private emitComplete(content: AssistantMessage["content"]): void {
-    for (const source of content) {
-      const contentIndex = this.output.content.length;
-      if (source.type === "text") {
-        this.output.content.push({ ...source });
-        this.stream.push({ type: "text_start", contentIndex, partial: this.output });
-        if (source.text) this.stream.push({ type: "text_delta", contentIndex, delta: source.text, partial: this.output });
-        this.stream.push({ type: "text_end", contentIndex, content: source.text, partial: this.output });
-      } else if (source.type === "thinking") {
-        this.output.content.push({ ...source });
-        this.stream.push({ type: "thinking_start", contentIndex, partial: this.output });
-        if (source.thinking && !source.redacted) {
-          this.stream.push({ type: "thinking_delta", contentIndex, delta: source.thinking, partial: this.output });
-        }
-        this.stream.push({ type: "thinking_end", contentIndex, content: source.thinking, partial: this.output });
-      } else {
-        this.output.content.push({ ...source });
-        this.stream.push({ type: "toolcall_start", contentIndex, partial: this.output });
-        const json = JSON.stringify(source.arguments);
-        if (json) this.stream.push({ type: "toolcall_delta", contentIndex, delta: json, partial: this.output });
-        this.stream.push({ type: "toolcall_end", contentIndex, toolCall: source, partial: this.output });
-      }
     }
   }
 }

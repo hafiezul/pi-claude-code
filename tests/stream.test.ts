@@ -20,6 +20,7 @@ for (const [label, declaredName, expectedName, discover] of [
     executable,
     `#!/usr/bin/env node
 import readline from "node:readline";
+import { ask, remember } from ${JSON.stringify(new URL("./fake-claude.mjs", import.meta.url).href)};
 if (process.argv.includes("auth") && process.argv.includes("status")) {
   console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
   process.exit(0);
@@ -43,19 +44,11 @@ for await (const line of input) {
     console.log(JSON.stringify({type: "control_response", response: {subtype: "success", request_id: frame.request_id, response: {models: []}}}));
     continue;
   }
+  remember(frame);
   if (frame.type !== "user") continue;
   const usage = {input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
   const content = [{type: "tool_use", id: "tool_fake", name: wireName, input: {query: "*"}}];
-  const events = [
-    {type: "message_start", message: {id: "m_fake", role: "assistant", content: [], usage}},
-    {type: "content_block_start", index: 0, content_block: {type: "tool_use", id: "tool_fake", name: wireName, input: {}}},
-    {type: "content_block_delta", index: 0, delta: {type: "input_json_delta", partial_json: '{"query":"*"}'}},
-    {type: "content_block_stop", index: 0},
-    {type: "message_delta", delta: {stop_reason: "tool_use"}, usage},
-    {type: "message_stop"}
-  ];
-  for (const event of events) console.log(JSON.stringify({type: "stream_event", event}));
-  console.log(JSON.stringify({type: "assistant", message: {id: "m_fake", role: "assistant", content, stop_reason: "tool_use", usage}}));
+  await ask({id: "m_fake", role: "assistant", content, stop_reason: "tool_use", usage});
   console.log(JSON.stringify({type: "result", subtype: "error_max_turns", is_error: true, usage}));
 }
 `,
@@ -103,6 +96,7 @@ test("replays a cache-warming request on a one-shot process and keeps the sessio
     `#!/usr/bin/env node
 import { appendFileSync } from "node:fs";
 import readline from "node:readline";
+import { ask, remember } from ${JSON.stringify(new URL("./fake-claude.mjs", import.meta.url).href)};
 if (process.argv.includes("auth") && process.argv.includes("status")) {
   console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
   process.exit(0);
@@ -117,6 +111,7 @@ for await (const line of input) {
     console.log(JSON.stringify({type: "control_response", response: {subtype: "success", request_id: frame.request_id, response: {models: []}}}));
     continue;
   }
+  remember(frame);
   if (frame.type !== "user") continue;
   if (frame.shouldQuery === false) {
     console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, num_turns: 0, usage: {input_tokens: 0, output_tokens: 0}}));
@@ -128,16 +123,7 @@ for await (const line of input) {
   const usage = {input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 4000, cache_creation_input_tokens: 0};
   const text = capped ? "O" : "reply " + turn;
   const stop = capped ? "max_tokens" : "end_turn";
-  const events = [
-    {type: "message_start", message: {id, role: "assistant", content: [], usage}},
-    {type: "content_block_start", index: 0, content_block: {type: "text", text: ""}},
-    {type: "content_block_delta", index: 0, delta: {type: "text_delta", text}},
-    {type: "content_block_stop", index: 0},
-    {type: "message_delta", delta: {stop_reason: stop}, usage},
-    {type: "message_stop"}
-  ];
-  for (const event of events) console.log(JSON.stringify({type: "stream_event", event}));
-  console.log(JSON.stringify({type: "assistant", message: {id, role: "assistant", content: [{type: "text", text}], stop_reason: stop, usage}}));
+  await ask({id, role: "assistant", content: [{type: "text", text}], stop_reason: stop, usage});
   console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage}));
 }
 `,
@@ -225,6 +211,7 @@ test('cacheRetention "none" runs on a one-shot process and leaves warm-process r
     executable,
     `#!/usr/bin/env node
 import readline from "node:readline";
+import { ask, remember } from ${JSON.stringify(new URL("./fake-claude.mjs", import.meta.url).href)};
 if (process.argv.includes("auth") && process.argv.includes("status")) {
   console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
   process.exit(0);
@@ -236,18 +223,10 @@ for await (const line of input) {
     console.log(JSON.stringify({type: "control_response", response: {subtype: "success", request_id: frame.request_id, response: {models: []}}}));
     continue;
   }
+  remember(frame);
   if (frame.type !== "user" || frame.shouldQuery === false) continue;
   const usage = {input_tokens: 2, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
-  const events = [
-    {type: "message_start", message: {id: "m_none", role: "assistant", content: [], usage}},
-    {type: "content_block_start", index: 0, content_block: {type: "text", text: ""}},
-    {type: "content_block_delta", index: 0, delta: {type: "text_delta", text: "ok"}},
-    {type: "content_block_stop", index: 0},
-    {type: "message_delta", delta: {stop_reason: "end_turn"}, usage},
-    {type: "message_stop"}
-  ];
-  for (const event of events) console.log(JSON.stringify({type: "stream_event", event}));
-  console.log(JSON.stringify({type: "assistant", message: {id: "m_none", role: "assistant", content: [{type: "text", text: "ok"}], stop_reason: "end_turn", usage}}));
+  await ask({id: "m_none", role: "assistant", content: [{type: "text", text: "ok"}], stop_reason: "end_turn", usage});
   console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage}));
 }
 `,

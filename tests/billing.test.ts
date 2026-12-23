@@ -58,6 +58,7 @@ test("stops when Claude Code reports a request was charged to usage credits", as
     script,
     `#!/usr/bin/env node
 import readline from "node:readline";
+import { ask, remember } from ${JSON.stringify(new URL("./fake-claude.mjs", import.meta.url).href)};
 if (process.argv.includes("auth") && process.argv.includes("status")) {
   console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
   process.exit(0);
@@ -65,18 +66,10 @@ if (process.argv.includes("auth") && process.argv.includes("status")) {
 const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
 for await (const line of input) {
   const frame = JSON.parse(line);
+  remember(frame);
   if (frame.type !== "user") continue;
   const usage = {input_tokens: 3, output_tokens: 1};
-  const events = [
-    {type: "message_start", message: {id: "m", role: "assistant", content: [], usage}},
-    {type: "content_block_start", index: 0, content_block: {type: "text", text: ""}},
-    {type: "content_block_delta", index: 0, delta: {type: "text_delta", text: "ok"}},
-    {type: "content_block_stop", index: 0},
-    {type: "message_delta", delta: {stop_reason: "end_turn"}, usage},
-    {type: "message_stop"}
-  ];
-  for (const event of events) console.log(JSON.stringify({type: "stream_event", event}));
-  console.log(JSON.stringify({type: "assistant", message: {id: "m", role: "assistant", content: [{type: "text", text: "ok"}], stop_reason: "end_turn", usage}}));
+  await ask({id: "m", role: "assistant", content: [{type: "text", text: "ok"}], stop_reason: "end_turn", usage});
   console.log(JSON.stringify({type: "rate_limit_event", rate_limit_info: {
     status: process.env.FAKE_STATUS, rateLimitType: "five_hour", isUsingOverage: process.env.FAKE_OVERAGE === "1",
     overageStatus: "allowed"

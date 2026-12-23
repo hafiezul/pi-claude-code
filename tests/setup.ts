@@ -2,6 +2,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// No test may reach Anthropic.
+import "./upstream.mjs";
 
 // The extension reads PI_CLAUDE_CODE_* settings from process.env, so a developer's
 // own settings (for example PI_CLAUDE_CODE_FAST_MODE) would change what the tests see.

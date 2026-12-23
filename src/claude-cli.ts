@@ -1594,7 +1594,6 @@ class ClaudeProcess {
   private history?: unknown[];
   private expiryTimer?: NodeJS.Timeout;
   private closed = false;
-  private delivered = false;
   private stderr = "";
 
   private constructor(
@@ -1785,28 +1784,21 @@ class ClaudeProcess {
     return true;
   }
 
-  /** True once the current turn streamed output or its request left for the upstream API. */
-  get startedOutput(): boolean {
-    return this.delivered || this.relay.sent;
+  /** True once the current turn's request left for the upstream API. */
+  get sentRequest(): boolean {
+    return this.relay.sent;
   }
 
   async run(input: RunClaudeInput, continuation: boolean): Promise<RunClaudeOutput> {
     if (!this.isAlive()) throw new Error("Claude Code process is no longer available");
     input.signal?.throwIfAborted();
 
-    let sawMessageStop = false;
-    this.delivered = false;
-    const deliver = (event: AnthropicStreamEvent) => {
-      this.delivered = true;
-      if (event.type === "message_stop") sawMessageStop = true;
-      input.onEvent?.(event);
-    };
     const dates: DateReminders = { history: input.dateReminders ?? [] };
     const reminders: Reminders = { history: input.reminders ?? [] };
     this.relay.beginTurn(
       (event) => {
         if ((event.type as string) !== "ping") this.queue.push(RELAYED_STREAM_EVENT);
-        deliver(event);
+        input.onEvent?.(event);
       },
       (body) =>
         rewriteInitialRequest(
@@ -1830,8 +1822,7 @@ class ClaudeProcess {
       this.closeNow();
     };
     input.signal?.addEventListener("abort", abort, { once: true });
-    const assistants: NativeMessage[] = [];
-    let result: NativeResult | undefined;
+    let result: NativeResult;
     let nativeError: string | undefined;
     let turnUuid: string | undefined;
     let rateLimit: RateLimitInfo | undefined;
@@ -1845,9 +1836,7 @@ class ClaudeProcess {
         const event = await this.queue.next(input.signal, this.timeoutMs);
         if (!event) throw await this.exitError("Claude Code exited before completing its response");
         if (event.type === "assistant") {
-          const error = nativeErrorText(event);
-          if (error !== undefined) nativeError = error;
-          else assistants.push(event.message);
+          nativeError = nativeErrorText(event) ?? nativeError;
         } else if (event.type === "result") {
           // A late result from an earlier turn may still sit in the queue.
           if (turnUuid && resultIsForAnotherMessage(event, turnUuid)) continue;
@@ -1858,54 +1847,45 @@ class ClaudeProcess {
             rateLimit = event.rate_limit_info;
             rememberBilling({ usageCredits: rateLimit.isUsingOverage === true });
           }
-        } else if (event.type === "stream_event" && !this.relay.used) {
-          deliver(event.event);
         }
       }
       await this.relay.settled();
       input.signal?.throwIfAborted();
 
-      let message: NativeMessage | undefined;
-      if (this.relay.used) {
-        if (this.relay.status !== 200 || !this.relay.capture.complete || !this.relay.capture.message) {
-          let detail = `status ${this.relay.status ?? "unknown"}, capture ${this.relay.capture.complete ? "complete" : "incomplete"}`;
-          if (this.relay.failure) detail += `, relay failure ${this.relay.failure}`;
-          if (this.relay.denied) detail += `, native retries denied ${this.relay.denied}`;
-          const upstreamError = this.relay.errorText();
-          if (upstreamError) detail += `, upstream said: ${upstreamError.slice(0, 500)}`;
-          // Claude Code's native retries are off, so Pi's retry classifier is the
-          // only retry left. Word transient failures so it recognizes them.
-          if (this.relay.status === 200 && !this.relay.capture.complete && !upstreamError) {
-            // A dropped stream with no upstream error is a transport failure.
-            throw new Error(`Claude Code upstream stream ended before message_stop (${detail})`);
-          }
-          if (this.relay.status === undefined && this.relay.upstreamFailed) {
-            // The connection to Anthropic failed before any response status.
-            throw new Error(`Claude Code upstream connection lost before a response (${detail})`);
-          }
-          if (
-            (this.relay.status !== undefined && this.relay.status >= 500) ||
-            SERVER_STREAM_ERROR_TYPES.has(this.relay.capture.errorType ?? "")
-          ) {
-            // 5xx such as 529 (overloaded) are transient regardless of the body, and so
-            // is the same failure reported as an error event in a 200 stream.
-            throw new Error(`Claude Code upstream server error (${detail})`);
-          }
-          throw new Error(`Incomplete Claude Code upstream response (${detail})`);
-        }
-        message = this.relay.capture.message;
-        sawMessageStop = true;
-      } else {
-        message = assistants.at(-1);
-      }
-
-      // Native error assistants are not collected; report their text instead of "Incomplete".
-      if (!message && nativeError) throw new Error(`Claude Code API error: ${nativeError}`);
-      if (!message || !sawMessageStop || !result) {
+      if (!this.relay.used) {
+        // Claude Code answered by itself, for example because the prompt is too long.
+        if (nativeError) throw new Error(`Claude Code API error: ${nativeError}`);
         throw new Error(
-          `Incomplete Claude Code response: assistant, message_stop and one result required${this.stderr ? ` (${this.stderr.trim().slice(-500)})` : ""}`,
+          `Incomplete Claude Code response: it made no request${this.stderr ? ` (${this.stderr.trim().slice(-500)})` : ""}`,
         );
       }
+      if (this.relay.status !== 200 || !this.relay.capture.complete || !this.relay.capture.message) {
+        let detail = `status ${this.relay.status ?? "unknown"}, capture ${this.relay.capture.complete ? "complete" : "incomplete"}`;
+        if (this.relay.failure) detail += `, relay failure ${this.relay.failure}`;
+        if (this.relay.denied) detail += `, native retries denied ${this.relay.denied}`;
+        const upstreamError = this.relay.errorText();
+        if (upstreamError) detail += `, upstream said: ${upstreamError.slice(0, 500)}`;
+        // Claude Code's native retries are off, so Pi's retry classifier is the
+        // only retry left. Word transient failures so it recognizes them.
+        if (this.relay.status === 200 && !this.relay.capture.complete && !upstreamError) {
+          // A dropped stream with no upstream error is a transport failure.
+          throw new Error(`Claude Code upstream stream ended before message_stop (${detail})`);
+        }
+        if (this.relay.status === undefined && this.relay.upstreamFailed) {
+          // The connection to Anthropic failed before any response status.
+          throw new Error(`Claude Code upstream connection lost before a response (${detail})`);
+        }
+        if (
+          (this.relay.status !== undefined && this.relay.status >= 500) ||
+          SERVER_STREAM_ERROR_TYPES.has(this.relay.capture.errorType ?? "")
+        ) {
+          // 5xx such as 529 (overloaded) are transient regardless of the body, and so
+          // is the same failure reported as an error event in a 200 stream.
+          throw new Error(`Claude Code upstream server error (${detail})`);
+        }
+        throw new Error(`Incomplete Claude Code upstream response (${detail})`);
+      }
+      const message = this.relay.capture.message;
 
       const nativeFailureHandled = this.relay.denied > 0 || message.stop_reason === "refusal";
       if (nativeError && !nativeFailureHandled) throw new Error(`Claude Code API error: ${nativeError}`);
@@ -1932,7 +1912,7 @@ class ClaudeProcess {
         usage,
         exitCode: this.child.exitCode ?? 0,
         relay: {
-          upstreamRequests: Number(this.relay.used),
+          upstreamRequests: 1,
           blockedRequests: this.relay.denied,
           requestId: this.relay.requestId,
         },
@@ -2108,9 +2088,9 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
     return output;
   } catch (error) {
     await discardProcess(acquired);
-    // A warm process can hold stale hidden state. If it failed before streaming
-    // or reaching the API, nothing was shown or charged, so replay once on a fresh process.
-    if (acquired.continuation && !acquired.worker.startedOutput && !input.signal?.aborted) {
+    // A warm process can hold stale hidden state. If it failed before its request left,
+    // nothing was shown or charged, so replay once on a fresh process.
+    if (acquired.continuation && !acquired.worker.sentRequest && !input.signal?.aborted) {
       return runClaudeRequest(input);
     }
     throw error;

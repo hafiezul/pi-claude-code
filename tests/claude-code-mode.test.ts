@@ -129,6 +129,7 @@ test("launches Claude Code with its own tools declared and blocked", async (t) =
     executable,
     `#!/usr/bin/env node
 import readline from "node:readline";
+import { ask, remember } from ${JSON.stringify(new URL("./fake-claude.mjs", import.meta.url).href)};
 import {execFileSync} from "node:child_process";
 import {readFileSync, writeFileSync} from "node:fs";
 if (process.argv.includes("auth") && process.argv.includes("status")) {
@@ -154,11 +155,11 @@ for await (const line of input) {
     console.log(JSON.stringify({type: "control_response", response: {subtype: "success", request_id: frame.request_id, response: {models: []}}}));
     continue;
   }
+  remember(frame);
   if (frame.type !== "user") continue;
   const usage = {input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
   const content = [{type: "tool_use", id: "toolu_1", name: "Read", input: {file_path: "/tmp/x"}}];
-  console.log(JSON.stringify({type: "stream_event", event: {type: "message_stop"}}));
-  console.log(JSON.stringify({type: "assistant", message: {id: "m1", role: "assistant", content, stop_reason: "tool_use", usage}}));
+  await ask({id: "m1", role: "assistant", content, stop_reason: "tool_use", usage});
   console.log(JSON.stringify({type: "result", subtype: "error_max_turns", is_error: true, usage}));
 }
 `,

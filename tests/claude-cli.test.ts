@@ -1379,6 +1379,7 @@ test("runs a request through a stream-json Claude executable with an inherited A
     script,
     `#!/usr/bin/env node
 import readline from "node:readline";
+import { ask, remember } from ${JSON.stringify(new URL("./fake-claude.mjs", import.meta.url).href)};
 import {appendFileSync, readFileSync} from "node:fs";
 if ("ANTHROPIC_API_KEY" in process.env) throw new Error("API key leaked to Claude child");
 if (process.argv.includes("auth") && process.argv.includes("status")) {
@@ -1422,6 +1423,7 @@ for await (const line of input) {
     }));
     continue;
   }
+  remember(frame);
   if (frame.shouldQuery === false) {
     console.log(JSON.stringify({type: "result", num_turns: 0, ...echoUuid(frame)}));
     continue;
@@ -1434,8 +1436,7 @@ for await (const line of input) {
   const usage = {input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
   if (requestedTool) {
     const content = [{type: "tool_use", id: "tool_fake", name: "mcp__pi__echo", input: {value: "test"}}];
-    console.log(JSON.stringify({type: "stream_event", event: {type: "message_stop"}}));
-    console.log(JSON.stringify({type: "assistant", message: {id, role: "assistant", content, stop_reason: "tool_use", usage}}));
+    await ask({id, role: "assistant", content, stop_reason: "tool_use", usage});
     console.log(JSON.stringify({type: "result", subtype: "error_max_turns", is_error: true, usage, ...echoUuid(frame)}));
     continue;
   }
@@ -1445,16 +1446,7 @@ for await (const line of input) {
     console.log(JSON.stringify({type: "result", subtype: "success", is_error: true, usage, ...echoUuid(frame)}));
     continue;
   }
-  const events = [
-    {type: "message_start", message: {id, role: "assistant", content: [], usage}},
-    {type: "content_block_start", index: 0, content_block: {type: "text", text: ""}},
-    {type: "content_block_delta", index: 0, delta: {type: "text_delta", text}},
-    {type: "content_block_stop", index: 0},
-    {type: "message_delta", delta: {stop_reason: "end_turn"}, usage},
-    {type: "message_stop"}
-  ];
-  for (const event of events) console.log(JSON.stringify({type: "stream_event", event}));
-  console.log(JSON.stringify({type: "assistant", message: {id, role: "assistant", content: [{type: "text", text}], stop_reason: "end_turn", usage}}));
+  await ask({id, role: "assistant", content: [{type: "text", text}], stop_reason: "end_turn", usage});
   console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage, ...echoUuid(frame)}));
   // A result no turn waits for stays buffered until the next turn reads it.
   if (process.env.STALE_RESULT === "foreign") console.log(JSON.stringify({...strayResult, user_message_uuids: ["other"]}));
@@ -1531,7 +1523,7 @@ for await (const line of input) {
     assert.equal(result.message.id, "m_fake");
     assert.equal(result.message.stop_reason, "end_turn");
     assert.equal(result.usage.input_tokens, 3);
-    assert.equal(result.relay.upstreamRequests, 0);
+    assert.equal(result.relay.upstreamRequests, 1);
     assert.equal(events.at(-1), "message_stop");
 
     const processLog = join(root, "processes.log");

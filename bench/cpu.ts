@@ -8,6 +8,8 @@ import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+// Requests to Anthropic go to a local server.
+import "../tests/upstream.mjs";
 
 const root = resolve(process.env.BENCH_ROOT ?? join(import.meta.dirname, ".."));
 const load = (path: string) => import(pathToFileURL(join(root, path)).href);
@@ -147,7 +149,8 @@ for (const size of [1_400, 65_536]) {
   });
 }
 
-// Whole turns through streamClaudeCode, with a fake Claude Code that streams on stdout.
+// Whole turns through streamClaudeCode, with a fake Claude Code. The upstream it reaches through
+// the relay runs in this process too, so its share is in every value.
 const folder = await mkdtemp(join(tmpdir(), "pi-claude-code-bench-"));
 const fake = join(folder, "fake-claude.mjs");
 await writeFile(join(folder, "events.json"), JSON.stringify(toolEvents));
@@ -156,29 +159,21 @@ await writeFile(
   `#!/usr/bin/env node
 import readline from "node:readline";
 import { readFileSync } from "node:fs";
+import { ask, remember } from ${JSON.stringify(new URL("../tests/fake-claude.mjs", import.meta.url).href)};
 if (process.argv.includes("auth")) { console.log(JSON.stringify({ loggedIn: true, subscriptionType: "max" })); process.exit(0); }
 const write = JSON.parse(readFileSync(${JSON.stringify(join(folder, "events.json"))}, "utf8"));
 const usage = { input_tokens: 1, output_tokens: 1 };
-const small = [
-  { type: "message_start", message: { id: "m", role: "assistant", content: [], usage } },
-  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } },
-  { type: "content_block_stop", index: 0 },
-  { type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
-  { type: "message_stop" },
-];
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const zero = line.includes('"shouldQuery":false');
-  const frame = zero ? undefined : JSON.parse(line);
+  const frame = JSON.parse(line);
+  remember(frame);
   if (zero) { console.log(JSON.stringify({ type: "result", num_turns: 0 })); continue; }
   if (frame.type !== "user") continue;
   const wantsWrite = JSON.stringify(frame.message.content).includes("write-a-file");
-  const events = wantsWrite ? write : small;
-  process.stdout.write(events.map((event) => JSON.stringify({ type: "stream_event", event })).join("\\n") + "\\n");
   const content = wantsWrite
     ? [{ type: "tool_use", id: "toolu_x", name: "mcp__pi__write", input: JSON.parse(write.filter((event) => event.delta?.partial_json).map((event) => event.delta.partial_json).join("")) }]
     : [{ type: "text", text: "ok" }];
-  console.log(JSON.stringify({ type: "assistant", message: { id: "m", role: "assistant", content, stop_reason: wantsWrite ? "tool_use" : "end_turn", usage } }));
+  await ask({ id: "m", role: "assistant", content, stop_reason: wantsWrite ? "tool_use" : "end_turn", usage }, wantsWrite ? write : undefined);
   console.log(JSON.stringify({ type: "result", subtype: wantsWrite ? "error_max_turns" : "success", is_error: wantsWrite, usage }));
 }
 `,
