@@ -6,9 +6,10 @@ import { join } from "node:path";
 // The extension reads PI_CLAUDE_CODE_* settings from process.env, so a developer's
 // own settings (for example PI_CLAUDE_CODE_FAST_MODE) would change what the tests see.
 // Tests that need one set it themselves.
-// Pi's and Claude Code's cache settings likewise change the cache markers the relay sends.
+// Pi's and Claude Code's cache settings likewise change the cache markers the relay sends, and
+// Claude Code's auto-compact window the models' context windows.
 for (const name of Object.keys(process.env)) {
-  if (name.startsWith("PI_CLAUDE_CODE_") || name === "PI_CACHE_RETENTION" || /^CLAUDE_CODE_.*PROMPT_CACHE|_PROMPT_CACHING_/u.test(name)) {
+  if (name.startsWith("PI_CLAUDE_CODE_") || name === "PI_CACHE_RETENTION" || name === "CLAUDE_CODE_AUTO_COMPACT_WINDOW" || /^CLAUDE_CODE_.*PROMPT_CACHE|_PROMPT_CACHING_/u.test(name)) {
     delete process.env[name];
   }
 }

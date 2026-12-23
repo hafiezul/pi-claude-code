@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerAutoCompact } from "./auto-compact.ts";
 import { registerClaudeCodeCommands } from "./claude-commands.ts";
 import { isClaudeModel, registerClaudeCodeMode } from "./claude-mode.ts";
 import { registerEffort } from "./claude-effort.ts";
@@ -21,7 +22,9 @@ import { formatSelfCheck, runSelfCheck } from "./self-check.ts";
  * run if that turn lands on another one; see claude-commands.ts.)
  */
 export default function claudeCodeExtension(pi: ExtensionAPI): void {
-  pi.registerProvider(createClaudeCodeProvider());
+  const provider = createClaudeCodeProvider();
+  pi.registerProvider(provider);
+  registerAutoCompact(pi, provider);
   registerDebugLog(pi);
   registerClaudeCodeMode(pi);
 
