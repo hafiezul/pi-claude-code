@@ -1533,9 +1533,8 @@ for await (const line of input) {
     assert.equal(cachedClaudeProcessCount(), 2);
     assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 4);
 
-    // A tool call makes Claude's hidden history diverge because its inert MCP
-    // server has already returned a denial. Never retain that process; replay
-    // the real Pi tool result in a fresh process on the next request.
+    // A process is kept across a tool call: the relay puts Pi's result in place of the
+    // inert answer (tool-call-reuse.test.ts).
     const toolCommon = {
       ...common,
       manifest: [
@@ -1561,7 +1560,7 @@ for await (const line of input) {
       frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "call-tool" }] } }],
     });
     assert.equal(toolCall.message.stop_reason, "tool_use");
-    assert.equal(cachedClaudeProcessCount(), 1);
+    assert.equal(cachedClaudeProcessCount(), 2);
     const afterTool = await runClaudeRequest({
       ...toolCommon,
       sessionId: "tool-session",
@@ -1581,8 +1580,8 @@ for await (const line of input) {
         },
       ],
     });
-    assert.equal(afterTool.message.id, "m_fake");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 6);
+    assert.equal(afterTool.message.id, "m_fake_2");
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 5);
     assert.equal(explicitEnv.ANTHROPIC_API_KEY === "pi-test-explicit-dummy", true);
     assert.equal(common.env.ANTHROPIC_API_KEY === "pi-test-explicit-dummy", true);
     assert.equal(process.env.ANTHROPIC_API_KEY === "pi-test-dummy", true);
@@ -1602,13 +1601,13 @@ for await (const line of input) {
     };
     const foreign = await warmTurns("foreign-session", { STALE_RESULT: "foreign" });
     assert.equal(foreign.message.id, "m_fake_2");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 7);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 6);
 
     // A stray result without a uuid fails the warm turn before any output, so
     // it is replayed once on a fresh process.
     const bare = await warmTurns("bare-session", { STALE_RESULT: "bare" });
     assert.equal(bare.message.id, "m_fake");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 9);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 8);
 
     // A native error assistant reports its text, not an incomplete response.
     await assert.rejects(

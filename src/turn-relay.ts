@@ -133,6 +133,8 @@ export function describeFailure(error: unknown): string {
 export class TurnRelay {
   capture: AnthropicCapture;
   used = false;
+  /** This turn's request left for the upstream API. */
+  sent = false;
   denied = 0;
   status?: number;
   requestId?: string;
@@ -191,6 +193,7 @@ export class TurnRelay {
     if (this.active.size > 0) throw new Error("Claude Code turn relay still has an active request");
     this.capture = new AnthropicCapture(onEvent);
     this.used = false;
+    this.sent = false;
     this.denied = 0;
     this.status = undefined;
     this.requestId = undefined;
@@ -309,6 +312,7 @@ export class TurnRelay {
       }
 
       const pathPrefix = this.upstream.pathname.replace(/\/$/u, "");
+      this.sent = true;
       const transport = this.upstream.protocol === "https:" ? https : http;
       upstreamRequest = transport.request({
         protocol: this.upstream.protocol,

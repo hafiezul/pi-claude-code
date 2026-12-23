@@ -1066,6 +1066,23 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
   return output;
 }
 
+/**
+ * Give replayed tool calls the input Claude wrote. A process keeps its own calls with
+ * Claude Code's defaults filled in (Edit gets `replace_all: false`), which a process that
+ * replays the history would not send: the prefix, and so the cache, would depend on it.
+ */
+function restoreToolInputs(messages: NativeRequestMessage[], frames: NativeFrame[]): void {
+  const blocksOf = (list: NativeRequestMessage[]) =>
+    list.flatMap((message) => (message.role === "assistant" && Array.isArray(message.content) ? message.content : []));
+  const inputs = new Map<unknown, unknown>();
+  for (const block of blocksOf(frames.map((frame) => frame.message))) {
+    if (isBlock(block) && block.type === "tool_use") inputs.set(block.id, block.input);
+  }
+  for (const block of blocksOf(messages)) {
+    if (isBlock(block) && block.type === "tool_use" && inputs.has(block.id)) block.input = inputs.get(block.id);
+  }
+}
+
 /** Replace every native user message's content with Pi's canonical content for it. */
 function restoreCanonicalUserContent(messages: NativeRequestMessage[], frames: NativeFrame[]): void {
   const canonical = frames.filter((frame) => frame.type === "user");
@@ -1311,7 +1328,10 @@ export function rewriteInitialRequest(
   if (messages?.some((message) => message.role === "assistant")) {
     initialSystemMessages ??= deriveInitialSystemMessages(messages);
   }
-  if (messages) restoreCanonicalUserContent(messages, frames);
+  if (messages) {
+    restoreCanonicalUserContent(messages, frames);
+    restoreToolInputs(messages, frames);
+  }
   if (messages && !keepThinking) withoutReplayedThinking(messages);
   const turns = messages?.filter((message) => message.role === "assistant").length;
   const dateHistory = turns === dates.history.length ? dates.history : [];
@@ -1412,17 +1432,22 @@ function contentHash(message: NativeFrame["message"]): string {
   return hash;
 }
 
-/**
- * The model label only tells Claude Code whether to keep a replayed turn's thinking. A
- * warm process holds its own turns, so its label is left out of the comparison; a standby
- * was given the turns by replay, so there it must match (`withModel`).
- */
-function frameHistoryHash(frames: NativeFrame[], withModel = false): string {
+/** The model label is left out: it only matters for replay, and a warm process holds its own turns. */
+function frameHistoryHash(frames: NativeFrame[]): string {
   const hash = createHash("sha256");
-  for (const { type, message } of frames) {
-    hash.update(JSON.stringify([type, message.role, contentHash(message), withModel ? (message.model ?? null) : null]));
-  }
+  for (const { type, message } of frames) hash.update(JSON.stringify([type, message.role, contentHash(message)]));
   return hash.digest("hex");
+}
+
+/** Images in tool results, which only a process that gets them by replay would size and count. */
+function bringsToolImages(frame: NativeFrame): boolean {
+  return frame.message.content.some(
+    (block) =>
+      isBlock(block) &&
+      block.type === "tool_result" &&
+      Array.isArray(block.content) &&
+      block.content.some((part) => isBlock(part) && part.type === "image"),
+  );
 }
 
 /**
@@ -1539,8 +1564,6 @@ class ClaudeProcess {
   lastUsed = this.createdAt;
 
   private tipHash?: string;
-  /** History replay started before the turn that needs it (see `prime`). */
-  private priming?: Promise<void>;
   private expiryTimer?: NodeJS.Timeout;
   private closed = false;
   private delivered = false;
@@ -1589,7 +1612,7 @@ class ClaudeProcess {
 
       relay = new TurnRelay(input.upstreamUrl ?? "https://api.anthropic.com", plan.timeoutMs);
       const env = { ...plan.env, ANTHROPIC_BASE_URL: await relay.start() };
-      // Nothing may go upstream before a turn begins: a standby waits here for a while.
+      // Nothing may go upstream before a turn begins.
       relay.finishTurn();
       const mcp = {
         mcpServers: {
@@ -1684,25 +1707,9 @@ class ClaudeProcess {
   }
 
   canContinue(input: RunClaudeInput): boolean {
-    if (!this.tipHash || input.frames.length === 0) return false;
-    return frameHistoryHash(input.frames.slice(0, -1), !!this.priming) === this.tipHash;
-  }
-
-  /**
-   * Replay the conversation up to and including `message` into this unused process, so
-   * the turn that brings its tool results only has to send those. The frames are the ones
-   * a fresh process would get then, and none of them makes Claude Code send a request.
-   */
-  prime(input: RunClaudeInput, message: NativeMessage): void {
-    const model = input.keepThinking && typeof message.model === "string" ? message.model : undefined;
-    const frames: NativeFrame[] = [
-      ...input.frames.map((frame) => (frame.type === "user" ? { ...frame, shouldQuery: false as const } : frame)),
-      { type: "assistant", message: { role: "assistant", content: message.content, ...(model ? { model } : {}) } },
-    ];
-    this.tipHash = frameHistoryHash(frames, true);
-    this.priming = this.replay(frames);
-    // The turn that uses this process reports the failure, or replays on a fresh one.
-    this.priming.catch(() => undefined);
+    const next = input.frames.at(-1);
+    if (!this.tipHash || !next || bringsToolImages(next)) return false;
+    return frameHistoryHash(input.frames.slice(0, -1)) === this.tipHash;
   }
 
   /**
@@ -1739,25 +1746,22 @@ class ClaudeProcess {
     this.expiryTimer.unref?.();
   }
 
-  commit(input: RunClaudeInput, message: NativeMessage): boolean {
-    // Claude Code executes MCP calls internally before emitting its max-turns
-    // result. Our inert MCP response is therefore part of its hidden history,
-    // while Pi will append the real tool result. That state is not a faithful
-    // continuation and must be discarded; the next request replays from Pi.
-    if (message.content.some((block) => block.type === "tool_use")) {
-      this.tipHash = undefined;
-      return false;
-    }
+  /**
+   * Remember the history this process now holds. After a tool call that includes the inert
+   * answer Claude Code recorded for it. The next turn brings Pi's result under the same id:
+   * Claude Code keeps its own answer, and the relay puts Pi's in its place, as it does for
+   * every user message (`restoreCanonicalUserContent`).
+   */
+  commit(input: RunClaudeInput, message: NativeMessage): void {
     this.tipHash = frameHistoryHash([
       ...input.frames,
       { type: "assistant", message: { role: "assistant", content: message.content } },
     ]);
-    return true;
   }
 
-  /** True once the current turn streamed output or reached the upstream API. */
+  /** True once the current turn streamed output or its request left for the upstream API. */
   get startedOutput(): boolean {
-    return this.delivered || this.relay.used;
+    return this.delivered || this.relay.sent;
   }
 
   async run(input: RunClaudeInput, continuation: boolean): Promise<RunClaudeOutput> {
@@ -1802,10 +1806,7 @@ class ClaudeProcess {
     let rateLimit: RateLimitInfo | undefined;
 
     try {
-      if (continuation) await this.priming;
-      else await this.replay(input.frames.slice(0, -1), input.signal);
-      // From here on this process holds its turns itself, like any warm one.
-      this.priming = undefined;
+      if (!continuation) await this.replay(input.frames.slice(0, -1), input.signal);
       input.signal?.throwIfAborted();
       turnUuid = await writeFrame(this.child, input.frames.at(-1)!);
 
@@ -1974,40 +1975,6 @@ function armExpiry(sessionId: string, worker: ClaudeProcess): void {
   });
 }
 
-/**
- * Replace a session's process after a tool call. The old one can't continue (see
- * `commit`), so `standby`, started while the model was still writing the call, takes its
- * place in the warm cache with the history already replayed. By the time the tool's result
- * is in, Claude Code has usually started up. It is an ordinary warm process from then on:
- * same limits, same expiry, and discarded if the next request doesn't match it.
- */
-function handOver(
-  acquired: AcquiredProcess,
-  standby: Promise<ClaudeProcess | undefined>,
-  input: RunClaudeInput,
-  message: NativeMessage,
-): void {
-  const { worker } = acquired;
-  const sessionId = acquired.sessionId!;
-  closeInBackground(worker);
-  // Later requests and closes of this session queue behind the lock until this is done.
-  // The old process keeps its slot (it is still marked busy) until it is replaced here, so
-  // a session closed in the meantime is noticed and the number of processes stays bounded.
-  void withManagerLock(async () => {
-    const next = await standby;
-    if (processCache.get(sessionId) === worker) {
-      processCache.delete(sessionId);
-      if (next?.isAlive()) {
-        next.prime(input, message);
-        processCache.set(sessionId, next);
-        armExpiry(sessionId, next);
-        return;
-      }
-    }
-    if (next) closeInBackground(next);
-  });
-}
-
 async function expireProcess(sessionId: string, worker: ClaudeProcess): Promise<void> {
   const expired = await withManagerLock(() => {
     if (processCache.get(sessionId) !== worker || worker.busy || !worker.isExpired()) return false;
@@ -2097,47 +2064,19 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
   input.signal?.throwIfAborted();
   const plan = launchPlan(input);
   const acquired = await acquireProcess(input, plan);
-  // A tool call means the next turn needs a new process: start it as soon as the model
-  // begins one. Only for processes the session keeps; one-shot ones have no next turn.
-  let standby: Promise<ClaudeProcess | undefined> | undefined;
-  const startStandby = () =>
-    (standby ??= ClaudeProcess.create({ ...input, signal: undefined }, plan).catch(() => undefined));
-  const onEvent = (event: AnthropicStreamEvent) => {
-    if (acquired.retained && event.type === "content_block_start" && event.content_block.type === "tool_use") {
-      void startStandby();
-    }
-    input.onEvent?.(event);
-  };
-  const dropStandby = () =>
-    void standby?.then((worker) => {
-      if (worker) closeInBackground(worker);
-    });
   try {
-    const output = await acquired.worker.run({ ...input, onEvent }, acquired.continuation);
-    const stable = acquired.worker.commit(input, output.message);
-    if (
-      stable &&
-      acquired.retained &&
-      acquired.sessionId &&
-      processCache.get(acquired.sessionId) === acquired.worker
-    ) {
-      dropStandby();
-      acquired.worker.busy = false;
-      armExpiry(acquired.sessionId, acquired.worker);
-    } else if (
-      !stable &&
-      acquired.retained &&
-      !input.signal?.aborted &&
-      processCache.get(acquired.sessionId!) === acquired.worker
-    ) {
-      handOver(acquired, startStandby(), input, output.message);
+    const output = await acquired.worker.run(input, acquired.continuation);
+    // A refused recovery attempt leaves an error of Claude Code's own in its history.
+    const { sessionId, worker } = acquired;
+    if (acquired.retained && output.relay.blockedRequests === 0 && processCache.get(sessionId!) === worker) {
+      worker.commit(input, output.message);
+      worker.busy = false;
+      armExpiry(sessionId!, worker);
     } else {
-      dropStandby();
       await discardProcess(acquired);
     }
     return output;
   } catch (error) {
-    dropStandby();
     await discardProcess(acquired);
     // A warm process can hold stale hidden state. If it failed before streaming
     // or reaching the API, nothing was shown or charged, so replay once on a fresh process.

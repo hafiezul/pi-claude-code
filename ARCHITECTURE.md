@@ -61,19 +61,21 @@ continuations reuse one. Branches, edits, configuration changes and errors fall
 back to a fresh process, which replays Pi's full conversation. At most two
 processes are retained, and no process is retained for more than five minutes.
 
-A process can't continue after a tool call: Claude Code has already recorded the
-inert MCP server's answer to it, while Pi will send the real result. The next
-turn therefore needs another process. For a session that keeps one, the
-extension starts it (the standby) as soon as the model begins the tool call.
-When the response ends, the standby takes the old process's place and gets the
-history replayed, up to and including the tool call (`handOver`, `prime`), so
-the tool's result usually finds a process that is ready. It is the process that
-turn would have started anyway, only earlier: same command, settings and frames.
-Its relay refuses every request until the turn begins, so it sends nothing to
-Anthropic while it waits. A session briefly has two processes while the model
-writes the call; after that the standby counts as one of the two retained
-processes, expires like them, and is discarded if the next request doesn't match
-its history or settings.
+A process also continues after a tool call. By then Claude Code has recorded the inert
+MCP server's or the hook's answer to the call. The next turn sends Pi's result under the
+same id; Claude Code keeps its own answer, and the relay puts Pi's result in its place, as
+it does for every user message. The relay also gives replayed calls the input Claude
+wrote, because a process fills in defaults in its own calls (`Edit` gets
+`replace_all: false`) and a fresh one doesn't. With 2.1.357 the requests are the same as
+from a fresh process, except that Claude Code's own reminders ("The user hasn't heard from
+you in a while", task tools) are there one request earlier, where Claude Code puts them.
+A fresh process adds some of them to history that was already sent.
+
+Two cases start a fresh process instead. Images in a tool result do, since a process that
+answered the call itself never sees them, so it can't size them or count them towards its
+media limits. So does a turn in which Claude Code tried a request of its own, whose refusal
+stays in its history. If a kept process sends a request that doesn't line up with Pi's
+history, the relay refuses it before anything goes upstream and a fresh process takes the turn.
 
 Claude Code is always started with a full model id (`modelRoute`), never an
 alias. What an alias means depends on Claude Code's version: with 2.1.354,
@@ -101,7 +103,7 @@ put in this very request: one hour for a conversation within the plan's limits,
 five minutes with an API key login, or what the user chose with Claude Code's
 environment variables (its settings files are never loaded: `--setting-sources ""`).
 Usage credits are the exception. Claude Code lowers the lifetime to five minutes once a
-response says they are in use, but a new process, which every tool call brings, starts
+response says they are in use, but a new process starts
 with an hour again (checked with 2.1.355). So `rememberBilling` keeps the last
 `isUsingOverage` (Claude Code reports only changes), and `requestRetention` sends five
 minutes while it is true, unless the user chose a lifetime. Like Claude Code itself, a

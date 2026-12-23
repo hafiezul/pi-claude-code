@@ -1,4 +1,4 @@
-/** The process prepared during a tool call for the turn that brings the tool's result. */
+/** The process that keeps running across a tool call. */
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import * as http from "node:http";
@@ -12,7 +12,7 @@ import { promisify } from "node:util";
 import { cachedClaudeProcessCount, closeClaudeProcesses, getClaudeStatus, runClaudeRequest } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 
-type LogEntry = { pid: number; event: "auth" | "start" | "frame" | "probe"; frame?: NativeFrame; status?: number };
+type LogEntry = { pid: number; event: "auth" | "start" | "frame"; frame?: NativeFrame };
 
 const user = (text: string): NativeFrame => ({ type: "user", message: { role: "user", content: [{ type: "text", text }] } });
 const past = (frame: NativeFrame): NativeFrame => ({ ...frame, shouldQuery: false });
@@ -42,8 +42,10 @@ function alive(pid: number): boolean {
 /**
  * A fake Claude Code that sends its request through the relay, as the real one does, and
  * logs what it was given. The fake upstream answers a prompt containing "tool" with a tool
- * call, and one containing "hang" with a tool call it never finishes. With PROBE set, the
- * fake also sends a request while history is replayed into it, which the relay must refuse.
+ * call, and one containing "hang" with a tool call it never finishes. Like the real one, the
+ * fake answers its own tool calls, fills in a default in their input, and keeps its answer
+ * when a second one with the same id arrives. With LOSE set, its history no longer lines up
+ * with Pi's after a tool call.
  */
 async function setup(t: TestContext) {
   const upstreamBodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
@@ -73,7 +75,7 @@ async function setup(t: TestContext) {
   });
   await new Promise<void>((done) => upstream.listen(0, "127.0.0.1", done));
 
-  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-standby-")));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-reuse-")));
   const logPath = join(root, "log.jsonl");
   await writeFile(logPath, "");
   const executable = join(root, "fake-claude.mjs");
@@ -95,17 +97,26 @@ const history = [];
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const { uuid, ...frame } = JSON.parse(line);
   if (frame.type !== "user" && frame.type !== "assistant") continue;
-  history.push(frame.message);
   log({ event: "frame", frame });
-  if (frame.type === "assistant") continue;
+  const { role, content } = frame.message;
+  const last = history.at(-1);
+  if (role === "user" && last?.role === "user") {
+    const answered = new Set(last.content.map((block) => block.tool_use_id));
+    last.content.push(...content.filter((block) => block.type !== "tool_result" || !answered.has(block.tool_use_id)));
+  } else history.push({ role, content: [...content] });
+  if (role === "assistant") continue;
   if (frame.shouldQuery === false) {
-    if (process.env.PROBE) log({ event: "probe", status: (await post(history)).status });
     console.log(JSON.stringify({ type: "result", num_turns: 0 }));
     continue;
   }
-  const body = await (await post(history.map(({ role, content }) => ({ role, content })))).text();
+  const body = await (await post(history)).text();
   const tool = body.includes('"tool_use"');
-  history.push({ role: "assistant", content: [] });
+  if (tool) {
+    history.push({ role: "assistant", content: [{ type: "tool_use", id: "toolu_1", name: "mcp__pi__echo", input: { added: false, value: "x" } }] });
+    const answer = { type: "tool_result", tool_use_id: "toolu_1", content: "inert", is_error: true };
+    history.push({ role: "user", content: [answer] });
+    if (process.env.LOSE) history.push({ role: "assistant", content: [] });
+  } else history.push({ role: "assistant", content: [{ type: "text", text: "done" }] });
   console.log(JSON.stringify({ type: "result", subtype: tool ? "error_max_turns" : "success", is_error: tool, user_message_uuids: [uuid] }));
 }
 `,
@@ -142,58 +153,63 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   return { ask, env, framesOf, log, root, started, upstreamBodies, upstreamUrl };
 }
 
-test("a tool result goes to a process that already holds the conversation", async (t) => {
-  const { ask, env, framesOf, log, started, upstreamBodies } = await setup(t);
-  env.PROBE = "1";
+const called = (content: unknown[]) => [past(user("use the tool")), assistant(content)];
+
+test("a tool result goes to the process that made the call", async (t) => {
+  const { ask, framesOf, started, upstreamBodies } = await setup(t);
   const call = await ask([user("use the tool")]);
   assert.equal(call.message.stop_reason, "tool_use");
-
-  // Before the result exists: the old process is gone and the next one has the history.
-  await until(async () => (await started()).length === 2, "the standby has started");
-  const [first, second] = (await started()) as [number, number];
-  await until(async () => (await framesOf(second)).length === 2, "the history is replayed");
-  await until(() => !alive(first), "the old process has exited");
   assert.equal(cachedClaudeProcessCount(), 1);
-  assert.deepEqual(await framesOf(second), [past(user("use the tool")), assistant(call.message.content)]);
 
-  // It can't reach Anthropic while it waits.
-  await until(async () => (await log()).some((entry) => entry.event === "probe"), "the standby tried a request");
-  assert.deepEqual((await log()).flatMap((entry) => (entry.event === "probe" ? [entry.status] : [])), [400]);
-  assert.equal(upstreamBodies.length, 1);
-
-  const history = [past(user("use the tool")), assistant(call.message.content)];
+  const history = called(call.message.content);
   const after = await ask([...history, toolResult("x")]);
   assert.equal(after.message.stop_reason, "end_turn");
-  assert.equal((await started()).length, 2, "the prepared process ran the turn");
-  assert.deepEqual((await framesOf(second)).at(-1), toolResult("x"));
+  const [pid, ...others] = await started();
+  assert.deepEqual(others, [], "no other process was started");
+  assert.deepEqual(await framesOf(pid!), [user("use the tool"), toolResult("x")], "nothing was replayed");
+  // Claude gets Pi's result and its own input, not what the process recorded for them.
   assert.deepEqual(upstreamBodies[1]!.messages, [...history, toolResult("x")].map((frame) => frame.message));
 
-  // From here it is an ordinary warm process.
   await ask([...history, past(toolResult("x")), assistant(after.message.content), user("thanks")]);
-  assert.equal((await started()).length, 2);
+  assert.equal((await started()).length, 1);
   assert.equal(upstreamBodies.length, 3);
 });
 
-test("a prepared process is dropped when the history changed during the tool call", async (t) => {
+test("a changed history, a changed model or an image result gets a fresh process", async (t) => {
   const { ask, framesOf, started, upstreamBodies } = await setup(t);
-  await ask([user("use the tool")]);
-  await until(async () => (await started()).length === 2, "the standby has started");
-  await ask([user("something else")]);
-  const [, standby, fresh] = (await started()) as [number, number, number];
-  assert.ok(fresh, "a fresh process ran the turn");
-  assert.deepEqual(await framesOf(fresh), [user("something else")]);
-  assert.deepEqual(upstreamBodies[1]!.messages, [user("something else").message]);
-  await until(() => !alive(standby), "the standby has exited");
-  assert.equal(cachedClaudeProcessCount(), 1);
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } };
+  const withImage = toolResult("x");
+  (withImage.message.content[0] as { content: unknown }).content = [image];
+  const cases: Array<[string, (content: unknown[]) => NativeFrame[], { model?: string }]> = [
+    ["history", () => [user("something else")], {}],
+    ["model", (content) => [...called(content), toolResult("x")], { model: "claude-opus-5-5" }],
+    ["image", (content) => [...called(content), withImage], {}],
+  ];
+  for (const [sessionId, next, options] of cases) {
+    const before = (await started()).length;
+    const call = await ask([user("use the tool")], { sessionId });
+    const frames = next(call.message.content);
+    await ask(frames, { sessionId, ...options });
+    const [old, fresh, ...others] = (await started()).slice(before) as [number, number];
+    assert.ok(fresh, `a fresh process ran the turn (${sessionId})`);
+    assert.deepEqual(others, []);
+    assert.deepEqual(await framesOf(fresh), frames);
+    assert.deepEqual(upstreamBodies.at(-1)!.messages, frames.map((frame) => frame.message));
+    await until(() => !alive(old), "the old process has exited");
+    await closeClaudeProcesses(sessionId);
+  }
 });
 
-test("a prepared process is dropped when the model changed during the tool call", async (t) => {
-  const { ask, started } = await setup(t);
-  const call = await ask([user("use the tool")], { model: "claude-opus-5-6" });
-  const next = [past(user("use the tool")), assistant(call.message.content), toolResult("x")];
-  await until(async () => (await started()).length === 2, "the standby has started");
-  await ask(next, { model: "claude-opus-5-5" });
-  assert.equal((await started()).length, 3);
+test("a kept process whose history doesn't line up is replaced before anything is sent", async (t) => {
+  const { ask, env, started, upstreamBodies } = await setup(t);
+  env.LOSE = "1";
+  const call = await ask([user("use the tool")]);
+  const frames = [...called(call.message.content), toolResult("x")];
+  const after = await ask(frames);
+  assert.equal(after.message.stop_reason, "end_turn");
+  assert.equal((await started()).length, 2);
+  assert.equal(upstreamBodies.length, 2, "the failed attempt never reached the upstream");
+  assert.deepEqual(upstreamBodies[1]!.messages, frames.map((frame) => frame.message));
 });
 
 test("exiting leaves no process folder behind", async (t) => {
@@ -235,19 +251,19 @@ void (async () => {
 });
 
 test("an aborted tool call leaves no process behind", async (t) => {
-  const { ask, started } = await setup(t);
+  const { ask, started, upstreamBodies } = await setup(t);
   const controller = new AbortController();
   const turn = ask([user("hang")], { signal: controller.signal });
   turn.catch(() => undefined);
-  await until(async () => (await started()).length === 2, "the standby has started");
+  await until(async () => upstreamBodies.length === 1, "the model has begun the call");
   controller.abort();
   await assert.rejects(turn);
   const pids = await started();
-  await until(() => pids.every((pid) => !alive(pid)), "both processes have exited");
+  await until(() => pids.every((pid) => !alive(pid)), "the process has exited");
   assert.equal(cachedClaudeProcessCount(), 0);
 });
 
-test("closing the session right after a tool call also closes the prepared process", async (t) => {
+test("closing the session right after a tool call closes its process", async (t) => {
   const { ask, started } = await setup(t);
   for (const when of ["during", "after"]) {
     const sessionId = `closed-${when}`;
@@ -261,7 +277,7 @@ test("closing the session right after a tool call also closes the prepared proce
   }
 });
 
-test("a request without a session prepares nothing", async (t) => {
+test("a request without a session keeps nothing", async (t) => {
   const { ask, started } = await setup(t);
   await ask([user("use the tool")], { sessionId: undefined });
   await new Promise((done) => setTimeout(done, 200));
