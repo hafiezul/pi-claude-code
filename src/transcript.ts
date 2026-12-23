@@ -125,12 +125,26 @@ export function prepareMessages(messages: Message[], model: Model<any>): Message
       const id = toolCallIds.get(message.toolCallId);
       return id && id !== message.toolCallId ? { ...message, toolCallId: id } : message;
     }
-    if (
-      message.role !== "assistant" ||
-      (message.provider === model.provider && message.api === model.api && message.model === model.id)
-    ) {
-      return message;
-    }
+    if (message.role !== "assistant") return message;
+    toolCallIds.clear();
+    if (message.provider === model.provider && message.api === model.api && message.model === model.id) return message;
+    // Reserve original IDs first so a normalized call cannot take a later
+    // sibling's valid ID. Result order need not match call order.
+    const used = new Set(message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : [])));
+    let suffix = 0;
+    const distinctToolUseId = (raw: string): string => {
+      const mapped = toolCallIds.get(raw);
+      if (mapped !== undefined) return mapped;
+      const base = nativeToolUseId(raw);
+      let id = base;
+      while (id !== raw && used.has(id)) {
+        const tail = `_${++suffix}`;
+        id = base.slice(0, 64 - tail.length) + tail;
+      }
+      used.add(id);
+      toolCallIds.set(raw, id);
+      return id;
+    };
     return {
       ...message,
       diagnostics: message.diagnostics?.filter((item) => item.type !== NATIVE_REPLAY_DIAGNOSTIC),
@@ -139,8 +153,7 @@ export function prepareMessages(messages: Message[], model: Model<any>): Message
         // for their own model, and replaying it as text reads as visible reply.
         if (block.type === "thinking" || isAdvisorStatus(block)) return [];
         if (block.type === "text") return [{ type: "text", text: block.text }];
-        const id = nativeToolUseId(block.id);
-        toolCallIds.set(block.id, id);
+        const id = distinctToolUseId(block.id);
         const { thoughtSignature, ...toolCall } = block;
         return [{ ...toolCall, id }];
       }),
