@@ -8,7 +8,11 @@ import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
 import { JsonProgress, streamClaudeCode } from "../src/stream.ts";
 import { queueCommand, queuedCommandCall } from "../src/command-reply.ts";
 
-test("hands Pi a tool call for a tool it never declared", async () => {
+const longName = "mcp__cloudflare_builds__workers_builds_get_build_logs";
+for (const [label, declaredName, expectedName, discover] of [
+  ["hands Pi a tool call for a tool it never declared", "mcp__datadog__aggregate_rum_events", "aggregate_rum_events", false],
+  ["maps a tool whose name is too long for Claude Code back to its Pi name", longName, longName, true],
+] as const) test(label, async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-claude-code-stream-"));
   const executable = join(root, "fake-claude.mjs");
   await writeFile(
@@ -19,6 +23,21 @@ if (process.argv.includes("auth") && process.argv.includes("status")) {
   console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
   process.exit(0);
 }
+${discover ? `
+const { execFileSync } = await import("node:child_process");
+const { readFileSync } = await import("node:fs");
+const option = (name) => process.argv[process.argv.indexOf(name) + 1];
+const { pi } = JSON.parse(option("--mcp-config")).mcpServers;
+const listing = execFileSync(pi.command, pi.args, {
+  input: JSON.stringify({jsonrpc:"2.0", id:1, method:"tools/list"}) + "\\n",
+  encoding: "utf8", env: {...process.env, ...pi.env},
+});
+const wireName = "mcp__pi__" + JSON.parse(listing).result.tools[0].name;
+const settings = JSON.parse(readFileSync(option("--settings"), "utf8"));
+if (!JSON.parse(settings.env.CLAUDE_CODE_EXTRA_BODY).tools.some(t => t.name === wireName)) {
+  throw new Error("Discovered tool is absent from native declarations: " + wireName);
+}
+` : 'const wireName = "mcp__pi__aggregate_rum_events";'}
 const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
 for await (const line of input) {
   const frame = JSON.parse(line);
@@ -28,10 +47,10 @@ for await (const line of input) {
   }
   if (frame.type !== "user") continue;
   const usage = {input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0};
-  const content = [{type: "tool_use", id: "tool_fake", name: "mcp__pi__aggregate_rum_events", input: {query: "*"}}];
+  const content = [{type: "tool_use", id: "tool_fake", name: wireName, input: {query: "*"}}];
   const events = [
     {type: "message_start", message: {id: "m_fake", role: "assistant", content: [], usage}},
-    {type: "content_block_start", index: 0, content_block: {type: "tool_use", id: "tool_fake", name: "mcp__pi__aggregate_rum_events", input: {}}},
+    {type: "content_block_start", index: 0, content_block: {type: "tool_use", id: "tool_fake", name: wireName, input: {}}},
     {type: "content_block_delta", index: 0, delta: {type: "input_json_delta", partial_json: '{"query":"*"}'}},
     {type: "content_block_stop", index: 0},
     {type: "message_delta", delta: {stop_reason: "tool_use"}, usage},
@@ -52,8 +71,15 @@ for await (const line of input) {
       model,
       {
         systemPrompt: "system",
-        messages: [{ role: "user", content: [{ type: "text", text: "count errors" }], timestamp: 0 }],
-        tools: [{ name: "mcp__datadog__aggregate_rum_events", description: "Aggregate RUM", parameters: { type: "object" } }],
+        messages: [
+          {
+            role: "system",
+            content: "system",
+            toolsAdded: [{ name: declaredName, description: "Probe", parameters: { type: "object" } }],
+            timestamp: 0,
+          },
+          { role: "user", content: [{ type: "text", text: "count errors" }], timestamp: 1 },
+        ],
       } as never,
       { env: { PI_CLAUDE_CODE_COMMAND: executable }, timeoutMs: 5_000, cacheRetention: "none" } as never,
     );
@@ -61,7 +87,7 @@ for await (const line of input) {
     assert.equal(message.stopReason, "toolUse", message.errorMessage);
     assert.deepEqual(
       message.content.map((block) => (block.type === "toolCall" ? [block.name, block.arguments] : block.type)),
-      [["aggregate_rum_events", { query: "*" }]],
+      [[expectedName, { query: "*" }]],
     );
   } finally {
     await closeClaudeProcesses();

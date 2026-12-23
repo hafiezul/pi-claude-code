@@ -168,11 +168,16 @@ function comparableContent(content: AssistantMessage["content"]): unknown[] {
 // Claude can name a tool that Pi never declared. Pi's agent loop answers that
 // with a "not found" tool result the model can recover from, so the name passes
 // through rather than failing the turn.
-function piToolName(nativeName: string): string {
-  return nativeName.startsWith(TOOL_PREFIX) ? nativeName.slice(TOOL_PREFIX.length) : nativeName;
+function piToolName(nativeName: string, piNames: ReadonlyMap<string, string>): string {
+  if (!nativeName.startsWith(TOOL_PREFIX)) return nativeName;
+  const wireName = nativeName.slice(TOOL_PREFIX.length);
+  return piNames.get(wireName) ?? wireName;
 }
 
-function nativeContent(content: NativeContentBlock[]): AssistantMessage["content"] {
+function nativeContent(
+  content: NativeContentBlock[],
+  piNames: ReadonlyMap<string, string>,
+): AssistantMessage["content"] {
   const converted: AssistantMessage["content"] = [];
   for (const block of content) {
     if (block.type === "text") {
@@ -191,7 +196,8 @@ function nativeContent(content: NativeContentBlock[]): AssistantMessage["content
         redacted: true,
       });
     } else if (block.type === "tool_use") {
-      converted.push({ type: "toolCall", id: block.id, name: piToolName(block.name), arguments: block.input as never });
+      const name = piToolName(block.name, piNames);
+      converted.push({ type: "toolCall", id: block.id, name, arguments: block.input as never });
     }
   }
   return converted;
@@ -206,6 +212,7 @@ class EventTranslator {
     private readonly model: Model<any>,
     private readonly output: AssistantMessage,
     private readonly stream: AssistantMessageEventStream,
+    private readonly piNames: ReadonlyMap<string, string>,
   ) {}
 
   event(event: AnthropicStreamEvent): void {
@@ -241,7 +248,7 @@ class EventTranslator {
     usage: NativeUsage,
     initialSystemMessages?: unknown[],
   ): void {
-    const authoritative = nativeContent(message.content);
+    const authoritative = nativeContent(message.content, this.piNames);
     if (!this.sawContentEvent) {
       this.emitComplete(authoritative);
     } else if (JSON.stringify(comparableContent(this.output.content)) !== JSON.stringify(comparableContent(authoritative))) {
@@ -288,7 +295,7 @@ class EventTranslator {
       this.output.content.push({
         type: "toolCall",
         id: native.id,
-        name: piToolName(native.name),
+        name: piToolName(native.name, this.piNames),
         arguments: (native.input ?? {}) as ToolCall["arguments"],
         nativeIndex,
         partialJson: "",
@@ -486,7 +493,7 @@ export function streamClaudeCode(
         ...(effortPlan ? [EFFORT_MESSAGES_BETA, THINKING_BINDING_BETA] : []),
         ...(fastMode ? [FAST_MODE_BETA] : []),
       ];
-      const translator = new EventTranslator(model, output, stream);
+      const translator = new EventTranslator(model, output, stream, preparedTools.piNames);
 
       stream.push({ type: "start", partial: output });
       const response = await runClaudeRequest({
