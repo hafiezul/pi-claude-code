@@ -723,13 +723,22 @@ function applyWorkerFlags(env: Record<string, string>, purpose: "request" | "dis
   }
 }
 
-/** Writes a frame stamped with a fresh uuid, which Claude Code echoes back on that frame's result. */
+/**
+ * Writes a frame stamped with a fresh uuid, which Claude Code echoes back on that frame's result.
+ * Claude Code would run a prompt like "/clear" itself instead of sending it. A space ahead
+ * prevents that, and never gets to Claude: the relay puts Pi's own text in its place.
+ */
 async function writeFrame(child: ChildProcess, frame: NativeFrame): Promise<string> {
   if (!child.stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
   const uuid = randomUUID();
   const { stdin } = child;
+  const content = frame.message.content.map((block) =>
+    frame.type === "user" && isRecord(block) && block.type === "text" && String(block.text).startsWith("/")
+      ? { ...block, text: ` ${block.text}` }
+      : block,
+  );
   await new Promise<void>((resolve, reject) => {
-    stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`, (error) => (error ? reject(error) : resolve()));
+    stdin.write(`${JSON.stringify({ ...frame, message: { ...frame.message, content }, uuid })}\n`, (error) => (error ? reject(error) : resolve()));
   });
   return uuid;
 }

@@ -293,6 +293,17 @@ test("aborting while Claude Code hasn't read its input doesn't end Pi", async (t
   assert.deepEqual(errors, []);
 });
 
+test("a prompt that names one of Claude Code's commands goes to Claude", async (t) => {
+  const { ask, framesOf, started, upstreamBodies } = await setup(t);
+  const frames = [...called((await ask([user("use the tool")])).message.content), toolResult("x")];
+  frames.at(-1)!.message.content.push({ type: "text", text: "/clear" });
+  await ask(frames);
+  // Claude Code runs a command only when the text starts with it.
+  const [pid] = await started();
+  assert.deepEqual((await framesOf(pid!)).at(-1)!.message.content.at(-1), { type: "text", text: " /clear" });
+  assert.deepEqual(upstreamBodies[1]!.messages.at(-1), frames.at(-1)!.message);
+});
+
 test("many large messages leave no listeners behind", async (t) => {
   const { ask } = await setup(t);
   const warnings: Error[] = [];
