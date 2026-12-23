@@ -82,6 +82,19 @@ stays in its history, or whose tool call didn't end the usual way. If a kept pro
 request that doesn't line up with Pi's history, the relay refuses it before anything goes
 upstream and a fresh process takes the turn.
 
+Starting a process and replaying the history after every tool call cost more the longer the
+session was. Per tool call, against dfc7680 (`bench/scale.ts`, results of 3,000 characters,
+medians of three interleaved runs, Claude Code 2.1.357):
+
+| Tool calls so far | CPU of `claude` | CPU in Pi's process | Wait for the request |
+| - | - | - | - |
+| 50 | 409 → 19 ms | 21 → 11 ms | 21 → 12 ms |
+| 500 | 956 → 28 ms | 105 → 52 ms | 282 → 38 ms |
+
+Peak memory of the processes at 500 calls falls from 491 to 262 MB. Real sessions on Opus 5.6
+with thinking, edits, parallel calls and a restart of Pi read from the cache all that the
+previous request had left there, on every request.
+
 Claude Code is always started with a full model id (`modelRoute`), never an
 alias. What an alias means depends on Claude Code's version: with 2.1.354,
 `opus` became Opus 5.6. `default` also depends on its feature flags, which are
