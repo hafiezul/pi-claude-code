@@ -41,6 +41,7 @@ import {
   replaceAll,
   resolveToolPath,
 } from "../src/claude-tools/tools.ts";
+import { bindToolRuntime } from "../src/claude-tools/state.ts";
 import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
 import { streamClaudeCode } from "../src/stream.ts";
 import { buildExtraBody, prepareFrames } from "../src/transcript.ts";
@@ -260,8 +261,11 @@ test("runs Read, Edit and Bash with Claude Code's parameters", async (t) => {
     assert.match(text(result), /hi/u);
   }
   if (process.platform !== "win32") {
+    // Wait for its notice: a late one would reach the Pi of a later test.
+    const finished = new Promise<void>((done) => bindToolRuntime({ sendMessage: () => done(), appendEntry() {} } as never));
     const bg = await claudeBashTool.execute("7", { command: "printf bg", run_in_background: true }, undefined, undefined, ctx);
     assert.match(text(bg), /Command running in background with ID:/u);
+    await finished;
   }
 });
 
