@@ -126,6 +126,8 @@ export interface ClaudeSessionState {
   readFiles: Map<string, ReadFileRecord>;
   primaryCwd?: string;
   shellCwd?: string;
+  /** When Claude was last told that a command was slow. */
+  slowCommandToldAt?: number;
   worktree?: WorktreeSession;
   tasks: Map<string, TaskItem>;
   nextTaskId: number;

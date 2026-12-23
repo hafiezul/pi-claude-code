@@ -555,6 +555,19 @@ output after all, over more turns. With the note, what it prints is mostly what 
 review runs each on Opus 5.5, which doesn't get the note, went the same way (174k → 261k).
 Other sizes and sessions of hundreds of turns were not measured.
 
+### Slow commands
+
+Opus 5.6 runs long commands more often than earlier models. In three weeks of real sessions,
+Bash commands and scripts of 15 seconds or more took 51% of its active time, against 10% with
+Opus 5.5. Anthropic has [a reminder for this](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-opus-5-6#slow-commands),
+which cut the average time of its test tasks by about 15% at similar quality and slightly
+higher cost. Claude Code 2.1.357 sends it on Opus 5.6 only, after a command of 15 seconds or
+more and at most once a minute (checked against a local server with 5, 13, 15, 17 and 22
+seconds, and with Opus 5.5, Sonnet 5.6 and Haiku 5.5). Here the `Bash` tool does the same
+(`remindOfSlowCommand`), as a steering message: it goes out with the tool result, so it costs
+no request, and the process and the cached conversation are kept. In those sessions it would
+have been sent 333 times, for 0.4% of the cost at API prices. The time saved here was not measured.
+
 ### Compaction window
 
 Claude Code compacts current 1M models near 400K tokens. Its workers can't do that here,

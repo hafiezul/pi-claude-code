@@ -26,6 +26,7 @@ import {
   updateSessionOptions,
 } from "../src/claude-session-options.ts";
 import { resolveAgentModel, writeForkedSessionFile } from "../src/claude-tools/agents.ts";
+import { remindOfSlowCommand } from "../src/claude-tools/core.ts";
 import { bindToolRuntime, disposeSessionState } from "../src/claude-tools/state.ts";
 import claudeCodeExtension from "../src/index.ts";
 import { PROVIDER_ID, supportsFastMode } from "../src/model-catalog.ts";
@@ -429,6 +430,27 @@ test("only Claude 5.6 on this provider is told to keep tool output small, unless
   assert.equal(await section("claude-opus-5-6", "example-gateway"), undefined);
   process.env[LEAN_OUTPUT_ENV] = "0";
   assert.equal(await section("claude-opus-5-6"), undefined);
+});
+
+test("Opus 5.6 is told once a minute that a command was slow, as in Claude Code", (t) => {
+  const fake = makeFakePi();
+  bindToolRuntime(fake.pi);
+  const remind = (id: string, startedAt: number, now: number, provider = PROVIDER_ID) => {
+    const ctx = { cwd: process.cwd(), model: { provider, id }, sessionManager: { getSessionId: () => `slow-${provider}-${id}` } } as any;
+    t.after(() => disposeSessionState(ctx));
+    const before = fake.sent.length;
+    remindOfSlowCommand(ctx, startedAt, now);
+    return fake.sent.length - before;
+  };
+  assert.equal(remind("claude-opus-5-6", 0, 14_999), 0);
+  assert.equal(remind("claude-opus-5-6", 0, 15_000), 1);
+  assert.equal(remind("claude-opus-5-6", 40_000, 74_999), 0, "within a minute of the last one");
+  assert.equal(remind("claude-opus-5-6", 50_000, 75_000), 1);
+  assert.equal(remind("claude-opus-5-5", 0, 60_000), 0);
+  assert.equal(remind("claude-sonnet-5-6", 0, 60_000), 0);
+  assert.equal(remind("claude-opus-5-6", 0, 60_000, "example-gateway"), 0);
+  assert.equal(fake.sent[0]!.options.deliverAs, "steer");
+  assert.match(fake.sent[0]!.message.content, /^<system-reminder>\nOne of your commands was slow\./u);
 });
 
 // ---------------------------------------------------------------- 4. True context-forking (SessionManager.open verified!)

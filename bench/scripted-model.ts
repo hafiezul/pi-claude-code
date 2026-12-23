@@ -47,7 +47,7 @@ export const blockText = (content: any): string =>
         .filter(Boolean)
         .join("\n");
 
-const HARNESS_EVENTS = /Ultracode is on: [\s\S]*?trivial turns\.|Ultracode is off — [^\n]*?applies again\.|Plan mode is active\.[\s\S]*?(?=\n\nWhile auto mode|$(?![\s\S]))|## Exited Plan Mode[\s\S]*?reference it\.|\[Truncated: PARTIAL view[\s\S]*?in the file\.\]|\[SYSTEM NOTIFICATION[\s\S]*?<\/task-notification>|The coordinator sent a message[\s\S]*?current task\./gu;
+const HARNESS_EVENTS = /One of your commands was slow\.[^\n]*?asked you to\.|Ultracode is on: [\s\S]*?trivial turns\.|Ultracode is off — [^\n]*?applies again\.|Plan mode is active\.[\s\S]*?(?=\n\nWhile auto mode|$(?![\s\S]))|## Exited Plan Mode[\s\S]*?reference it\.|\[Truncated: PARTIAL view[\s\S]*?in the file\.\]|\[SYSTEM NOTIFICATION[\s\S]*?<\/task-notification>|The coordinator sent a message[\s\S]*?current task\./gu;
 
 /** What Claude Code tells every session about itself, which Pi puts in its own words. */
 const SESSION_CONTEXT = /^(?:As you answer|Attribution for|# Environment|The user's message|You are powered|The following skills|Available agent types|Today's date)/u;

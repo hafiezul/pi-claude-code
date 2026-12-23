@@ -21,6 +21,7 @@ const MODEL = "claude-opus-5-5";
 const TIMEOUT_MS = 120_000;
 
 interface Scenario extends Script {
+  model?: string;
   prompt?: string;
   env?: Record<string, string>;
   /** Claude Code settings, given to both. */
@@ -52,7 +53,10 @@ const workflows = (bodies: Record<string, string>): Record<string, Scenario> =>
     ]),
   );
 
+const slowCommand = call("Bash", { command: "python3 -c 'import time; time.sleep(16)'" });
+
 const SCENARIOS: Record<string, Scenario> = {
+  "slow commands": { model: "claude-opus-5-6", answer: main(slowCommand, slowCommand, call("Bash", { command: "echo 1" })) },
   "background agent outlives the turn": {
     answer: async (asked) => (asked.prompt.startsWith("SUB") ? (await sleep(2_500), say("sub report\nline 2")) : main(agent())(asked)),
   },
@@ -446,7 +450,7 @@ const claude = (scenario: Scenario) =>
     (cwd, port) => ({
       command: "claude",
       args: [
-        ...["-p", "--model", MODEL, "--setting-sources", scenario.settings ? "local,project" : "", "--strict-mcp-config", "--no-session-persistence"],
+        ...["-p", "--model", scenario.model ?? MODEL, "--setting-sources", scenario.settings ? "local,project" : "", "--strict-mcp-config", "--no-session-persistence"],
         ...["--settings", JSON.stringify({ permissions: { allow: ["Agent", "Bash", "Read", "Edit", "Write", "Skill", "SendMessage", "TaskStop", "NotebookEdit", "Monitor", "Workflow", "EnterWorktree", "ExitWorktree", "CronCreate", "PushNotification", "WebFetch"] }, ...scenario.settings })],
         ...(scenario.claudeArgs ?? []),
         scenario.prompt ?? "MAIN go",
@@ -466,7 +470,7 @@ const pi = (scenario: Scenario) =>
     scenario,
     (cwd, port) => ({
       command: "pi",
-      args: ["-p", "--approve", "--no-mcp", "--no-session", "--model", `claude-code/${MODEL}`, "--thinking", "medium", scenario.prompt ?? "MAIN go"],
+      args: ["-p", "--approve", "--no-mcp", "--no-session", "--model", `claude-code/${scenario.model ?? MODEL}`, "--thinking", "medium", scenario.prompt ?? "MAIN go"],
       cwd,
       env: {
         ...process.env,

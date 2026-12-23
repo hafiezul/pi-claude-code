@@ -192,6 +192,8 @@ fails, the turn still runs, with Claude Code's own tool list.
   (`PI_CLAUDE_CODE_LEAN_OUTPUT=0` leaves it out). In a small test (see
   [Architecture](ARCHITECTURE.md#smaller-tool-output)) Opus 5.6 processed about
   a third fewer tokens on short tasks with the same results; long sessions gain less.
+- **Slow commands.** On Opus 5.6, Claude is told when a command took 15 seconds or
+  more, at most once a minute, and asked to make slow ones finish sooner, as Claude Code does.
 - **Compaction near 400K tokens.** Every request reads the whole conversation again,
   so long sessions cost the most near their end. Claude Code therefore
   [compacts near 400K tokens](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model)
