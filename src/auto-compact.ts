@@ -23,7 +23,7 @@ type Window = number | "auto";
 type SizedModel = Pick<ClaudeCodeModel, "id" | "baseUrl" | "contextWindow">;
 
 /** A token count as Claude Code reads it: `200000`, `200k` or `1M`. */
-function tokenCount(value: string): number | undefined {
+export function tokenCount(value: string): number | undefined {
   const [, digits, unit] = /^(\d+(?:\.\d+)?)([km]?)$/iu.exec(value.trim()) ?? [];
   const tokens = Math.round(Number(digits) * ({ k: 1_000, m: 1_000_000 }[unit?.toLowerCase() ?? ""] ?? 1));
   return tokens > 0 ? tokens : undefined;
@@ -43,7 +43,7 @@ const formatTokens = (tokens: number): string => (tokens >= 1_000_000 ? `${token
 const settingsKey = (id: string): string => id.toLowerCase().replace(/\[1m\]$/u, "").replace(/-\d{8}$/u, "");
 
 /** What Claude Code's settings files hold, the one that wins first. */
-function readSettings(cwd: string): Array<Record<string, unknown>> {
+export function readSettings(cwd: string): Array<Record<string, unknown>> {
   return [join(dirname(managedPolicyPath()), "managed-settings.json"), ...claudeSettingsFiles(cwd)].map(readClaudeSettings);
 }
 

@@ -11,7 +11,7 @@ import "./upstream.mjs";
 // Pi's and Claude Code's cache settings likewise change the cache markers the relay sends, and
 // Claude Code's auto-compact window the models' context windows.
 for (const name of Object.keys(process.env)) {
-  if (name.startsWith("PI_CLAUDE_CODE_") || name === "PI_CACHE_RETENTION" || name === "CLAUDE_CODE_AUTO_COMPACT_WINDOW" || /^CLAUDE_CODE_.*PROMPT_CACHE|_PROMPT_CACHING_/u.test(name)) {
+  if (name.startsWith("PI_CLAUDE_CODE_") || name === "PI_CACHE_RETENTION" || name === "CLAUDE_CODE_AUTO_COMPACT_WINDOW" || name === "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS" || /^CLAUDE_CODE_.*PROMPT_CACHE|_PROMPT_CACHING_/u.test(name)) {
     delete process.env[name];
   }
 }

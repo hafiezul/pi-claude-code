@@ -9,7 +9,7 @@ import {
   type SessionBeforeCompactEvent,
   type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { realContextWindow } from "./auto-compact.ts";
+import { readSettings, realContextWindow, tokenCount } from "./auto-compact.ts";
 import { PROMPT_CACHE } from "./cache-retention.ts";
 import { debugLog } from "./debug-log.ts";
 import { settingOn } from "./env.ts";
@@ -32,6 +32,10 @@ const EXPIRY_MARGIN_MS = 60_000;
 /** What the instructions, Claude's thinking and the summary need of the model's window. */
 const ROOM_FOR_SUMMARY = 12_000;
 const QUOTE_CHARS = 200;
+/** Claude Code summarizes a conversation of this size after 54 minutes without a request. */
+const IDLE_MS = 54 * 60_000;
+const IDLE_MIN_TOKENS = 200_000;
+export const IDLE_MIN_TOKENS_ENV = "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS";
 /** Rather high for Claude, so that Pi's prompt counts as smaller than it is. */
 const CHARS_PER_TOKEN = 3;
 
@@ -132,20 +136,28 @@ function piIsCheaper({ messagesToSummarize, turnPrefixMessages, tokensBefore }: 
   return (prompt.length / CHARS_PER_TOKEN) * cost.cacheWrite < tokensBefore * cost.cacheRead;
 }
 
+const PI_IS_CHEAPER = "there is little to summarize";
+const lifetimeMs = ({ options }: LastRequest): number => (options.cacheRetention === "long" ? PROMPT_CACHE.long : PROMPT_CACHE.short) * 1_000;
+
+/** Why the last request can't be read from the cache any more, or undefined when it can. */
+function whyNotReadable(model: ExtensionContext["model"], last: LastRequest, now: number): string | undefined {
+  if (model?.provider !== last.model.provider || model.id !== last.model.id) return "the model changed";
+  const { cacheRead, cacheWrite } = last.answer.usage;
+  if (cacheRead + cacheWrite === 0) return "the last request wasn't cached";
+  return now - last.cachedAt > lifetimeMs(last) - EXPIRY_MARGIN_MS ? "the cache has probably expired" : undefined;
+}
+
 /** Why Pi should summarize itself, or undefined when the cache can be read. */
 export function whyNotCached(event: SessionBeforeCompactEvent, model: ExtensionContext["model"], last: LastRequest | undefined, now = Date.now()): string | undefined {
   // The request that overflowed is the one that would be repeated.
   if (event.reason === "overflow") return "the conversation is too long";
   if (!last) return "no request of this session to repeat";
-  if (model?.provider !== last.model.provider || model.id !== last.model.id) return "the model changed";
-  const { cacheRead, cacheWrite } = last.answer.usage;
-  if (cacheRead + cacheWrite === 0) return "the last request wasn't cached";
-  if (event.preparation.tokensBefore + ROOM_FOR_SUMMARY > realContextWindow(last.model)) return "no room for a summary";
   // Without the entry, all of the conversation would be written to the cache again, for up to
   // twice the input price and to be read by nothing. Pi's own prompt is far shorter.
-  const lifetime = (last.options.cacheRetention === "long" ? PROMPT_CACHE.long : PROMPT_CACHE.short) * 1_000;
-  if (now - last.cachedAt > lifetime - EXPIRY_MARGIN_MS) return "the cache has probably expired";
-  if (piIsCheaper(event.preparation, last.model)) return "there is little to summarize";
+  const unreadable = whyNotReadable(model, last, now);
+  if (unreadable) return unreadable;
+  if (event.preparation.tokensBefore + ROOM_FOR_SUMMARY > realContextWindow(last.model)) return "no room for a summary";
+  if (piIsCheaper(event.preparation, last.model)) return PI_IS_CHEAPER;
   return undefined;
 }
 
@@ -200,7 +212,37 @@ export async function cachedSummary(
   };
 }
 
+/** Claude Code's `idleCompaction` setting, and Pi's own switch for compacting by itself. */
+const idleCompactionOn = (pi: ExtensionAPI, cwd: string): boolean =>
+  settingOn(CACHED_COMPACTION_ENV, true) &&
+  pi.getSettings().compaction?.enabled !== false &&
+  readSettings(cwd).find(({ idleCompaction }) => typeof idleCompaction === "boolean")?.idleCompaction !== false;
+
 export function registerCachedCompaction(pi: ExtensionAPI): void {
+  let idleTimer: NodeJS.Timeout | undefined;
+  let idle = false;
+  // Claude Code's idle compaction, in Pi's terminal: summarize a long conversation while the
+  // cache still holds it, since the next message would write all of it again.
+  pi.on("agent_settled", (_event, ctx) => {
+    clearTimeout(idleTimer);
+    const last = lastRequest(ctx.sessionManager.getSessionId());
+    if (ctx.mode !== "tui" || !last || lifetimeMs(last) <= IDLE_MS) return;
+    idleTimer = setTimeout(() => {
+      const least = Math.max(100_000, tokenCount(process.env[IDLE_MIN_TOKENS_ENV] ?? "") ?? IDLE_MIN_TOKENS);
+      const usable = ctx.isIdle() && (ctx.getContextUsage()?.tokens ?? 0) >= least && idleCompactionOn(pi, ctx.cwd);
+      // A computer that slept comes back too late.
+      if (!usable || whyNotReadable(ctx.model, last, Date.now())) return;
+      idle = true;
+      ctx.compact({
+        onComplete: () => {
+          idle = false;
+          ctx.ui.notify('Compacted while idle, before the prompt cache expired · turn off with "idleCompaction": false in Claude Code\'s settings.json', "info");
+        },
+        onError: () => (idle = false),
+      });
+    }, last.cachedAt + IDLE_MS - Date.now());
+    idleTimer.unref();
+  });
   pi.on("session_before_compact", async (event, ctx) => {
     carryFileLists(event);
     if (ctx.model?.provider !== PROVIDER_ID || !settingOn(CACHED_COMPACTION_ENV, true)) return undefined;
@@ -216,10 +258,14 @@ export function registerCachedCompaction(pi: ExtensionAPI): void {
       debugLog(ctx, "DEBUG", `Summary from the cached conversation: cache read ${cacheRead}, cache write ${cacheWrite}`);
       return { compaction: outcome };
     }
-    // Pi checks the signal itself, but would first look up how to send its own request.
-    if (event.signal.aborted) return { cancel: true };
+    // Pi checks the signal itself, but would first look up how to send its own request. And a
+    // summary nobody asked for must not cost more than reading the cache.
+    if (event.signal.aborted || (idle && outcome !== PI_IS_CHEAPER)) return { cancel: true };
     debugLog(ctx, "DEBUG", `Pi summarizes itself: ${outcome}`);
     return undefined;
   });
-  pi.on("session_shutdown", (_event, ctx) => forgetRequest(ctx.sessionManager.getSessionId()));
+  pi.on("session_shutdown", (_event, ctx) => {
+    clearTimeout(idleTimer);
+    forgetRequest(ctx.sessionManager.getSessionId());
+  });
 }

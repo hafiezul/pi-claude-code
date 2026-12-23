@@ -207,6 +207,12 @@ fails, the turn still runs, with Claude Code's own tool list.
   model changed, there is little to summarize or anything goes wrong, Pi summarizes as
   before (`PI_CLAUDE_CODE_CACHED_COMPACTION=0` for always). See
   [Architecture](ARCHITECTURE.md#compaction-summary).
+- **Idle compaction.** After 54 minutes without a request, a conversation of 200K tokens or
+  more is summarized in Pi's terminal, just before the prompt cache expires, so your next
+  message doesn't pay for all of it again. Claude Code
+  [does the same](https://code.claude.com/docs/en/settings-reference#idlecompaction) by default.
+  `"idleCompaction": false` in Claude Code's `settings.json` turns it off for both, and
+  `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` changes the size.
 - **Instruction files, rules & git snapshot.** On top of Pi's `CLAUDE.md` files:
   Claude Code's managed policy, `~/.claude/CLAUDE.md`, `~/.claude/rules/`,
   `.claude/CLAUDE.md`, `.claude/rules/`, and `CLAUDE.local.md` (with `@path`
