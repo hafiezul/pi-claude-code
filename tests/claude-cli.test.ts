@@ -1141,6 +1141,19 @@ test("finds parallel results by their call when a process answered them in anoth
   assert.deepEqual(withoutMarkers(sent.messages), canonical);
 });
 
+test("keeps text between parallel calls where Claude wrote it", () => {
+  const call = (id: string) => ({ type: "tool_use", id, name: "mcp__pi__read", input: { path: id } });
+  const canonical: WireMessage[] = [
+    { role: "user", content: [text("read both")] },
+    { role: "assistant", content: [call("a"), text("and"), call("b")] },
+    { role: "user", content: [text("go on")] },
+  ];
+  // The process that made the calls puts the text first.
+  const wire = [canonical[0]!, { role: "assistant", content: [text("and"), call("a"), call("b")] }, canonical[2]!];
+  const sent = JSON.parse(rewriteInitialRequest(Buffer.from(JSON.stringify({ messages: wire })), framesFor(canonical), []).toString("utf8"));
+  assert.deepEqual(withoutMarkers(sent.messages), canonical);
+});
+
 test("repeats Claude Code's reminders where they were first sent, wherever it puts them later", () => {
   const nudge = (value: string): WireMessage => ({ role: "system", content: [text(value)] });
   const initial = [{ role: "system", content: [text("# Environment")] }];

@@ -1065,19 +1065,23 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
 }
 
 /**
- * Give replayed tool calls the input Claude wrote. A process keeps its own calls with
- * Claude Code's defaults filled in (Edit gets `replace_all: false`), which a process that
- * replays the history would not send: the prefix, and so the cache, would depend on it.
+ * Give replayed tool calls the input Claude wrote, and their turn its order. A process changes
+ * its own turns: it fills in Claude Code's defaults (Edit gets `replace_all: false`) and moves
+ * text between parallel calls ahead of them. One that replays the history does neither, so the
+ * prefix, and with it the cache, would depend on which of them sends it.
  */
-function restoreToolInputs(messages: NativeRequestMessage[], frames: NativeFrame[]): void {
-  const blocksOf = (list: NativeRequestMessage[]) =>
-    list.flatMap((message) => (message.role === "assistant" && Array.isArray(message.content) ? message.content : []));
-  const inputs = new Map<unknown, unknown>();
-  for (const block of blocksOf(frames.map((frame) => frame.message))) {
-    if (isRecord(block) && block.type === "tool_use") inputs.set(block.id, block.input);
-  }
-  for (const block of blocksOf(messages)) {
-    if (isRecord(block) && block.type === "tool_use" && inputs.has(block.id)) block.input = inputs.get(block.id);
+function restoreToolCalls(messages: NativeRequestMessage[], frames: NativeFrame[]): void {
+  const firstCall = (blocks: unknown[]) => blocks.filter(isRecord).find((block) => block.type === "tool_use")?.id;
+  const turns = new Map(frames.map(({ message }) => [firstCall(message.content), message.content]));
+  for (const message of messages) {
+    const wire = messageBlocks(message);
+    const call = firstCall(wire);
+    const own = turns.get(call);
+    if (call === undefined || own?.length !== wire.length) continue;
+    message.content = own.map((block, index) => {
+      const { cache_control } = wire[index]!;
+      return { ...(block as ContentBlock), ...(cache_control ? { cache_control } : {}) };
+    });
   }
 }
 
@@ -1359,7 +1363,7 @@ export function rewriteInitialRequest(
   }
   if (messages) {
     restoreCanonicalUserContent(messages, frames);
-    restoreToolInputs(messages, frames);
+    restoreToolCalls(messages, frames);
   }
   if (messages && !keepThinking) withoutReplayedThinking(messages);
   const turns = messages?.filter((message) => message.role === "assistant").length;
