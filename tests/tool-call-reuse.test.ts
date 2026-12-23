@@ -46,6 +46,7 @@ function alive(pid: number): boolean {
  * fake answers its own tool calls, fills in a default in their input, and keeps its answer
  * when a second one with the same id arrives. With LOSE set, its history no longer lines up
  * with Pi's after a tool call. With ODD_END set, a tool call doesn't end at the turn limit.
+ * With DEAF set, it never reads its input.
  */
 async function setup(t: TestContext) {
   const upstreamBodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
@@ -91,6 +92,7 @@ if (process.argv.includes("auth")) {
   process.exit(0);
 }
 log({ event: "start" });
+if (process.env.DEAF) await new Promise(() => setInterval(() => {}, 1_000));
 const post = (messages) =>
   fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", { method: "POST", body: JSON.stringify({ messages }) });
 const history = [];
@@ -270,6 +272,37 @@ test("an aborted tool call leaves no process behind", async (t) => {
   const pids = await started();
   await until(() => pids.every((pid) => !alive(pid)), "the process has exited");
   assert.equal(cachedClaudeProcessCount(), 0);
+});
+
+test("aborting while Claude Code hasn't read its input doesn't end Pi", async (t) => {
+  const { ask, env, started } = await setup(t);
+  env.DEAF = "1";
+  const errors: unknown[] = [];
+  const caught = (error: unknown) => errors.push(error);
+  process.prependListener("uncaughtException", caught);
+  t.after(() => process.off("uncaughtException", caught));
+  // More than a pipe holds, but not so much that Node reports the pipe as full.
+  const part = "x".repeat(30_000);
+  const controller = new AbortController();
+  const turn = ask([...Array.from({ length: 3 }, () => assistant([{ type: "text", text: part }])), user("go on")], { signal: controller.signal });
+  turn.catch(() => undefined);
+  await until(async () => (await started()).length === 1, "the process has started");
+  controller.abort();
+  await assert.rejects(turn);
+  await new Promise((done) => setTimeout(done, 200));
+  assert.deepEqual(errors, []);
+});
+
+test("many large messages leave no listeners behind", async (t) => {
+  const { ask } = await setup(t);
+  const warnings: Error[] = [];
+  const warned = (warning: Error) => warnings.push(warning);
+  process.on("warning", warned);
+  t.after(() => process.off("warning", warned));
+  const large = "x".repeat(100_000);
+  const history = Array.from({ length: 12 }, () => [past(user(large)), assistant([{ type: "text", text: "ok" }])]).flat();
+  await ask([...history, user("hi")]);
+  assert.deepEqual(warnings, []);
 });
 
 test("closing the session right after a tool call closes its process", async (t) => {

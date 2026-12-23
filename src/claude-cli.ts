@@ -727,12 +727,10 @@ function applyWorkerFlags(env: Record<string, string>, purpose: "request" | "dis
 async function writeFrame(child: ChildProcess, frame: NativeFrame): Promise<string> {
   if (!child.stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
   const uuid = randomUUID();
-  if (!child.stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`)) {
-    await new Promise<void>((resolve, reject) => {
-      child.stdin!.once("drain", resolve);
-      child.stdin!.once("error", reject);
-    });
-  }
+  const { stdin } = child;
+  await new Promise<void>((resolve, reject) => {
+    stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`, (error) => (error ? reject(error) : resolve()));
+  });
   return uuid;
 }
 
@@ -1689,6 +1687,8 @@ class ClaudeProcess {
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
       });
+      // The write that failed reports it; without a listener it would also end Pi.
+      child.stdin?.on("error", () => undefined);
       const queue = new AsyncQueue<NativeOutputEvent>();
       const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
       const readTask = (async () => {
