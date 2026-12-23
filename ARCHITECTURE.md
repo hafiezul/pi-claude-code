@@ -39,6 +39,7 @@ headers do pass transiently through the local turn relay described below.
 The provider has an ambient API-key-style auth method without a login flow. Its
 `check()` runs `claude auth status` and reports the provider as configured only
 when Claude Code is installed and logged in, so Pi hides the models otherwise.
+Pi asks six times when it starts, partly at once; checks that overlap share one process.
 Requests resolve to a placeholder key. It reports Claude
 subscription logins as OAuth-shaped auth so that Pi labels list-price accounting
 as a subscription. The provider also declares an `oauth` method, marked

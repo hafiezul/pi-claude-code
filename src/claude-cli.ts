@@ -277,14 +277,25 @@ function statusPayload(stdout: string): Record<string, unknown> | undefined {
   return undefined;
 }
 
+const statusChecks = new Map<string, Promise<ClaudeStatus>>();
+
 export async function getClaudeStatus(
   envInput: Record<string, string | undefined> = process.env,
   signal?: AbortSignal,
 ): Promise<ClaudeStatus> {
+  signal?.throwIfAborted();
   const env = claudeEnvironment(envInput);
-  const status = await checkClaudeStatus(env, signal);
-  // Pi checks the login when it starts, so the first request needn't check again.
   const key = readyStatusKey(env);
+  // Pi asks up to four times at once when it starts. They share one process, so an abort
+  // only ends the wait of the caller it belongs to.
+  let check = statusChecks.get(key);
+  if (!check) statusChecks.set(key, (check = checkClaudeStatus(env).finally(() => statusChecks.delete(key))));
+  const done = new AbortController();
+  const aborted = new Promise<never>((_, reject) =>
+    signal?.addEventListener("abort", () => reject(signal.reason), { once: true, signal: done.signal }),
+  );
+  const status = await Promise.race([check, aborted]).finally(() => done.abort());
+  // Pi checks the login when it starts, so the first request needn't check again.
   if (status.loggedIn && status.command) {
     readyStatusCache.set(key, { command: status.command, account: status.account, expires: Date.now() + READY_STATUS_TTL_MS });
     // A long-lived token (`claude setup-token`) reports no plan either, but draws on one.
@@ -295,15 +306,14 @@ export async function getClaudeStatus(
   return status;
 }
 
-async function checkClaudeStatus(env: Record<string, string>, signal?: AbortSignal): Promise<ClaudeStatus> {
+async function checkClaudeStatus(env: Record<string, string>): Promise<ClaudeStatus> {
   const command = await resolveClaudeExecutable(env);
   if (!command) return { available: false, loggedIn: false, subscription: false, detail: INSTALL_HINT };
 
   let result: { code: number; stdout: string; stderr: string };
   try {
-    result = await captureProcess(command, ["auth", "status"], env, signal);
+    result = await captureProcess(command, ["auth", "status"], env);
   } catch (error) {
-    if (signal?.aborted) throw error;
     const message = error instanceof Error ? error.message : String(error);
     return {
       available: true,

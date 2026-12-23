@@ -412,6 +412,21 @@ test("a request without a session keeps nothing", async (t) => {
   assert.equal(cachedClaudeProcessCount(), 0);
 });
 
+test("login checks at the same time share one process, which one caller's abort doesn't stop", async (t) => {
+  const { env, log } = await setup(t);
+  const checked = async () => (await log()).filter((entry) => entry.event === "auth").length;
+  const given = { ...process.env, ...env };
+  const first = new AbortController();
+  const checks = [getClaudeStatus(given, first.signal), getClaudeStatus(given, new AbortController().signal), getClaudeStatus(given)];
+  first.abort(new Error("no longer needed"));
+  await assert.rejects(checks[0]!, /no longer needed/u);
+  assert.deepEqual((await Promise.all(checks.slice(1))).map((status) => status.loggedIn), [true, true]);
+  assert.equal(await checked(), 1);
+  // A later check asks again: the user may have logged in or out since.
+  await getClaudeStatus(given);
+  assert.equal(await checked(), 2);
+});
+
 test("the first request reuses the login check Pi made at startup", async (t) => {
   const { ask, env, log } = await setup(t);
   assert.equal((await getClaudeStatus({ ...process.env, ...env })).loggedIn, true);
