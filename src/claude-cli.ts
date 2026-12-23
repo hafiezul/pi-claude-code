@@ -1433,7 +1433,7 @@ export function rewriteInitialRequest(
   return Buffer.from(JSON.stringify(payload));
 }
 
-const CLAUDE_PROCESS_MAX_AGE_MS = 5 * 60 * 1_000;
+const CLAUDE_PROCESS_MAX_IDLE_MS = 5 * 60 * 1_000;
 const MAX_CACHED_CLAUDE_PROCESSES = 2;
 
 interface ClaudeLaunchPlan {
@@ -1530,6 +1530,8 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
     fingerprint: digest({
       command: configuredCommand(env),
       cwd: resolve(input.cwd ?? process.cwd()),
+      // Only a process started today tells Claude the new date.
+      date: new Date().toDateString(),
       env,
       extraBody: input.extraBody,
       manifest: input.manifest,
@@ -1590,8 +1592,7 @@ async function inertMcpServer(root: string, manifest: ToolManifestEntry[]) {
 
 class ClaudeProcess {
   busy = false;
-  readonly createdAt = Date.now();
-  lastUsed = this.createdAt;
+  lastUsed = Date.now();
 
   /** What the process holds. Pi's memory has these texts anyway, and comparing them is cheaper than hashing them. */
   private history?: unknown[];
@@ -1723,8 +1724,9 @@ class ClaudeProcess {
     return !this.closed && this.child.exitCode === null && !!this.child.stdin?.writable;
   }
 
-  isExpired(now = Date.now()): boolean {
-    return now - this.createdAt >= CLAUDE_PROCESS_MAX_AGE_MS;
+  /** By the clock: the timer stands still while the computer sleeps. */
+  isExpired(): boolean {
+    return Date.now() - this.lastUsed >= CLAUDE_PROCESS_MAX_IDLE_MS;
   }
 
   canContinue(input: RunClaudeInput): boolean {
@@ -1758,12 +1760,11 @@ class ClaudeProcess {
     this.expiryTimer = undefined;
   }
 
-  /** Mark the worker idle and schedule its close for the end of its lifetime. */
+  /** Mark the worker idle and schedule its close. */
   armExpiryTimer(expire: () => void): void {
     this.clearExpiryTimer();
     this.lastUsed = Date.now();
-    const remainingLifetime = CLAUDE_PROCESS_MAX_AGE_MS - (this.lastUsed - this.createdAt);
-    this.expiryTimer = setTimeout(expire, Math.max(0, remainingLifetime));
+    this.expiryTimer = setTimeout(expire, CLAUDE_PROCESS_MAX_IDLE_MS);
     this.expiryTimer.unref?.();
   }
 

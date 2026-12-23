@@ -387,6 +387,24 @@ test("closing the session right after a tool call closes its process", async (t)
   }
 });
 
+test("a process lives on while it is used and ends after five idle minutes or at midnight", async (t) => {
+  const { ask, started } = await setup(t);
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 0, 5, 23, 40) });
+  const frames: NativeFrame[] = [];
+  const say = async (minutesLater: number) => {
+    t.mock.timers.tick(minutesLater * 60_000);
+    const answer = await ask([...frames, user("hi")]);
+    frames.push(past(user("hi")), assistant(answer.message.content));
+    return (await started()).length;
+  };
+  assert.equal(await say(0), 1);
+  assert.equal(await say(4), 1);
+  assert.equal(await say(4), 1, "eight minutes old, but used four minutes ago");
+  assert.equal(await say(5), 2);
+  assert.equal(await say(4), 2);
+  assert.equal(await say(4), 3, "one minute past midnight");
+});
+
 test("a request without a session keeps nothing", async (t) => {
   const { ask, started } = await setup(t);
   await ask([user("use the tool")], { sessionId: undefined });
