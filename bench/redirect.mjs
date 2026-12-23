@@ -7,6 +7,11 @@ import { syncBuiltinESMExports } from "node:module";
 
 const target = process.env.PI_BENCH_UPSTREAM ? new URL(process.env.PI_BENCH_UPSTREAM) : undefined;
 if (target) {
+  // Bun loads this file but keeps using its own https.request, so requests would reach Anthropic.
+  if (process.versions.bun) {
+    console.error("bench/redirect.mjs can't redirect requests under Bun. Stopped, so that none reach Anthropic.");
+    process.exit(1);
+  }
   const request = https.request;
   https.request = (options, ...rest) => {
     const host = String(options?.hostname ?? options?.host ?? options);
