@@ -20,6 +20,7 @@ import type { CacheRetention } from "../src/cache-retention.ts";
 import { rememberBilling } from "../src/cache-retention.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
+import { prepareFrames } from "../src/transcript.ts";
 
 import { PromptCache } from "../bench/prompt-cache.ts";
 
@@ -181,6 +182,17 @@ test("strips reminders when the first user message carries none (issue #27)", ()
     ),
     canonical,
   );
+});
+
+test("accepts a string first user message from a slash-like prompt", () => {
+  const prompt = "/tmp/photo.jpg what is this?";
+  const canonical = [
+    { role: "user", content: [text(prompt)] },
+    { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "result" }] },
+  ];
+  const wire = [{ role: "user", content: prompt }, ...canonical.slice(1)];
+  assert.deepEqual(withoutMarkers(rewrite(wire, framesFor(canonical))), canonical);
 });
 
 test("strips reminder tails from tool results whatever their separator or subset", () => {
@@ -366,6 +378,16 @@ test("refuses requests that do not line up with Pi's history", () => {
       ),
     /lost a tool_result block in user message 1/,
   );
+});
+
+test("accepts a request from which Claude Code dropped blank user text", () => {
+  // An extension notification, then the empty user message that woke the agent.
+  const frames = prepareFrames([
+    { role: "user", content: [{ type: "text", text: "process exited" }], timestamp: 1 },
+    { role: "user", content: [{ type: "text", text: "" }], timestamp: 1 },
+  ]);
+  const wire = [{ role: "user", content: [text("process exited")] }];
+  assert.deepEqual(rewrite(wire, frames), wire);
 });
 
 test("injects native system history at assistant boundaries", () => {
