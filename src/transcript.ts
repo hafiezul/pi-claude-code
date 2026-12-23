@@ -80,18 +80,21 @@ function nativeToolUseId(id: string): string {
  * Anthropic rejects a tool call that no result follows, on this and every later request.
  * An interrupted or failed turn can hold calls Pi never ran, often half-written: those are
  * left out. A finished turn's call without a result (Pi was killed meanwhile) may have run,
- * so it stays and gets the error result that pi-ai also gives other providers.
+ * so it stays and gets the error result that pi-ai also gives other providers. A result
+ * without a call before it is left out: Claude Code drops it, and Pi's history has to match.
  */
 function settleToolCalls(messages: Message[]): Message[] {
+  const answers = new Set<Message>();
   return messages.flatMap((message, index): Message[] => {
+    if (message.role === "toolResult") return answers.has(message) ? [message] : [];
     if (message.role !== "assistant") return [message];
     const unanswered = new Map(
       message.content.flatMap((block) => (block.type === "toolCall" ? [[block.id, block.name] as const] : [])),
     );
     for (let next = index + 1; unanswered.size > 0 && next < messages.length; next++) {
       const later = messages[next]!;
-      if (later.role === "assistant") break;
-      if (later.role === "toolResult") unanswered.delete(later.toolCallId);
+      if (later.role === "assistant" || later.role === "user") break;
+      if (later.role === "toolResult" && unanswered.delete(later.toolCallId)) answers.add(later);
     }
     if (unanswered.size === 0) return [message];
 

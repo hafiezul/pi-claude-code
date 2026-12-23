@@ -601,6 +601,39 @@ test("replays no tool call without a result", () => {
   ]);
 });
 
+test("replays no tool result without its call", () => {
+  const model = { id: "sonnet", api: "claude-code", provider: "claude-code" } as Model<any>;
+  const assistant = (stopReason: AssistantMessage["stopReason"], ...content: AssistantMessage["content"]): AssistantMessage => ({
+    role: "assistant", api: model.api, provider: model.provider, model: model.id, content, usage, stopReason, timestamp: 1,
+  });
+  const call = (id: string) => ({ type: "toolCall" as const, id, name: "bash", arguments: {} });
+  const result = (id: string): Message => ({
+    role: "toolResult", toolCallId: id, toolName: "bash", content: [{ type: "text", text: id }], isError: false, timestamp: 2,
+  });
+  const messages: Message[] = [
+    { role: "user", content: "go", timestamp: 0 },
+    assistant("toolUse", call("t1"), call("t2")),
+    result("t1"),
+    { role: "system", content: "update", timestamp: 2 },
+    result("t2"),
+    // A second result, and one for a call that history no longer holds.
+    result("t1"),
+    result("gone"),
+    assistant("toolUse", call("t3")),
+    { role: "user", content: "it works now", timestamp: 3 },
+    // Too late: the call was answered with an error before the user's message.
+    result("t3"),
+  ];
+  const original = structuredClone(messages);
+  assert.deepEqual(
+    prepareMessages(messages, model).map((message) =>
+      message.role === "toolResult" ? `result:${message.toolCallId}:${message.isError}` : message.role,
+    ),
+    ["user", "assistant", "result:t1:false", "system", "result:t2:false", "assistant", "result:t3:true", "user"],
+  );
+  assert.deepEqual(messages, original);
+});
+
 test("stores Claude Code's initial system messages every tenth turn and still finds them", () => {
   const environment = [{ role: "system", content: [{ type: "text", text: "environment" }] }];
   const messages: Message[] = [];
