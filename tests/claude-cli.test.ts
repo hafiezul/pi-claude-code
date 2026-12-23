@@ -7,6 +7,7 @@ import test from "node:test";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
   cachedClaudeProcessCount,
+  captureProcess,
   closeClaudeProcesses,
   discoverClaudeModels,
   getClaudeStatus,
@@ -69,6 +70,18 @@ const markedMessages = (messages: WireMessage[]): number[] =>
   messages.flatMap((message, index) => (countMarkers(message.content) > 0 ? [index] : []));
 
 const lastBlockMarker = (message: WireMessage | undefined): unknown => (message?.content as Block[]).at(-1)?.cache_control;
+
+test("captures output that arrives after the process exited", { skip: process.platform === "win32" }, async () => {
+  // A login check whose output was still unread counted as logged out.
+  const env = { PATH: process.env.PATH! };
+  const late = await captureProcess("/bin/sh", ["-c", "(sleep 0.2; echo late) & exit 0"], env);
+  assert.deepEqual(late, { code: 0, stdout: "late\n", stderr: "" });
+  // Something it left running holds the pipes open.
+  const started = Date.now();
+  const held = await captureProcess("/bin/sh", ["-c", "echo now; sleep 8 & exit 0"], env);
+  assert.equal(held.stdout, "now\n");
+  assert.ok(Date.now() - started < 5_000);
+});
 
 test("sends the first request without a snapshot as the next one repeats it", () => {
   // After compaction, or when a session moves over from another provider.

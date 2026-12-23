@@ -204,6 +204,8 @@ export function claudeEnvironment(env: Record<string, string | undefined>): Reco
   return output;
 }
 
+const OUTPUT_GRACE_MS = 1_000;
+
 /** Run a Claude Code command to completion and capture its output. Exported for tests. */
 export async function captureProcess(
   command: string,
@@ -224,11 +226,19 @@ export async function captureProcess(
   const abort = () => killProcessTree(child);
   signal?.addEventListener("abort", abort, { once: true });
   const timer = setTimeout(abort, timeoutMs);
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  let grace: NodeJS.Timeout | undefined;
   try {
     const code = await childExit(child);
+    // The last output can still be unread at `exit`. A process it left behind may keep the
+    // pipes open, so don't wait for `close` for long.
+    await Promise.race([closed, new Promise<void>((resolve) => (grace = setTimeout(resolve, OUTPUT_GRACE_MS)))]);
     signal?.throwIfAborted();
     return { code, stdout, stderr };
   } finally {
+    clearTimeout(grace);
+    child.stdout?.destroy();
+    child.stderr?.destroy();
     clearTimeout(timer);
     signal?.removeEventListener("abort", abort);
   }
@@ -545,6 +555,8 @@ export function spawnCommand(
 }
 
 function childExit(child: ChildProcess): Promise<number> {
+  // It may have exited while its output was being read.
+  if (child.exitCode !== null) return Promise.resolve(child.exitCode);
   return new Promise((resolve, reject) => {
     child.once("error", reject);
     child.once("exit", (code, signal) => {
