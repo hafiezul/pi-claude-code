@@ -637,6 +637,35 @@ size, reading the conversation from the cache instead comes to about $1.71, and 
 would have cost more. The number of tokens processed doesn't go down: it goes up, since the
 whole conversation is read. How the two kinds of summary compare in quality over long sessions was not measured.
 
+### Old tool results after a break
+
+After a break of over an hour the next request writes the whole conversation to the cache again.
+Asking Anthropic to clear old tool results on that request (`clear_tool_uses_20250919`) was built
+and left out. In 178 real sessions (7,718 requests, $758 at API prices with one-hour writes) this
+happened 25 times, and all that was written then came to 3.6% of the cost.
+
+| On the request after the break | Breaks it applies to | Saved | After reading again |
+| - | - | - | - |
+| Clear all but the last 5 results | 19 | 3.7% | 2.2% |
+| Clear all but the last 20 | 14 | 2.4% | 1.5% |
+| Clear all but the last 40K tokens | 14 | 2.4% | 1.6% |
+| Clear what came before the last 2 prompts | 11 | 1.9% | 1.3% |
+| Summarize from 200K tokens on | 5 | 1.6% | 1.4% |
+| Summarize from 100K tokens on | 16 | 5.5% | 4.1% |
+
+"Reading again" pays once for each result of which later calls or replies used two or more words
+(paths, names, numbers) that were nowhere else in the conversation. With all but five cleared,
+that happened after 15 of the 19 breaks, in 79 calls and replies, and by chance (another session's
+results) in 30. The results used held 32% of the cleared tokens and were spread over the whole
+history, so no rule for what to keep did much better. Anthropic can only clear from the start on;
+clearing single results in the request itself would lose the signed thinking after them.
+
+Claude Code 2.1.357 has code for clearing too, but sent all 304K tokens when a session three hours
+old was resumed against a local server, with `-p` and in its terminal. What it does by default is
+to compact idle sessions before the cache expires. Keeping the cache warm instead loses nothing,
+but one refresh an hour for up to 1, 2 or 4 hours saved 0.5%, 0.5% and 0%: most sessions are
+never continued, and Pi stops warming after 30 idle minutes on purpose.
+
 ### Session toggles, hooks, instructions & subagents
 
 - `src/claude-session-options.ts` registers `/fast` and `/output-style`,
