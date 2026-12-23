@@ -1224,6 +1224,11 @@ export function rewriteInitialRequest(
   }
   let messages = payload.messages;
   const first = messages?.[0];
+  // Claude Code sends a replayed first prompt that looks like a slash command
+  // ("/tmp/x.jpg ...") as a plain string.
+  if (first?.role === "user" && typeof first.content === "string") {
+    first.content = [{ type: "text", text: first.content }];
+  }
   if (first?.role !== "user" || !Array.isArray(first.content)) {
     throw new Error("Claude Code request is missing its initial user message");
   }
