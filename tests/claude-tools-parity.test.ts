@@ -13,6 +13,7 @@ import {
 } from "../src/claude-tools/names.ts";
 import { expandDisallowedTools, formatSubagentHandback, loadAgentDefinition, resolveAgentModel } from "../src/claude-tools/agents.ts";
 import { describeCron, nextCronDate, parseCronExpression } from "../src/claude-tools/schedule.ts";
+import { replaceAt, shiftSeen } from "../src/claude-tools/file-state.ts";
 import { matchGlob } from "../src/claude-tools/search.ts";
 import { expandSkillBody } from "../src/claude-tools/skill.ts";
 import {
@@ -328,6 +329,24 @@ test("Edit and Write enforce prior Read, report modified-on-disk, and match Clau
 });
 
 // ---------------------------------------------------------------- Bash parity (persistent cd + background + TaskStop)
+
+test("lines Claude has seen move by as many lines as an edit above them added", () => {
+  const original = Array.from({ length: 30 }, (_, index) => `line${index + 1}`).join("\n");
+  const edits = [
+    ["line2\n", "line2\na\n"],
+    ["line2\n", ""],
+    ["line2", "a\nline2"],
+    ["ne2", "ne2\na"],
+    // Only one of the two texts ends in a newline.
+    ["line2\nline3\n", "x"],
+    ["line2", "line2\na\n"],
+  ] as const;
+  for (const [oldText, newText] of edits) {
+    const { next, regions } = replaceAt(original, [original.indexOf(oldText)], oldText, newText);
+    const first = next.split("\n").indexOf("line10") + 1;
+    assert.deepEqual(shiftSeen([[10, 20]], regions), [[first, first + 10]], JSON.stringify([oldText, newText]));
+  }
+});
 
 test("Bash persists cd inside workspace, resets outside, and supports run_in_background with TaskStop", async (t) => {
   if (process.platform === "win32") return;
