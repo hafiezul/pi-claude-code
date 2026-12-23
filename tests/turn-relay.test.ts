@@ -134,6 +134,17 @@ test("describes relay failures with their error code and nested errors", () => {
   assert.equal(describeFailure("nope"), "UnknownError");
 });
 
+test("still listens after a turn ends in Bun, where closing all connections stops the server", async (t) => {
+  t.mock.method(http.Server.prototype, "closeAllConnections", function (this: http.Server) {
+    this.close();
+  });
+  const relay = new TurnRelay("http://127.0.0.1:9", 5_000);
+  const url = `${await relay.start()}/v1/messages`;
+  relay.finishTurn();
+  assert.equal((await fetch(url, { method: "POST", headers: { connection: "close" }, body: "{}" })).status, 400);
+  await relay.close();
+});
+
 test("refuses requests between turns and lets go of the last one", async () => {
   let hits = 0;
   const upstream = http.createServer((_request, response) => {

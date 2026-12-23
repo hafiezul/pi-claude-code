@@ -219,7 +219,6 @@ export class TurnRelay {
     this.transformRequest = undefined;
     for (const socket of this.sockets) socket.destroy(new Error("Claude Code request aborted"));
     this.sockets.clear();
-    this.server.closeAllConnections?.();
   }
 
   async start(): Promise<string> {
@@ -261,6 +260,8 @@ export class TurnRelay {
     await new Promise<void>((resolve) => {
       if (!this.server.listening) return resolve();
       this.server.close(() => resolve());
+      // Only here: in Bun, which standalone Pi runs on, this also stops the server.
+      this.server.closeAllConnections?.();
     });
     await this.settled();
   }
