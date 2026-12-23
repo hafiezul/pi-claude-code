@@ -200,6 +200,13 @@ fails, the turn still runs, with Claude Code's own tool list.
   current model (`1m` for the old behavior), and is saved where Claude Code saves it, so the
   two share it. Pi's own `compaction` settings still apply, and `compaction.enabled`
   turns it on and off, not Claude Code's `autoCompactEnabled`. See [Architecture](ARCHITECTURE.md#compaction-window) for what it saves.
+- **Summaries from the prompt cache.** Pi writes the conversation out as new text to
+  have it summarized, so nothing of that is cached. Here the summary is asked for at the
+  end of the conversation itself, as in Claude Code, and reads it at the cached price. In
+  a real session that cost $0.05 instead of $0.34. When the cache has expired, the
+  model changed, there is little to summarize or anything goes wrong, Pi summarizes as
+  before (`PI_CLAUDE_CODE_CACHED_COMPACTION=0` for always). See
+  [Architecture](ARCHITECTURE.md#compaction-summary).
 - **Instruction files, rules & git snapshot.** On top of Pi's `CLAUDE.md` files:
   Claude Code's managed policy, `~/.claude/CLAUDE.md`, `~/.claude/rules/`,
   `.claude/CLAUDE.md`, `.claude/rules/`, and `CLAUDE.local.md` (with `@path`
@@ -415,6 +422,7 @@ Claude Code mode:
 | `PI_CLAUDE_CODE_GIT_STATUS=0` | Skip the one-time session-start `# gitStatus` snapshot. |
 | `PI_CLAUDE_CODE_LEAN_OUTPUT=0` | Leave out the note that asks Claude 5.6 to keep tool output small. |
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | Claude Code's own variable for scripts: the size `/autocompact` sets, for every model and ahead of any saved one (at least `100k`). |
+| `PI_CLAUDE_CODE_CACHED_COMPACTION=0` | Let Pi write every compaction summary from its own copy of the conversation, not from the cached one. |
 | `PI_CLAUDE_CODE_HOOKS=1` | Opt in to running `PreToolUse` / `PostToolUse` command hooks from `~/.claude/settings.json`, `.claude/settings.json`, and `.claude/settings.local.json`. |
 | `PI_CLAUDE_CODE_FAST_MODE=1` | Start sessions with `/fast` enabled. |
 | `PI_CLAUDE_CODE_OUTPUT_STYLE` | Start sessions with this output style, whatever Claude Code's settings files say (e.g. `Concise`). |

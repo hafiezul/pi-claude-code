@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerAutoCompact } from "./auto-compact.ts";
+import { registerCachedCompaction } from "./cached-compaction.ts";
 import { registerClaudeCodeCommands } from "./claude-commands.ts";
 import { isClaudeModel, registerClaudeCodeMode } from "./claude-mode.ts";
 import { registerEffort } from "./claude-effort.ts";
@@ -26,6 +27,7 @@ export default function claudeCodeExtension(pi: ExtensionAPI): void {
   pi.registerProvider(provider);
   registerAutoCompact(pi, provider);
   registerDebugLog(pi);
+  registerCachedCompaction(pi);
   registerClaudeCodeMode(pi);
 
   const modeOn = (ctx: { model?: Parameters<typeof isClaudeModel>[0] }) =>

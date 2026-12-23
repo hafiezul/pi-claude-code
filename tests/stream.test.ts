@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { cachedClaudeProcessCount, closeClaudeProcesses } from "../src/claude-cli.ts";
+import { lastRequest } from "../src/last-request.ts";
 import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
 import { JsonProgress, streamClaudeCode } from "../src/stream.ts";
 import { queueCommand, queuedCommandCall } from "../src/command-reply.ts";
@@ -175,6 +176,9 @@ for await (const line of input) {
     assert.equal(answer.stopReason, "stop", answer.errorMessage);
     assert.equal(cachedClaudeProcessCount(), 1);
     const [warm] = await spawned();
+    const remembered = lastRequest(sessionId)!;
+    assert.deepEqual(remembered.context.messages, [first]);
+    assert.equal(remembered.answer, answer);
 
     // Pi's CacheWarmer: the same request with a one-token cap and continuation disabled.
     const refresh = await streamClaudeCode(model, context([first]), {
@@ -189,6 +193,10 @@ for await (const line of input) {
     assert.equal(refresh.usage.output, 1);
     assert.equal(refresh.usage.cacheRead, 4000);
     assert.ok(refresh.usage.cost.total > 0);
+    // It is still the session's last request, and its cache entry lives longer now.
+    assert.equal(lastRequest(sessionId), remembered);
+    assert.equal(remembered.answer, answer);
+    assert.equal(remembered.cachedAt, refresh.timestamp);
 
     const afterRefresh = await spawned();
     assert.equal(afterRefresh.length, 2);
