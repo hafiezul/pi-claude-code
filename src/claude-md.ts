@@ -158,10 +158,9 @@ export function hasPathsFrontmatter(content: string): boolean {
   return parsePathsFrontmatter(content) !== undefined;
 }
 
-/** Match a relative POSIX path against one glob pattern (supports `**`, `*`, `?`, `{a,b}`). */
-function matchSingleGlob(relPath: string, rawPattern: string): boolean {
-  const pattern = rawPattern.replace(/^\.\//u, "").split("\\").join("/");
-  const normalized = relPath.replace(/^\.\//u, "").split("\\").join("/");
+/** Zero-dependency glob matcher supporting **, *, ?, {a,b}, and character classes. */
+export function matchGlob(filePath: string, pattern: string): boolean {
+  const normalized = filePath.split("\\").join("/");
   const target = pattern.includes("/") ? normalized : normalized.split("/").pop() ?? normalized;
   let regex = "^";
   for (let i = 0; i < pattern.length; i++) {
@@ -202,11 +201,9 @@ function matchSingleGlob(relPath: string, rawPattern: string): boolean {
 
 /** Whether `relPath` matches a rule's `paths` list (supporting optional `!negation` entries). */
 export function matchesRulePaths(relPath: string, patterns: readonly string[]): boolean {
-  const positive = patterns.filter((p) => !p.startsWith("!"));
-  const negative = patterns.filter((p) => p.startsWith("!")).map((p) => p.slice(1));
-  if (!positive.length) return false;
-  if (!positive.some((p) => matchSingleGlob(relPath, p))) return false;
-  return !negative.some((p) => matchSingleGlob(relPath, p));
+  const path = relPath.replace(/^\.\//u, "");
+  const matches = (p: string) => matchGlob(path, p.replace(/^\.\//u, "").split("\\").join("/"));
+  return patterns.some((p) => !p.startsWith("!") && matches(p)) && !patterns.some((p) => p.startsWith("!") && matches(p.slice(1)));
 }
 
 /** `@path` imports in a file, skipping fenced blocks and inline code spans. Backslash-escaped spaces are kept. */

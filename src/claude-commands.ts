@@ -7,7 +7,7 @@ import { BorderedLoader, type ExtensionAPI, type ExtensionCommandContext, type E
 import { workerSettings } from "./claude-cli.ts";
 import { formatCodeReview, reviewSubagentRunner, runReviewSubagent } from "./claude-code-review.ts";
 import { captureClaudeCodeRequest, claudeCodeModelId, type CaptureInput } from "./claude-prompt.ts";
-import { startBackgroundAgent } from "./claude-tools/agents.ts";
+import { newAgentId, startBackgroundAgent } from "./claude-tools/agents.ts";
 import { CLAUDE_CODE_TOOL_NAMES } from "./claude-tools/names.ts";
 import { activePrimaryCwd, announceBackgroundEvent, ensureSubagentSessionPath, getSessionState, type SubagentRecord } from "./claude-tools/state.ts";
 import { backgroundTasksDisabled } from "./claude-tools/subagent-env.ts";
@@ -15,6 +15,7 @@ import { commandToolCallId, queueCommand, withUnrunCommands } from "./command-re
 import { debugPromptForPi, enableDebugLog } from "./debug-log.ts";
 import { PROVIDER_ID, resolvedModelId } from "./model-catalog.ts";
 import { claudeCodeEnv } from "./env.ts";
+import { contentText, isRecord, LOCAL_COMMAND_CAVEAT } from "./shared.ts";
 import { applyReviewChoices, CODE_REVIEW_LEVELS, parseReviewArguments } from "./review-arguments.ts";
 
 /**
@@ -209,10 +210,6 @@ function commandBlock(text: string): string | null {
   throw new Error("Claude Code's request put a reminder and other text in one block, which this extension doesn't read; update the extension for this Claude Code version");
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
 /**
  * The expanded command from a request Claude Code made for `typed` (`/name args`):
  * the text of its first user message without Claude Code's reminders, which carry
@@ -313,12 +310,6 @@ export interface SkillLaunch {
   instructions: string;
 }
 
-function blockText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content.map((block) => (isRecord(block) && typeof block.text === "string" ? block.text : "")).join("\n");
-}
-
 /** Read what Claude Code answered the Skill call `callId` with from its next request. */
 export function parseSkillLaunch(payload: unknown, callId: string): SkillLaunch {
   const messages = isRecord(payload) && Array.isArray(payload.messages) ? payload.messages : [];
@@ -332,7 +323,7 @@ export function parseSkillLaunch(payload: unknown, callId: string): SkillLaunch 
       .map((block) => (isRecord(block) && block.type === "text" && typeof block.text === "string" ? commandBlock(block.text) : null))
       .filter((text): text is string => !!text)
       .join("\n\n");
-    return { result: blockText(result.content), isError: result.is_error === true, instructions };
+    return { result: contentText(result.content), isError: result.is_error === true, instructions };
   }
   throw new Error("Claude Code's request had no answer to the Skill call");
 }
@@ -565,7 +556,7 @@ async function startBackgroundReview(
   const description = `/code-review${typed.trim() ? ` ${typed.trim()}` : ""}`;
   const number = [...state.agents.values()].filter((agent) => agent.subagentType === "code-review").length + 1;
   const name = number === 1 ? "code-review" : `code-review-${number}`;
-  const id = `a${randomBytes(8).toString("hex")}`;
+  const id = newAgentId();
   const startedAt = Date.now();
   const record: SubagentRecord = {
     id,
@@ -608,7 +599,7 @@ async function startBackgroundReview(
     {
       customType: CODE_REVIEW_MESSAGE,
       content: [
-        "<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request, and its output goes straight to the user. It's recorded here as context for later messages.</local-command-caveat>",
+        LOCAL_COMMAND_CAVEAT,
         description,
         `<local-command-stdout>${running}</local-command-stdout>\n<forked-skill-launch>${JSON.stringify({ agentId: id, skillName: "code-review", description })}</forked-skill-launch>`,
       ].join("\n\n"),

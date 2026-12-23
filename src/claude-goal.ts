@@ -1,9 +1,8 @@
-import { readFileSync, writeSync } from "node:fs";
-import { join } from "node:path";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { commandCaptureInput, commandMessage, commandSettings, parseCapturedCommand, untilRunEnds, withLoader } from "./claude-commands.ts";
 import { SYSTEM_PROMPT_ENV } from "./claude-cli.ts";
-import { claudeConfigDir } from "./claude-md.ts";
+import { claudeSettingsFiles, readClaudeSettings } from "./claude-settings.ts";
+import { answer, isRecord } from "./shared.ts";
 import { captureClaudeCodeRequest, type CaptureInput } from "./claude-prompt.ts";
 import { formatDuration } from "./claude-tools/core.ts";
 import { activePrimaryCwd, emitBackgroundMessage, getSessionState, SYSTEM_NOTIFICATION_PREAMBLE, type BgTask } from "./claude-tools/state.ts";
@@ -119,19 +118,11 @@ const checkinMs = () => wholeNumber(process.env.CLAUDE_CODE_GOAL_CHECKIN_MINUTES
 
 /** Claude Code's hooks can be turned off, and /goal with them. */
 function hooksRestricted(cwd: string): boolean {
-  return [join(cwd, ".claude", "settings.local.json"), join(cwd, ".claude", "settings.json"), join(claudeConfigDir(), "settings.json")].some((file) => {
-    try {
-      const settings = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-      return settings?.disableAllHooks === true;
-    } catch {
-      return false;
-    }
-  });
+  return claudeSettingsFiles(cwd).some((file) => readClaudeSettings(file).disableAllHooks === true);
 }
 
 // ---------------------------------------------------------------- what Claude Code says
 
-const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const textOf = (content: unknown): string =>
   typeof content === "string"
     ? content
@@ -273,12 +264,6 @@ function notify(ctx: ExtensionContext, text: string, level: "info" | "warning" =
   } catch {
     // The session has ended.
   }
-}
-
-/** Tell the user a command's result: `pi -p` prints it, as `claude -p` does. */
-function answer(ctx: ExtensionCommandContext, text: string, level: "info" | "warning" = "info"): void {
-  if (ctx.mode === "print") writeSync(1, `${text}\n`);
-  else ctx.ui.notify(text, level);
 }
 
 export function registerGoal(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) => boolean): void {

@@ -14,7 +14,7 @@ import {
 import { expandDisallowedTools, formatSubagentHandback, loadAgentDefinition, resolveAgentModel } from "../src/claude-tools/agents.ts";
 import { describeCron, nextCronDate, parseCronExpression } from "../src/claude-tools/schedule.ts";
 import { replaceAt, shiftSeen } from "../src/claude-tools/file-state.ts";
-import { matchGlob } from "../src/claude-tools/search.ts";
+import { matchGlob } from "../src/claude-md.ts";
 import { expandSkillBody } from "../src/claude-tools/skill.ts";
 import {
   bindToolRuntime,
@@ -29,33 +29,32 @@ import {
 } from "../src/claude-tools/state.ts";
 import {
   claudeBashTool,
+  claudeEditTool,
+  claudeReadTool,
+  claudeWriteTool,
+  formatNotebookCells,
+  parsePdfPageRange,
+} from "../src/claude-tools/core.ts";
+import {
   claudeCronCreateTool,
   claudeCronDeleteTool,
   claudeCronListTool,
-  claudeDesignSyncTool,
-  claudeEditTool,
-  claudeEnterWorktreeTool,
-  claudeExitWorktreeTool,
-  claudeGlobTool,
-  claudeGrepTool,
-  claudeListAgentsTool,
-  claudeMonitorTool,
-  claudeNotebookEditTool,
-  claudePushNotificationTool,
-  claudeReadTool,
-  claudeReportFindingsTool,
   claudeScheduleWakeupTool,
-  claudeSendMessageTool,
-  claudeSkillTool,
+} from "../src/claude-tools/schedule.ts";
+import { claudeDesignSyncTool, claudePushNotificationTool, claudeReportFindingsTool } from "../src/claude-tools/misc.ts";
+import { claudeEnterWorktreeTool, claudeExitWorktreeTool } from "../src/claude-tools/worktree.ts";
+import { claudeGlobTool, claudeGrepTool } from "../src/claude-tools/search.ts";
+import { claudeListAgentsTool, claudeSendMessageTool } from "../src/claude-tools/agents.ts";
+import { claudeMonitorTool } from "../src/claude-tools/monitor.ts";
+import { claudeNotebookEditTool } from "../src/claude-tools/notebook.ts";
+import { claudeSkillTool } from "../src/claude-tools/skill.ts";
+import {
   claudeTaskCreateTool,
   claudeTaskGetTool,
   claudeTaskListTool,
   claudeTaskStopTool,
   claudeTaskUpdateTool,
-  claudeWriteTool,
-  formatNotebookCells,
-  parsePdfPageRange,
-} from "../src/claude-tools/tools.ts";
+} from "../src/claude-tools/tasks.ts";
 import {
   buildWebSearchServerTool,
   executeWebFetch,
@@ -787,31 +786,23 @@ test("WebFetch upgrades http->https, rejects localhost, reports cross-host redir
 
   // On claude-code models, WebSearch runs the server tool through Claude Code (the session's subscription).
   let sawTool: any;
-  let directCalls = 0;
   const ccCtx = makeCtx(root, "web-search-cc", { model: { provider: "claude-code", api: "claude-code-stream-json", id: "claude-opus-5-5" } });
   t.after(() => disposeSessionState(ccCtx));
   const searchOut = await executeWebSearch(
     { query: "test", allowed_domains: ["example.com"] },
     ccCtx,
     undefined,
-    {
-      directAnthropic: async () => {
-        directCalls++;
-        return undefined;
-      },
-      claudeCode: async (_q, tool) => {
-        sawTool = tool;
-        return [
-          { type: "web_search_tool_result", content: [{ type: "web_search_result", title: "Good", url: "https://docs.example.com/a" }] },
-          { type: "text", text: "Found docs." },
-        ];
-      },
+    async (_q, tool) => {
+      sawTool = tool;
+      return [
+        { type: "web_search_tool_result", content: [{ type: "web_search_result", title: "Good", url: "https://docs.example.com/a" }] },
+        { type: "text", text: "Found docs." },
+      ];
     },
   );
   assert.deepEqual(sawTool, { type: "web_search_20250305", name: "web_search", max_uses: 8, allowed_domains: ["example.com"] });
   assert.match(searchOut, /docs.example.com/u);
   assert.match(searchOut, /Found docs./u);
-  assert.equal(directCalls, 0);
 });
 
 test("WebSearch, WebFetch and Agent never cross from another provider to the claude-code subscription", async (t) => {
@@ -820,31 +811,18 @@ test("WebSearch, WebFetch and Agent never cross from another provider to the cla
   const gatewayOpus = { provider: "example-gateway", api: "anthropic-messages", id: "claude-opus-5-5" };
   const available = [claudeCodeHaiku, gatewayOpus];
 
-  // WebSearch: another provider uses only its own endpoint and never falls back to Claude Code.
+  // WebSearch: another provider gets a clear tool error, and never the subscription.
   let subscriptionCalls = 0;
   const claudeCode = async () => {
     subscriptionCalls++;
     return [{ type: "text", text: "from the subscription" }];
   };
-  const results = [{ type: "web_search_tool_result", content: [{ type: "web_search_result", title: "Own", url: "https://own.example.com" }] }];
   for (const model of [gatewayOpus, { provider: "anthropic", api: "anthropic-messages", id: "claude-haiku-5-5" }, undefined]) {
     const ctx = makeCtx(root, `web-search-${model?.provider ?? "none"}`, { ...(model ? { model } : {}) });
     t.after(() => disposeSessionState(ctx));
-    // The provider's own endpoint works: its results are used.
-    assert.match(await executeWebSearch({ query: "q" }, ctx, undefined, { directAnthropic: async () => results, claudeCode }), /own\.example\.com/u);
-    // It doesn't support the server tool, or fails: a clear tool error, no fallback.
     await assert.rejects(
-      executeWebSearch({ query: "q" }, ctx, undefined, { directAnthropic: async () => undefined, claudeCode }),
+      executeWebSearch({ query: "q" }, ctx, undefined, claudeCode),
       /<tool_use_error>WebSearch is unavailable here .*never falls back to the Claude Code subscription/u,
-    );
-    await assert.rejects(
-      executeWebSearch({ query: "q" }, ctx, undefined, {
-        directAnthropic: async () => {
-          throw new Error("HTTP 400 unknown tool type");
-        },
-        claudeCode,
-      }),
-      /<tool_use_error>WebSearch is unavailable here .*failed: HTTP 400 unknown tool type/u,
     );
   }
   assert.equal(subscriptionCalls, 0, "WebSearch never used the Claude Code subscription from another provider");

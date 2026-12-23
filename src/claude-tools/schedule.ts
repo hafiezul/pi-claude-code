@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join } from "node:path";
 import { defineTool, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { processAlive } from "../shared.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { envFlagEnabled } from "../env.ts";
 import { AUTONOMOUS_LOOP, AUTONOMOUS_LOOP_DYNAMIC, deliverScheduledPrompt } from "./scheduled-prompt.ts";
@@ -288,16 +289,6 @@ function writeDurable(file: string, project: string, tasks: DurableJob[]): void 
   renameSync(next, file);
 }
 
-const running = (pid: number | undefined): boolean => {
-  if (!pid) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-};
-
 /** Another session may have deleted the job, or taken it over. */
 function stillOurs(ctx: Partial<ExtensionContext>, job: CronJob): boolean {
   return readDurable(durableFile(ctx)).some((saved) => saved.id === job.id && saved.owner === process.pid);
@@ -346,7 +337,7 @@ export function restoreJobs(ctx: Partial<ExtensionContext>, session: readonly Sa
     if (due > Date.now()) addJob(ctx, job, durable);
     else if (durable) missed.push(job);
   };
-  const durable = readDurable(durableFile(ctx)).filter((job) => !running(job.owner));
+  const durable = readDurable(durableFile(ctx)).filter((job) => !processAlive(job.owner));
   for (const [jobs, kept] of [[session, false], [durable, true]] as const) {
     for (const job of jobs) {
       try {

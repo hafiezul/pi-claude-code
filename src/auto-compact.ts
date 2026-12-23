@@ -1,9 +1,10 @@
-import { mkdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Provider } from "@earendil-works/pi-ai";
-import { getAgentDir, SettingsManager, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, SettingsManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { claudeConfigDir, managedPolicyPath } from "./claude-md.ts";
+import { claudeSettingsFiles, readClaudeSettings, saveClaudeSettings } from "./claude-settings.ts";
 import { PROVIDER_ID, resolvedModelId, type API_ID, type ClaudeCodeModel } from "./model-catalog.ts";
+import { answer, isRecord } from "./shared.ts";
 
 /**
  * Claude Code's auto-compact window: how full the context gets before it is summarized
@@ -41,20 +42,9 @@ const formatTokens = (tokens: number): string => (tokens >= 1_000_000 ? `${token
 /** One name for a model's spellings, as Claude Code matches them: dated and `[1m]` ones too. */
 const settingsKey = (id: string): string => id.toLowerCase().replace(/\[1m\]$/u, "").replace(/-\d{8}$/u, "");
 
-const userSettingsFile = (): string => join(claudeConfigDir(), "settings.json");
-
-/** Claude Code's settings files, the one that wins first. */
-function settingsFiles(cwd: string): string[] {
-  return [
-    join(dirname(managedPolicyPath()), "managed-settings.json"),
-    join(cwd, ".claude", "settings.local.json"),
-    join(cwd, ".claude", "settings.json"),
-    userSettingsFile(),
-  ];
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
+/** What Claude Code's settings files hold, the one that wins first. */
+function readSettings(cwd: string): Array<Record<string, unknown>> {
+  return [join(dirname(managedPolicyPath()), "managed-settings.json"), ...claudeSettingsFiles(cwd)].map(readClaudeSettings);
 }
 
 /** The window in Claude Code's settings. Within one file, a model's own entry wins. */
@@ -62,25 +52,14 @@ function savedWindow(model: SizedModel, files: readonly unknown[]): Window | und
   const key = settingsKey(resolvedModelId(model));
   const valid = (value: unknown): value is Window => value === "auto" || (typeof value === "number" && value >= MIN_WINDOW);
   for (const settings of files) {
-    if (!isObject(settings)) continue;
-    const entries = isObject(settings.modelSettings) ? Object.entries(settings.modelSettings) : [];
+    if (!isRecord(settings)) continue;
+    const entries = isRecord(settings.modelSettings) ? Object.entries(settings.modelSettings) : [];
     const entry = entries.find(([name]) => settingsKey(name) === key)?.[1];
-    const own = isObject(entry) ? entry.autoCompactWindow : undefined;
+    const own = isRecord(entry) ? entry.autoCompactWindow : undefined;
     if (valid(own)) return own;
     if (valid(settings.autoCompactWindow)) return settings.autoCompactWindow;
   }
   return undefined;
-}
-
-function readSettings(cwd: string): unknown[] {
-  return settingsFiles(cwd).map((path) => {
-    try {
-      return JSON.parse(readFileSync(path, "utf8")) as unknown;
-    } catch {
-      // No such file, or not JSON.
-      return undefined;
-    }
-  });
 }
 
 /** Where the window comes from, and what it is before the model's own limit. */
@@ -160,28 +139,14 @@ export function compactingEarlier(models: readonly ClaudeCodeModel[]): ClaudeCod
 
 /** Save a model's window for the user, as Claude Code does. Returns false when that can't be done safely. */
 function saveWindow(model: SizedModel, window: Window): boolean {
-  const path = userSettingsFile();
-  try {
-    let settings: unknown = {};
-    try {
-      settings = JSON.parse(readFileSync(path, "utf8"));
-    } catch (error) {
-      // A file that is there but can't be read keeps what it holds.
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
-    }
-    if (!isObject(settings)) return false;
+  return saveClaudeSettings(join(claudeConfigDir(), "settings.json"), (settings) => {
     const { modelSettings = {} } = settings;
-    if (!isObject(modelSettings)) return false;
+    if (!isRecord(modelSettings)) return undefined;
     const id = settingsKey(resolvedModelId(model));
     const name = Object.keys(modelSettings).find((key) => settingsKey(key) === id) ?? id;
-    const entry = isObject(modelSettings[name]) ? modelSettings[name] : {};
-    const next = { ...settings, modelSettings: { ...modelSettings, [name]: { ...entry, autoCompactWindow: window } } };
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-    return true;
-  } catch {
-    return false;
-  }
+    const entry = isRecord(modelSettings[name]) ? modelSettings[name] : {};
+    return { ...settings, modelSettings: { ...modelSettings, [name]: { ...entry, autoCompactWindow: window } } };
+  });
 }
 
 const ABOUT =
@@ -193,11 +158,6 @@ const SIZES = ["auto", "200k", "300k", "500k", "750k", "1m"];
 function displayName(model: SizedModel & { name: string }): string {
   const [, line, major, minor] = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/u.exec(resolvedModelId(model)) ?? [];
   return line ? `${line[0]!.toUpperCase()}${line.slice(1)} ${major}${minor ? `.${minor}` : ""}` : model.name;
-}
-
-function answer(ctx: ExtensionCommandContext, text: string, level: "info" | "warning" = "info"): void {
-  if (ctx.mode === "print") writeSync(1, `${text}\n`);
-  else ctx.ui.notify(text, level);
 }
 
 /** Claude Code's /autocompact, with its wording and its place to save (checked against 2.1.355). */
@@ -240,7 +200,7 @@ export function registerAutoCompact(pi: ExtensionAPI, provider: Provider<typeof 
         return;
       }
       if (!saveWindow(model, next)) {
-        answer(ctx, `Couldn't save the auto-compact window: ${userSettingsFile()} couldn't be updated.`, "warning");
+        answer(ctx, `Couldn't save the auto-compact window: ${join(claudeConfigDir(), "settings.json")} couldn't be updated.`, "warning");
         return;
       }
       // Pi reads the models again, also the one this session is using.

@@ -170,11 +170,13 @@ export function getBoundPi(): ExtensionAPI | undefined {
   return boundPi;
 }
 
-function sessionKey(ctx?: Partial<ExtensionContext>): string {
+export const DEFAULT_SESSION_KEY = "__default__";
+
+export function sessionKey(ctx?: Partial<ExtensionContext>): string {
   try {
-    return ctx?.sessionManager?.getSessionId?.() || "__default__";
+    return ctx?.sessionManager?.getSessionId?.() || DEFAULT_SESSION_KEY;
   } catch {
-    return "__default__";
+    return DEFAULT_SESSION_KEY;
   }
 }
 

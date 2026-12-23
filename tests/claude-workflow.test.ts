@@ -11,7 +11,7 @@ import { schemaMismatch, structuredOutputRetries } from "../src/claude-tools/str
 import { claudeTaskStopTool } from "../src/claude-tools/tasks.ts";
 import { parseWorkflowScript } from "../src/claude-tools/workflow-script.ts";
 import { claudeWorkflowTool, describeWorkflowRuns, setWorkflowAgentRunner, workflowConcurrency, workflowRuns } from "../src/claude-tools/workflow.ts";
-import { workflowSettings } from "../src/workflow-settings.ts";
+import { workflowSettings } from "../src/claude-settings.ts";
 
 // Expected texts were recorded from Claude Code 2.1.355; bench/parity.ts compares the two directly.
 

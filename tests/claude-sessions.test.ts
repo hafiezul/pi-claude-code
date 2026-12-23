@@ -12,7 +12,7 @@ import { claudeCronCreateTool, claudeCronDeleteTool, claudeCronListTool, restore
 import { bindToolRuntime, disposeSessionState, getSessionState } from "../src/claude-tools/state.ts";
 import { isAttended } from "../src/claude-tools/subagent-env.ts";
 import { savedWorkflowList, saveWorkflow, workflowCommandMessage, type WorkflowRun } from "../src/claude-tools/workflow.ts";
-import { offeredWorkflows, workflowSettings } from "../src/workflow-settings.ts";
+import { offeredWorkflows, workflowSettings } from "../src/claude-settings.ts";
 
 const textOf = (result: any): string => result.content.map((block: any) => block.text).join("\n");
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));

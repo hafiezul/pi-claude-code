@@ -1,10 +1,9 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createWriteStream, existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { promisify } from "node:util";
 import { defineTool, parseFrontmatter, stripFrontmatter, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { MAIN_CACHE_TTL_ENV, subagentCacheTtl } from "../cache-retention.ts";
@@ -25,7 +24,6 @@ import {
   emitTaskNotification,
   ensureSubagentSessionPath,
   ensureTaskOutputPath,
-  generateTaskId,
   getSessionState,
   type BgTask,
   type SubagentRecord,
@@ -44,9 +42,7 @@ import {
 } from "./subagent-env.ts";
 import { describePeers, sendToPeer } from "./peers.ts";
 import { coordinatorText, leaveMessage, takeMessages } from "./subagent-inbox.ts";
-import { copyWorktreeIncludes, worktreeBase } from "./worktree-base.ts";
-
-const execFileAsync = promisify(execFile);
+import { createWorktree, git } from "./worktree-base.ts";
 
 /** What Claude Code reports for a subagent that ended without any text. */
 export const NO_SUBAGENT_OUTPUT = "(Subagent completed but returned no output.)";
@@ -329,11 +325,6 @@ export async function loadAgentDefinition(subagentType: string | undefined, cwd:
   throw new Error(`Agent type '${subagentType}' not found. Available agents: ${available.join(", ")}`);
 }
 
-/** Leading Bedrock regional/profile prefix before `anthropic.` (e.g. `us.`, `eu.`, `global.`), if any. */
-function bedrockPrefix(modelId: string | undefined): string | undefined {
-  return modelId?.match(/^([^.]+\.)anthropic\./iu)?.[1]?.toLowerCase();
-}
-
 export function resolveAgentModel(
   alias: string | undefined,
   ctx: Partial<ExtensionToolContext>,
@@ -347,11 +338,7 @@ export function resolveAgentModel(
   // model rather than crossing to another provider (such as `claude-code`).
   const provider = ctx.model?.provider;
   const candidates = provider ? available.filter((m) => m.provider === provider) : available;
-  const region = bedrockPrefix(ctx.model?.id);
-  const preferred =
-    (region
-      ? candidates.find((m) => m.id.toLowerCase().startsWith(region) && m.id.toLowerCase().includes(lower))
-      : undefined) ?? candidates.find((m) => m.id.toLowerCase().includes(lower));
+  const preferred = candidates.find((m) => m.id.toLowerCase().includes(lower));
   if (preferred) return `${preferred.provider}/${preferred.id}`;
   return ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
 }
@@ -830,25 +817,18 @@ export interface AgentWorktree {
 }
 
 export async function createAgentWorktree(cwd: string, name: string): Promise<AgentWorktree> {
-  const repoRoot = (await execFileAsync("git", ["rev-parse", "--show-toplevel"], { cwd })).stdout.trim();
-  const root = join(repoRoot, ".claude", "worktrees");
-  await mkdir(root, { recursive: true });
-  const branch = `worktree-${name}`;
-  const path = join(root, name);
-  const base = await worktreeBase(repoRoot);
-  await execFileAsync("git", ["worktree", "add", "-b", branch, path, base], { cwd: repoRoot });
-  await copyWorktreeIncludes(repoRoot, path);
-  return { path, branch, base, repoRoot };
+  const repoRoot = await git(["rev-parse", "--show-toplevel"], cwd);
+  return { ...(await createWorktree(repoRoot, name)), repoRoot };
 }
 
 /** Remove a subagent's worktree when it holds no changes and no commits of its own. Returns whether it is gone. */
 export async function cleanupUnchangedAgentWorktree(wt: AgentWorktree): Promise<boolean> {
   try {
-    const status = (await execFileAsync("git", ["status", "--porcelain"], { cwd: wt.path })).stdout.trim();
-    const own = (await execFileAsync("git", ["rev-list", "--count", `${wt.base}..HEAD`], { cwd: wt.path })).stdout.trim();
+    const status = await git(["status", "--porcelain"], wt.path);
+    const own = await git(["rev-list", "--count", `${wt.base}..HEAD`], wt.path);
     if (status || own !== "0") return false;
-    await execFileAsync("git", ["worktree", "remove", wt.path], { cwd: wt.repoRoot });
-    await execFileAsync("git", ["branch", "-D", wt.branch], { cwd: wt.repoRoot }).catch(() => undefined);
+    await git(["worktree", "remove", wt.path], wt.repoRoot);
+    await git(["branch", "-D", wt.branch], wt.repoRoot).catch(() => undefined);
     return true;
   } catch {
     // Keep worktree if inspection fails.

@@ -1,10 +1,10 @@
-import { writeSync } from "node:fs";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { answer, LOCAL_COMMAND_CAVEAT } from "./shared.ts";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { commandCaptureInput, launchClaudeCodeSkill } from "./claude-commands.ts";
 import { activePrimaryCwd, emitWithNextPrompt, getSessionState } from "./claude-tools/state.ts";
 import { isAttended, isSubagent } from "./claude-tools/subagent-env.ts";
 import { PROVIDER_ID } from "./model-catalog.ts";
-import { workflowSettings } from "./workflow-settings.ts";
+import { workflowSettings } from "./claude-settings.ts";
 
 /**
  * Claude Code's /effort, and ultracode with it: Claude then plans a workflow for every
@@ -26,14 +26,7 @@ type Level = keyof typeof LEVELS;
 const ULTRACODE_ON =
   "Ultracode is on: optimize for the most exhaustive, correct answer — not the fastest or cheapest. Use the Workflow tool on every substantive task; token cost is not a constraint. " +
   "See the **Ultracode** section and quality patterns in the workflow authoring reference. Solo only on conversational/trivial turns.";
-const LOCAL_COMMAND =
-  "<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request, and its output goes straight to the user. It's recorded here as context for later messages.</local-command-caveat>";
 const ULTRACODE_OFF = "Ultracode is off — the Workflow tool's standard opt-in rule applies again.";
-
-function answer(ctx: ExtensionCommandContext, text: string, level: "info" | "warning" = "info"): void {
-  if (ctx.mode === "print") writeSync(1, `${text}\n`);
-  else ctx.ui.notify(text, level);
-}
 
 /** Whether a prompt asks for a workflow by the keyword. */
 export function hasUltracodeKeyword(prompt: string): boolean {
@@ -62,7 +55,7 @@ export function registerEffort(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext)
         state.ultracode = more !== "off";
         const text = `Ultracode ${state.ultracode ? "on (this session only): dynamic workflows on every task" : "off"}. Effort stays ${pi.getThinkingLevel()}.`;
         const typed = `<command-name>/effort</command-name>\n            <command-message>effort</command-message>\n            <command-args>${args.trim()}</command-args>`;
-        emitWithNextPrompt("claude-code-command", `${LOCAL_COMMAND}\n\n${typed}\n\n<local-command-stdout>${text}</local-command-stdout>`);
+        emitWithNextPrompt("claude-code-command", `${LOCAL_COMMAND_CAVEAT}\n\n${typed}\n\n<local-command-stdout>${text}</local-command-stdout>`);
         return answer(ctx, text);
       }
       if (!Object.hasOwn(LEVELS, word)) return answer(ctx, `Unknown option: ${word}. Options: ${options}`, "warning");

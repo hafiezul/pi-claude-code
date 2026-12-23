@@ -10,7 +10,7 @@ import { commandMessage, parseSkillLaunch, untilRunEnds, withLoader } from "../c
 import { claudeConfigDir } from "../claude-md.ts";
 import { captureClaudeCodeRequest } from "../claude-prompt.ts";
 import { envFlagEnabled } from "../env.ts";
-import { workflowSettings } from "../workflow-settings.ts";
+import { workflowSettings } from "../claude-settings.ts";
 import {
   cleanupUnchangedAgentWorktree,
   createAgentWorktree,

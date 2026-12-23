@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, readFile, stat } from "node:fs/promises";
+import { copyFile, mkdir, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { claudeConfigDir } from "../claude-md.ts";
+import { claudeSettingsFiles, readClaudeSettings } from "../claude-settings.ts";
 
 const execFileAsync = promisify(execFile);
 const FETCH_AFTER_MS = 24 * 60 * 60 * 1_000;
@@ -15,43 +15,39 @@ const FETCH_TIMEOUT_MS = 5_000;
  * `worktree.baseRef: "head"`.
  */
 
-async function git(args: string[], cwd: string, timeout?: number): Promise<string> {
-  return (await execFileAsync("git", args, { cwd, timeout, maxBuffer: 64 * 1024 * 1024 })).stdout.trim();
-}
-
-/** `worktree.baseRef` from Claude Code's settings files; the most specific file wins. */
-async function baseRefSetting(repoRoot: string): Promise<unknown> {
-  const files = [
-    join(repoRoot, ".claude", "settings.local.json"),
-    join(repoRoot, ".claude", "settings.json"),
-    join(claudeConfigDir(), "settings.json"),
-  ];
-  for (const file of files) {
-    try {
-      const value = JSON.parse(await readFile(file, "utf8"))?.worktree?.baseRef;
-      if (value !== undefined) return value;
-    } catch {
-      // No such file, or not JSON.
-    }
-  }
-  return undefined;
+export async function git(args: string[], cwd: string, signal?: AbortSignal, timeout?: number): Promise<string> {
+  return (await execFileAsync("git", args, { cwd, signal, timeout, maxBuffer: 64 * 1024 * 1024 })).stdout.trim();
 }
 
 /** The commit a new worktree starts from. */
 export async function worktreeBase(repoRoot: string): Promise<string> {
   const head = () => git(["rev-parse", "HEAD"], repoRoot);
-  if ((await baseRefSetting(repoRoot)) === "head") return head();
+  // The most specific settings file that sets it wins.
+  const refs = claudeSettingsFiles(repoRoot).map((file) => (readClaudeSettings(file).worktree as { baseRef?: unknown } | undefined)?.baseRef);
+  if (refs.find((ref) => ref !== undefined) === "head") return head();
   try {
     const ref = await git(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], repoRoot);
     const fetched = await stat(resolve(repoRoot, await git(["rev-parse", "--git-path", "FETCH_HEAD"], repoRoot))).catch(() => undefined);
     if (!fetched || Date.now() - fetched.mtimeMs > FETCH_AFTER_MS) {
       // Offline or slow: the cached ref does.
-      await git(["fetch", "--quiet", "origin", ref.replace(/^refs\/remotes\/origin\//u, "")], repoRoot, FETCH_TIMEOUT_MS).catch(() => undefined);
+      await git(["fetch", "--quiet", "origin", ref.replace(/^refs\/remotes\/origin\//u, "")], repoRoot, undefined, FETCH_TIMEOUT_MS).catch(() => undefined);
     }
     return await git(["rev-parse", "--verify", `${ref}^{commit}`], repoRoot);
   } catch {
     return head();
   }
+}
+
+/** Create the worktree `name`, on a branch of its own. */
+export async function createWorktree(repoRoot: string, name: string, signal?: AbortSignal): Promise<{ path: string; branch: string; base: string }> {
+  const root = join(repoRoot, ".claude", "worktrees");
+  await mkdir(root, { recursive: true });
+  const branch = `worktree-${name}`;
+  const path = join(root, name);
+  const base = await worktreeBase(repoRoot);
+  await git(["worktree", "add", "-b", branch, path, base], repoRoot, signal);
+  await copyWorktreeIncludes(repoRoot, path);
+  return { path, branch, base };
 }
 
 /** Copy the gitignored files that `.worktreeinclude` names (such as `.env`) into a new worktree. */

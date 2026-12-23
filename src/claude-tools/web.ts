@@ -168,10 +168,8 @@ export function fastModel(ctx: Partial<ExtensionContext>): Model<Api> | undefine
   const provider = ctx.model?.provider;
   const candidates = provider ? available.filter((m) => m.provider === provider) : available;
   const chosen = process.env.ANTHROPIC_DEFAULT_HAIKU_MODEL?.trim();
-  const region = ctx.model?.id.match(/^([^.]+\.)anthropic\./iu)?.[1]?.toLowerCase();
   return (
     (chosen ? candidates.find((m) => m.id === chosen) : undefined) ??
-    (region ? candidates.find((m) => m.id.toLowerCase().startsWith(region) && /haiku/iu.test(m.id)) : undefined) ??
     candidates.find((m) => /haiku/iu.test(m.id)) ??
     ctx.model ??
     available[0]
@@ -335,67 +333,6 @@ export function formatAnthropicWebSearchResponse(query: string, contentBlocks: r
   );
 }
 
-async function runDirectAnthropicWebSearch(
-  query: string,
-  serverTool: WebSearchServerTool,
-  ctx: Partial<ExtensionToolContext>,
-  signal: AbortSignal | undefined,
-  fetchImpl: typeof fetch,
-): Promise<unknown[] | undefined> {
-  const model = ctx.model;
-  const registry = ctx.modelRegistry;
-  if (!model || model.provider === PROVIDER_ID || model.api !== "anthropic-messages") return undefined;
-  if (!registry || typeof registry.getApiKeyAndHeaders !== "function") return undefined;
-
-  const available = typeof registry.getAvailable === "function" ? registry.getAvailable() : [];
-  const searchModel =
-    available.find((m) => m.provider === model.provider && m.api === "anthropic-messages" && /haiku/iu.test(m.id)) ??
-    model;
-
-  const resolved = await registry.getApiKeyAndHeaders(searchModel);
-  if (!resolved.ok) return undefined;
-  const baseUrl = (searchModel.baseUrl || "https://api.anthropic.com").replace(/\/+$/u, "");
-  const headers: Record<string, string> = {
-    "content-type": "application/json",
-    "anthropic-version": "2023-06-01",
-    ...(resolved.headers ?? {}),
-  };
-  if (resolved.apiKey && !headers["x-api-key"] && !headers.authorization && !headers.Authorization) {
-    headers["x-api-key"] = resolved.apiKey;
-  }
-
-  const response = await fetchImpl(`${baseUrl}/v1/messages`, {
-    method: "POST",
-    signal,
-    headers,
-    body: JSON.stringify({
-      model: searchModel.id,
-      max_tokens: 4096,
-      system: WEB_SEARCH_SYSTEM_PROMPT,
-      tools: [serverTool],
-      messages: [{ role: "user", content: `Perform a web search for the query: ${query}` }],
-    }),
-  });
-  if (!response.ok) return undefined;
-  const json = (await response.json()) as { content?: unknown[] };
-  return Array.isArray(json.content) ? json.content : undefined;
-}
-
-export interface WebSearchBackends {
-  directAnthropic?: (
-    query: string,
-    serverTool: WebSearchServerTool,
-    ctx: Partial<ExtensionToolContext>,
-    signal?: AbortSignal,
-  ) => Promise<unknown[] | undefined>;
-  claudeCode?: (
-    query: string,
-    serverTool: WebSearchServerTool,
-    ctx: Partial<ExtensionToolContext>,
-    signal?: AbortSignal,
-  ) => Promise<unknown[]>;
-}
-
 async function runClaudeCodeWebSearch(
   query: string,
   serverTool: WebSearchServerTool,
@@ -428,36 +365,18 @@ export async function executeWebSearch(
   params: { query: string; allowed_domains?: string[]; blocked_domains?: string[] },
   ctx: Partial<ExtensionToolContext>,
   signal?: AbortSignal,
-  backends?: WebSearchBackends,
+  search = runClaudeCodeWebSearch,
 ): Promise<string> {
   const serverTool = buildWebSearchServerTool(params);
-
-  // On this extension's provider, run Anthropic's native web_search_20250305 server tool
-  // through Claude Code, on the subscription the session already uses.
-  if (ctx.model?.provider === PROVIDER_ID) {
-    const claudeFn = backends?.claudeCode ?? runClaudeCodeWebSearch;
-    const blocks = await claudeFn(params.query, serverTool, ctx, signal);
-    return formatAnthropicWebSearchResponse(params.query, blocks);
+  // Runs on the subscription the session already uses, so never from another provider.
+  if (ctx.model?.provider !== PROVIDER_ID) {
+    const where = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no model selected";
+    throw new Error(
+      `<tool_use_error>WebSearch is unavailable here (${where}). ` +
+        `It never falls back to the Claude Code subscription from another provider.</tool_use_error>`,
+    );
   }
-
-  // Any other provider only ever uses its own Anthropic Messages endpoint and auth. It
-  // never falls back to the user's Claude Code subscription.
-  const directFn =
-    backends?.directAnthropic ??
-    ((q, tool, c, sig) => runDirectAnthropicWebSearch(q, tool, c, sig, globalThis.fetch));
-  let reason = "doesn't offer Anthropic's server-side web search";
-  try {
-    const directBlocks = await directFn(params.query, serverTool, ctx, signal);
-    if (directBlocks?.length) return formatAnthropicWebSearchResponse(params.query, directBlocks);
-  } catch (error) {
-    if (signal?.aborted) throw error;
-    reason = `failed: ${error instanceof Error ? error.message : String(error)}`;
-  }
-  const where = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "no model selected";
-  throw new Error(
-    `<tool_use_error>WebSearch is unavailable here (${where}): the provider ${reason}. ` +
-      `It never falls back to the Claude Code subscription from another provider.</tool_use_error>`,
-  );
+  return formatAnthropicWebSearchResponse(params.query, await search(params.query, serverTool, ctx, signal));
 }
 
 export const claudeWebSearchTool = defineTool({

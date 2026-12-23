@@ -1,16 +1,12 @@
-import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, realpath } from "node:fs/promises";
-import { join, resolve } from "node:path";
-import { promisify } from "node:util";
+import { realpath } from "node:fs/promises";
+import { resolve } from "node:path";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveToolPath } from "./core.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { activePrimaryCwd, emitSteerMessage, ENVIRONMENT_UPDATE_MESSAGE, getSessionState, type WorktreeSession } from "./state.ts";
-import { copyWorktreeIncludes, worktreeBase } from "./worktree-base.ts";
-
-const execFileAsync = promisify(execFile);
+import { createWorktree, git } from "./worktree-base.ts";
 
 const enterWorktreeParameters = Type.Object(
   {
@@ -31,11 +27,6 @@ const exitWorktreeParameters = Type.Object(
   },
   { additionalProperties: false },
 );
-
-async function git(args: string[], cwd: string, signal?: AbortSignal): Promise<string> {
-  const { stdout } = await execFileAsync("git", args, { cwd, signal });
-  return stdout.trim();
-}
 
 function validateWorktreeName(name: string): void {
   const valid = name.length <= 64 && name.split("/").every((segment) => segment !== "." && segment !== ".." && /^[A-Za-z0-9._-]+$/u.test(segment));
@@ -115,14 +106,7 @@ export const claudeEnterWorktreeTool = defineTool({
 
     const name = params.name ?? `wt-${randomBytes(3).toString("hex")}`;
     validateWorktreeName(name);
-    const branch = `worktree-${name}`;
-    const worktreesRoot = join(repoRoot, ".claude", "worktrees");
-    await mkdir(worktreesRoot, { recursive: true });
-    const wtPath = join(worktreesRoot, name);
-
-    const base = await worktreeBase(repoRoot);
-    await git(["worktree", "add", "-b", branch, wtPath, base], repoRoot, signal);
-    await copyWorktreeIncludes(repoRoot, wtPath);
+    const { path: wtPath, branch, base } = await createWorktree(repoRoot, name, signal);
     const resolvedWt = await realpath(wtPath).catch(() => resolve(wtPath));
     const originalCwd = await realpath(currentCwd).catch(() => resolve(currentCwd));
 

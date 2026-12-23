@@ -1,6 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
 import {
   parseFrontmatter,
   stripFrontmatter,
@@ -13,9 +12,11 @@ import { ALLOW_USAGE_CREDITS_ENV, usageCreditsAllowed } from "./billing.ts";
 import { usesApiKeyLogin } from "./cache-retention.ts";
 import { claudeConfigDir } from "./claude-md.ts";
 import { captureClaudeCodeRequest } from "./claude-prompt.ts";
-import { activePrimaryCwd } from "./claude-tools/state.ts";
+import { claudeSettingsFiles, readClaudeSettings, saveClaudeSettings } from "./claude-settings.ts";
+import { activePrimaryCwd, DEFAULT_SESSION_KEY, sessionKey as currentSessionKey } from "./claude-tools/state.ts";
 import { claudeCodeEnv, envFlagEnabled } from "./env.ts";
 import { PROVIDER_ID, resolvedModelId, supportsFastMode } from "./model-catalog.ts";
+import { answer, contentText } from "./shared.ts";
 
 /** Anthropic beta header enabling fast mode (`speed: "fast"`). Verified against Claude Code 2.1.352. */
 export const FAST_MODE_BETA = "fast-mode-2026-02-01";
@@ -57,41 +58,17 @@ const FALLBACK_STYLE_PROMPTS: Record<string, string> = {
     "# Output Style: Proactive\nWork proactively and autonomously: execute immediately with reasonable assumptions, minimize routine interruptions, prefer action over planning, and still confirm before destructive or external actions.",
 };
 
-function localSettingsFile(cwd: string): string {
-  return join(cwd, ".claude", "settings.local.json");
-}
-
 /** `outputStyle` from Claude Code's settings files, where /output-style saves it; the most specific file wins. */
 function savedOutputStyle(cwd: string): string | undefined {
-  for (const path of [localSettingsFile(cwd), join(cwd, ".claude", "settings.json"), join(claudeConfigDir(), "settings.json")]) {
-    try {
-      const style: unknown = JSON.parse(readFileSync(path, "utf8"))?.outputStyle;
-      if (typeof style === "string" && style.trim()) return style.trim();
-    } catch {
-      // No such file, or not JSON.
-    }
-  }
-  return undefined;
+  return claudeSettingsFiles(cwd)
+    .map((file) => readClaudeSettings(file).outputStyle)
+    .find((style): style is string => typeof style === "string" && !!style.trim())
+    ?.trim();
 }
 
 /** Save the style for the project, as Claude Code does. Returns false when that can't be done safely. */
 function saveOutputStyle(cwd: string, outputStyle: string): boolean {
-  const path = localSettingsFile(cwd);
-  try {
-    let settings: unknown = {};
-    try {
-      settings = JSON.parse(readFileSync(path, "utf8"));
-    } catch (error) {
-      // A file that is there but can't be read keeps what it holds.
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
-    }
-    if (!settings || typeof settings !== "object" || Array.isArray(settings)) return false;
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, `${JSON.stringify({ ...settings, outputStyle }, null, 2)}\n`, "utf8");
-    return true;
-  } catch {
-    return false;
-  }
+  return saveClaudeSettings(claudeSettingsFiles(cwd)[0], (settings) => ({ ...settings, outputStyle }));
 }
 
 function defaultOptions(cwd?: string, env: Record<string, string | undefined> = process.env): ClaudeSessionOptions {
@@ -118,23 +95,11 @@ export function fastModePaid(env: Record<string, string | undefined> = claudeCod
   return usageCreditsAllowed(env) || usesApiKeyLogin();
 }
 
-/** Tell the user a command's result: `pi -p` prints it, as `claude -p` does. */
-function answer(ctx: ExtensionCommandContext, text: string, level: "info" | "warning" = "info"): void {
-  if (ctx.mode === "print") writeSync(1, `${text}\n`);
-  else ctx.ui.notify(text, level);
-}
-
-const DEFAULT_SESSION_KEY = "__default__";
 const optionsBySession = new Map<string, ClaudeSessionOptions>();
 let activeSessionKey = DEFAULT_SESSION_KEY;
 
 function sessionKey(ctx?: Partial<ExtensionContext> | string): string {
-  if (typeof ctx === "string") return ctx || DEFAULT_SESSION_KEY;
-  try {
-    return ctx?.sessionManager?.getSessionId?.() || DEFAULT_SESSION_KEY;
-  } catch {
-    return DEFAULT_SESSION_KEY;
-  }
+  return typeof ctx === "string" ? ctx || DEFAULT_SESSION_KEY : currentSessionKey(ctx);
 }
 
 /** Read current fast-mode and output-style options for a session. */
@@ -285,14 +250,7 @@ function extractOutputStyleBlock(payload: unknown, styleName: string): string | 
   for (const msg of messages) {
     if (!msg || typeof msg !== "object" || (msg as { role?: unknown }).role !== "system") continue;
     const content = (msg as { content?: unknown }).content;
-    const text =
-      typeof content === "string"
-        ? content
-        : Array.isArray(content)
-          ? content
-              .map((b) => (b && typeof b === "object" && typeof (b as { text?: unknown }).text === "string" ? (b as { text: string }).text : ""))
-              .join("\n")
-          : "";
+    const text = contentText(content);
     const start = text.indexOf(heading);
     if (start < 0) continue;
     const slice = text.slice(start);

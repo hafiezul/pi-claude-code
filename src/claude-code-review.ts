@@ -63,13 +63,12 @@ export async function formatCodeReview(input: CaptureInput & { args?: string; re
       ...capture,
       what: "Claude Code's /code-review result",
       prompt: typed,
-      reply: report,
-      accept: (payload) => {
+      answer: (payload) => {
         try {
           parseCapturedCommand(payload, typed);
-          return true;
+          return { type: "text", text: report };
         } catch {
-          return false;
+          return undefined;
         }
       },
       settings: commandSettings(),

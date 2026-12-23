@@ -25,12 +25,17 @@ const BUILTIN_ANTHROPIC_MODELS: Record<string, Model<"anthropic-messages">> = Ob
   getBuiltinModels("anthropic").map((model) => [model.id, model]),
 );
 const BASE_URL = "process://claude-code";
-const NATIVE_ROUTE_BY_ID = new Map<string, string>();
-const NATIVE_TOOL_CHANGES_BY_ID = new Map<string, boolean>();
-const EFFORT_MESSAGES_BY_ID = new Map<string, boolean>();
-const ADAPTIVE_THINKING_BY_ID = new Map<string, boolean>();
-const DISABLED_THINKING_BY_ID = new Map<string, boolean>();
-const FAST_MODE_BY_ID = new Map<string, boolean>();
+
+/** What a discovered model is started with and can do. */
+interface DiscoveredRoute {
+  name: string;
+  toolChanges: boolean;
+  effortMessages: boolean;
+  adaptiveThinking: boolean;
+  disabledThinking: boolean;
+  fastMode: boolean;
+}
+const ROUTE_BY_ID = new Map<string, DiscoveredRoute>();
 
 /** What the models of the fallback catalog have in common. */
 const CURRENT_MODEL = {
@@ -187,30 +192,26 @@ export function modelFromDiscovery(info: DiscoveredClaudeModel): ClaudeCodeModel
   const id = canonicalModelId(info);
   const builtinId = id === "default" ? withoutContextSuffix(info.resolvedModel || "") : id;
   const builtin = builtinModel(builtinId);
-  NATIVE_ROUTE_BY_ID.set(id, discoveredRoute(info));
-  NATIVE_TOOL_CHANGES_BY_ID.set(id, builtin?.compat?.supportsMidConvoToolChanges === true);
-  EFFORT_MESSAGES_BY_ID.set(id, builtin?.compat?.supportsMidConvoEffort === true);
-  ADAPTIVE_THINKING_BY_ID.set(id, info.supportsAdaptiveThinking === true);
-  FAST_MODE_BY_ID.set(id, info.supportsFastMode === true);
-  DISABLED_THINKING_BY_ID.set(
-    id,
+  ROUTE_BY_ID.set(id, {
+    name: discoveredRoute(info),
+    toolChanges: builtin?.compat?.supportsMidConvoToolChanges === true,
+    effortMessages: builtin?.compat?.supportsMidConvoEffort === true,
+    adaptiveThinking: info.supportsAdaptiveThinking === true,
+    fastMode: info.supportsFastMode === true,
     // Honor Claude Code's explicit `supportsThinkingOff` when reported (2.1.352+).
     // Otherwise Pi marks models that reject `thinking.type: disabled` with `off: null`,
     // and unknown adaptive models are assumed unable to disable thinking.
-    typeof info.supportsThinkingOff === "boolean"
-      ? info.supportsThinkingOff
-      : builtin
-        ? builtin.thinkingLevelMap?.off !== null
-        : info.supportsAdaptiveThinking !== true,
-  );
+    disabledThinking:
+      info.supportsThinkingOff ?? (builtin ? builtin.thinkingLevelMap?.off !== null : info.supportsAdaptiveThinking !== true),
+  });
   return builtin ? fromBuiltin(info, id, builtin) : fallbackModel(info, id);
 }
 
 export const CLAUDE_CODE_MODELS: ClaudeCodeModel[] = FALLBACK_DISCOVERY.map((info) => modelFromDiscovery(info));
 
 export function nativeModel(model: string): string {
-  const direct = NATIVE_ROUTE_BY_ID.get(model);
-  if (direct) return direct;
+  const direct = ROUTE_BY_ID.get(model);
+  if (direct) return direct.name;
   if (model === "default") return model;
   const canonical = canonicalRoute(model);
   return model.endsWith("[1m]") ? `${canonical}[1m]` : canonical;
@@ -236,55 +237,40 @@ function canonicalRoute(model: string): string {
   return ALIASES[withoutSuffix] ?? withoutSuffix;
 }
 
+function knownRoute(model: string): DiscoveredRoute | undefined {
+  return ROUTE_BY_ID.get(model) ?? ROUTE_BY_ID.get(canonicalRoute(model));
+}
+
 /**
  * Whether this model has adaptive thinking: as Claude Code reports it or, without discovery,
  * as Pi's catalog does. Unknown models are assumed to support it.
  */
 export function supportsAdaptiveThinking(model: string): boolean {
-  const canonical = canonicalRoute(model);
-  const known = ADAPTIVE_THINKING_BY_ID.get(model) ?? ADAPTIVE_THINKING_BY_ID.get(canonical);
-  if (known !== undefined) return known;
-  const builtin = builtinModel(canonical);
+  const known = knownRoute(model);
+  if (known) return known.adaptiveThinking;
+  const builtin = builtinModel(canonicalRoute(model));
   return builtin ? builtin.compat?.forceAdaptiveThinking === true : true;
 }
 
 /** Whether the API accepts `thinking: { type: "disabled" }` for this model. */
 export function supportsDisabledThinking(model: string): boolean {
-  const canonical = canonicalRoute(model);
-  const known = DISABLED_THINKING_BY_ID.get(model) ?? DISABLED_THINKING_BY_ID.get(canonical);
-  if (known !== undefined) return known;
-  const builtin = builtinModel(canonical);
+  const known = knownRoute(model);
+  if (known) return known.disabledThinking;
+  const builtin = builtinModel(canonicalRoute(model));
   return builtin ? builtin.thinkingLevelMap?.off !== null : !supportsAdaptiveThinking(model);
 }
 
 /** Whether Anthropic currently accepts native mid-conversation tool blocks for this route. */
 export function supportsNativeToolChanges(model: string): boolean {
-  const canonical = canonicalRoute(model);
-  return (
-    NATIVE_TOOL_CHANGES_BY_ID.get(model) ??
-    NATIVE_TOOL_CHANGES_BY_ID.get(canonical) ??
-    builtinModel(canonical)?.compat?.supportsMidConvoToolChanges === true
-  );
+  return knownRoute(model)?.toolChanges ?? builtinModel(canonicalRoute(model))?.compat?.supportsMidConvoToolChanges === true;
 }
 
 /** Whether Anthropic accepts per-message effort (`role: "system"` + `output_config`) for this route. */
 export function supportsEffortMessages(model: string): boolean {
-  const canonical = canonicalRoute(model);
-  return (
-    EFFORT_MESSAGES_BY_ID.get(model) ??
-    EFFORT_MESSAGES_BY_ID.get(canonical) ??
-    builtinModel(canonical)?.compat?.supportsMidConvoEffort === true
-  );
+  return knownRoute(model)?.effortMessages ?? builtinModel(canonicalRoute(model))?.compat?.supportsMidConvoEffort === true;
 }
 
 /** Whether Claude Code reports fast mode (`speed: "fast"`) support for this model. */
 export function supportsFastMode(model: string): boolean {
-  const canonical = canonicalRoute(model);
-  return FAST_MODE_BY_ID.get(model) ?? FAST_MODE_BY_ID.get(canonical) ?? false;
-}
-
-export function modelForDiscoveredRoute(route: string, label?: string): ClaudeCodeModel | undefined {
-  const canonical = withoutContextSuffix(ALIASES[withoutContextSuffix(route)] ?? route);
-  const known = CLAUDE_CODE_MODELS.find((model) => model.id === canonical);
-  return known ? { ...known, name: label ? `${label} (Claude Code)` : known.name } : undefined;
+  return knownRoute(model)?.fastMode ?? false;
 }

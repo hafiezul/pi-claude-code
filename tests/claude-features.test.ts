@@ -733,19 +733,6 @@ test("/fast and /output-style need a claude-code model; other providers' Claude 
   assert.equal(fastModeSupported(undefined), false);
 });
 
-test("resolveAgentModel preserves Bedrock regional prefixes on the same provider", () => {
-  const available = [
-    { provider: "amazon-bedrock", id: "anthropic.claude-sonnet-5-5" },
-    { provider: "amazon-bedrock", id: "eu.anthropic.claude-sonnet-5-5" },
-    { provider: "amazon-bedrock", id: "us.anthropic.claude-sonnet-5-5" },
-  ];
-  const ctx = {
-    model: { provider: "amazon-bedrock", id: "us.anthropic.claude-opus-5-5" },
-    modelRegistry: { getAvailable: () => available },
-  } as any;
-  assert.equal(resolveAgentModel("sonnet", ctx), "amazon-bedrock/us.anthropic.claude-sonnet-5-5");
-});
-
 test("resolveAgentModel never crosses to another provider for an alias", () => {
   const available = [
     { provider: "claude-code", id: "claude-haiku-5-5" },

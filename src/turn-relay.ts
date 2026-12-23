@@ -1,8 +1,9 @@
 import * as http from "node:http";
 import * as https from "node:https";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import type { AddressInfo } from "node:net";
-import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage } from "./native-types.ts";
+import type { AnthropicStreamEvent, NativeMessage } from "./native-types.ts";
 
 function copy<T>(value: T): T {
   return structuredClone(value);
@@ -366,28 +367,15 @@ export class TurnRelay {
   }
 
   private async waitForDrain(response: http.ServerResponse): Promise<void> {
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        response.off("drain", onDrain);
-        response.off("close", onClose);
-        response.off("error", onError);
-      };
-      const onDrain = () => {
-        cleanup();
-        resolve();
-      };
-      const onClose = () => {
-        cleanup();
-        reject(new Error("Claude Code disconnected from the turn relay"));
-      };
-      const onError = (error: Error) => {
-        cleanup();
-        reject(error);
-      };
-      response.once("drain", onDrain);
-      response.once("close", onClose);
-      response.once("error", onError);
+    const done = new AbortController();
+    const closed = once(response, "close", { signal: done.signal }).then(() => {
+      throw new Error("Claude Code disconnected from the turn relay");
     });
+    try {
+      await Promise.race([once(response, "drain", { signal: done.signal }), closed]);
+    } finally {
+      done.abort();
+    }
   }
 
   private async readBody(request: http.IncomingMessage): Promise<Buffer> {

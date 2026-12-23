@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { killProcessTree } from "./claude-cli.ts";
 import { claudeConfigDir } from "./claude-md.ts";
+import { claudeSettingsFiles, readClaudeSettings } from "./claude-settings.ts";
+import { isRecord } from "./shared.ts";
 
 /** Opt-in env var enabling Claude Code `.claude/settings*.json` PreToolUse / PostToolUse hooks in Pi. */
 export const HOOKS_ENV = "PI_CLAUDE_CODE_HOOKS";
@@ -35,10 +35,6 @@ export interface HookRunResult {
   reason?: string;
   updatedInput?: Record<string, unknown>;
   additionalContext: string[];
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 function parseMatcherGroups(raw: unknown): HookMatcherGroup[] {
@@ -75,23 +71,10 @@ export async function loadClaudeSettingsHooks(
   configDir: string = claudeConfigDir(),
 ): Promise<LoadedClaudeHooks> {
   const result: LoadedClaudeHooks = { PreToolUse: [], PostToolUse: [] };
-  const paths = [
-    join(configDir, "settings.json"),
-    join(cwd, ".claude", "settings.json"),
-    join(cwd, ".claude", "settings.local.json"),
-  ];
-  for (const path of paths) {
-    const raw = await readFile(path, "utf8").catch(() => undefined);
-    if (!raw) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      continue;
-    }
-    if (!isRecord(parsed) || !isRecord(parsed.hooks)) continue;
-    result.PreToolUse.push(...parseMatcherGroups(parsed.hooks.PreToolUse));
-    result.PostToolUse.push(...parseMatcherGroups(parsed.hooks.PostToolUse));
+  for (const { hooks } of claudeSettingsFiles(cwd, configDir).reverse().map(readClaudeSettings)) {
+    if (!isRecord(hooks)) continue;
+    result.PreToolUse.push(...parseMatcherGroups(hooks.PreToolUse));
+    result.PostToolUse.push(...parseMatcherGroups(hooks.PostToolUse));
   }
   return result;
 }

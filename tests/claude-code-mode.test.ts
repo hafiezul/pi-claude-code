@@ -40,7 +40,7 @@ import {
   readWithinLimit,
   replaceAll,
   resolveToolPath,
-} from "../src/claude-tools/tools.ts";
+} from "../src/claude-tools/core.ts";
 import { bindToolRuntime } from "../src/claude-tools/state.ts";
 import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
 import { streamClaudeCode } from "../src/stream.ts";

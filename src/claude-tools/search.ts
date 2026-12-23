@@ -2,47 +2,8 @@ import { spawn } from "node:child_process";
 import { readdir, stat } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { defineTool } from "@earendil-works/pi-coding-agent";
-/** Zero-dependency glob matcher supporting **, *, ?, {a,b}, and character classes. */
-export function matchGlob(filePath: string, pattern: string): boolean {
-  const normalized = filePath.split("\\").join("/");
-  const target = pattern.includes("/") ? normalized : normalized.split("/").pop() ?? normalized;
-  let regex = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (ch === "*" && pattern[i + 1] === "*") {
-      if (pattern[i + 2] === "/") {
-        regex += "(?:.*/)?";
-        i += 2;
-      } else {
-        regex += ".*";
-        i += 1;
-      }
-    } else if (ch === "*") {
-      regex += "[^/]*";
-    } else if (ch === "?") {
-      regex += "[^/]";
-    } else if (ch === "{") {
-      const close = pattern.indexOf("}", i + 1);
-      if (close > i) {
-        const alts = pattern
-          .slice(i + 1, close)
-          .split(",")
-          .map((alt) => alt.replace(/[.*+?^$|()\[\]\\]/gu, "\\$&"));
-        regex += `(?:${alts.join("|")})`;
-        i = close;
-      } else {
-        regex += "\\{";
-      }
-    } else if (/[.+^$|()\[\]\\]/u.test(ch)) {
-      regex += `\\${ch}`;
-    } else {
-      regex += ch;
-    }
-  }
-  regex += "$";
-  return new RegExp(regex, "u").test(target);
-}
 import { Type } from "typebox";
+import { matchGlob } from "../claude-md.ts";
 import { resolveToolPath } from "./core.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { activePrimaryCwd } from "./state.ts";

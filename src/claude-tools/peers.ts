@@ -2,7 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { claudeConfigDir } from "../claude-md.ts";
+import { claudeSettingsFiles, readClaudeSettings } from "../claude-settings.ts";
+import { processAlive } from "../shared.ts";
 import { activePrimaryCwd, emitBackgroundMessage, getSessionState } from "./state.ts";
 import { isSubagent } from "./subagent-env.ts";
 
@@ -67,14 +68,6 @@ function folder(): string | undefined {
 }
 
 const refOf = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 6);
-const alive = (pid: number) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-};
 
 function readEntry(path: string): SessionEntry | undefined {
   try {
@@ -91,7 +84,7 @@ function listSessions(): SessionEntry[] {
   return readdirSync(path).flatMap((name) => {
     if (!name.endsWith(".json")) return [];
     const entry = readEntry(join(path, name));
-    if (entry && alive(entry.pid)) return [entry];
+    if (entry && processAlive(entry.pid)) return [entry];
     for (const file of [name, name.replace(/json$/u, "inbox")]) rmSync(join(path, file), { force: true });
     return [];
   });
@@ -112,16 +105,8 @@ function post(id: string, item: InboxItem): void {
 
 /** `crossSessionInbound` from Claude Code's settings files. A project can only refuse. */
 function inboundSetting(cwd: string): "accept" | "hold" | "refuse" {
-  const read = (file: string): unknown => {
-    try {
-      return (JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>)?.crossSessionInbound;
-    } catch {
-      return undefined;
-    }
-  };
-  const project = [read(join(cwd, ".claude", "settings.local.json")), read(join(cwd, ".claude", "settings.json"))];
-  if (project.includes("refuse")) return "refuse";
-  const user = read(join(claudeConfigDir(), "settings.json"));
+  const [local, project, user] = claudeSettingsFiles(cwd).map((file) => readClaudeSettings(file).crossSessionInbound);
+  if (local === "refuse" || project === "refuse") return "refuse";
   return user === "refuse" || user === "hold" ? user : "accept";
 }
 

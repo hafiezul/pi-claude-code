@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import type { ChildProcess } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import {
@@ -22,8 +23,9 @@ import {
   type ClaudeCodeToolName,
 } from "./claude-tools/names.ts";
 import { claudeConfigDir } from "./claude-md.ts";
-import { offeredWorkflows } from "./workflow-settings.ts";
+import { offeredWorkflows } from "./claude-settings.ts";
 import { envFlagEnabled } from "./env.ts";
+import { contentText, isRecord } from "./shared.ts";
 
 /**
  * Claude Code's own system prompt and tool definitions, read for this extension's
@@ -58,16 +60,6 @@ export interface ClaudeCodePrompt {
 const BILLING_HEADER = /^x-anthropic-billing-header:/u;
 // Claude Code's token budget for its own session; meaningless outside it.
 const TOTAL_TOKENS = /\s*<total_tokens>[^<]*<\/total_tokens>\s*/gu;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-function contentText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content.map((block) => (isRecord(block) && typeof block.text === "string" ? block.text : "")).join("\n");
-}
 
 function withoutTotalTokens(text: string): string {
   return text.replace(TOTAL_TOKENS, "\n\n").trim();
@@ -156,37 +148,6 @@ export interface CaptureInput {
   timeoutMs?: number;
 }
 
-/** Claude Code's command line for a run against the local recorder. */
-function recorderArgs(input: {
-  model?: string;
-  effort?: string;
-  extraArgs: string[];
-  settingsPath: string;
-  prompt: string;
-  permissionMode?: string;
-  maxTurns?: number;
-}): string[] {
-  return [
-    "-p",
-    ...(input.model ? ["--model", input.model] : []),
-    ...(input.effort ? ["--effort", input.effort] : []),
-    "--tools",
-    CLAUDE_CODE_ACTIVE_TOOL_NAMES.join(","),
-    ...input.extraArgs,
-    "--settings",
-    input.settingsPath,
-    "--setting-sources",
-    "",
-    "--strict-mcp-config",
-    "--max-turns",
-    String(input.maxTurns ?? 1),
-    "--permission-mode",
-    input.permissionMode ?? "dontAsk",
-    "--no-session-persistence",
-    input.prompt,
-  ];
-}
-
 /** What the recorder answers a request with, as the model's whole answer. */
 export type RecorderAnswer = { type: "text"; text: string } | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> };
 
@@ -217,167 +178,37 @@ function answerWith(response: http.ServerResponse, payload: Record<string, unkno
   response.end(events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join(""));
 }
 
-/**
- * Run Claude Code once with `prompt` against a local server that answers the first
- * request `accept` takes with `reply` as the model's whole answer, and every other
- * request with an error, and return what `claude -p` prints as its result. That
- * is how Claude Code presents an answer it post-processes (code-review's findings).
- * Nothing reaches Anthropic.
- */
-export async function replayClaudeCodeRequest(
-  input: CaptureInput & {
-    what: string;
-    prompt: string;
-    reply: string;
-    accept: (payload: unknown) => boolean;
-    settings?: Record<string, unknown>;
-  },
-): Promise<string> {
-  const command = await readyClaudeCommand({ ...process.env, ...input.env }, input.signal);
-  const prefix = `/capture/${randomBytes(24).toString("base64url")}`;
-  const root = await mkdtemp(join(tmpdir(), "pi-claude-code-replay-"));
-  let server: http.Server | undefined;
-  let child: ChildProcess | undefined;
-  let timer: NodeJS.Timeout | undefined;
-  let onAbort: (() => void) | undefined;
-
-  try {
-    const settingsPath = join(root, "settings.json");
-    await writeFile(settingsPath, JSON.stringify({ ...(input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES])), ...offeredWorkflows(input.cwd ?? process.cwd()) }), "utf8");
-
-    let answered = false;
-    server = http.createServer((request, response) => {
-      const url = new URL(request.url ?? "/", "http://127.0.0.1");
-      if (request.method !== "POST" || url.pathname !== `${prefix}/v1/messages` || request.headers.origin) {
-        response.writeHead(404).end();
-        return;
-      }
-      const chunks: Buffer[] = [];
-      request.on("data", (chunk: Buffer) => chunks.push(chunk));
-      request.on("end", () => {
-        let payload: unknown;
-        try {
-          payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        } catch {
-          payload = undefined;
-        }
-        if (!answered && isRecord(payload) && input.accept(payload)) {
-          answered = true;
-          answerWith(response, payload, { type: "text", text: input.reply });
-          return;
-        }
-        response.writeHead(400, { "content-type": "application/json", "content-length": CAPTURE_REJECTION.length }).end(CAPTURE_REJECTION);
-      });
-    });
-    await new Promise<void>((resolve, reject) => {
-      server!.once("error", reject);
-      server!.listen(0, "127.0.0.1", () => resolve());
-    });
-    const { port } = server.address() as AddressInfo;
-
-    const env = { ...captureEnvironment(input.env), ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}${prefix}` };
-    // Claude Code formats code-review's findings in its stream-json result; its plain json result keeps the raw text.
-    const args = recorderArgs({ model: input.model, effort: input.effort, extraArgs: ["--output-format", "stream-json", "--verbose"], settingsPath, prompt: input.prompt });
-    child = spawnCommand(command, args, {
-      cwd: input.cwd,
-      env,
-      detached: process.platform !== "win32",
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    // Only the result event is kept: the others repeat the whole prompt.
-    let pending = "";
-    let result: unknown;
-    let stdout = "";
-    let stderr = "";
-    const readLine = (line: string) => {
-      if (!line.includes('"result"')) return;
-      try {
-        const event: unknown = JSON.parse(line);
-        if (isRecord(event) && event.type === "result") result = event;
-      } catch {
-        // Not an event.
-      }
-    };
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => {
-      stdout = (stdout + chunk).slice(-4_000);
-      pending += chunk;
-      let newline: number;
-      while ((newline = pending.indexOf("\n")) >= 0) {
-        readLine(pending.slice(0, newline));
-        pending = pending.slice(newline + 1);
-      }
-    });
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => (stderr = (stderr + chunk).slice(-4_000)));
-
-    const failure = (why: string) => {
-      const said = (stderr || stdout).trim().slice(-1_000);
-      return new Error(`Couldn't read ${input.what}: ${why}.${said ? ` Claude Code said: ${said}` : ""}`);
-    };
-    const finished = new Promise<string>((resolve, reject) => {
-      child!.once("error", reject);
-      child!.once("close", () => {
-        if (pending.trim()) readLine(pending);
-        if (!answered) reject(failure("Claude Code never asked for the answer"));
-        else if (result === undefined) reject(failure("Claude Code printed no result"));
-        else if (!isRecord(result) || result.is_error === true || typeof result.result !== "string") reject(failure("Claude Code reported an error"));
-        else resolve(result.result);
-      });
-    });
-    const stopped = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(failure("Claude Code took too long")), input.timeoutMs ?? 60_000);
-      onAbort = () => reject(input.signal?.reason ?? new Error("Aborted"));
-      if (input.signal?.aborted) onAbort();
-      else input.signal?.addEventListener("abort", onAbort, { once: true });
-    });
-    return await Promise.race([finished, stopped]);
-  } finally {
-    clearTimeout(timer);
-    if (onAbort) input.signal?.removeEventListener("abort", onAbort);
-    if (child && child.exitCode === null) killProcessTree(child);
-    if (server) {
-      server.closeAllConnections?.();
-      await new Promise<void>((resolve) => server!.close(() => resolve()));
-    }
-    await rm(root, { recursive: true, force: true });
-  }
+interface RecorderInput extends CaptureInput {
+  /** Names the result in error messages. */
+  what: string;
+  prompt: string;
+  /** Extra arguments; `root` is a private temporary folder for files they name. */
+  args?: (root: string) => Promise<string[]>;
+  /** Claude Code settings; by default every Claude Code tool call is denied. */
+  settings?: Record<string, unknown>;
+  permissionMode?: string;
+  /** The model's answer to a request. Only the first answer is given. */
+  answer?: (payload: Record<string, unknown>) => RecorderAnswer | undefined;
 }
 
 /**
- * Run Claude Code once with `prompt` against a local server that records its
- * requests and answers each with an error, and return what `parse` reads from
- * the first request it accepts (Claude Code may retry in another shape). With
- * `answer`, the first request it takes gets that as the model's answer instead, so
- * `parse` can read what Claude Code makes of it. Nothing reaches Anthropic. `what`
- * names the result in error messages.
+ * Run Claude Code once with `prompt` against a local server that records its requests
+ * and answers each with an error, except the one `answer` takes. Returns what `parse`
+ * reads from the first request it accepts that got an error, or, without `parse`, the
+ * result Claude Code prints. Nothing reaches Anthropic.
  */
-export async function captureClaudeCodeRequest<T>(
-  input: CaptureInput & {
-    what: string;
-    prompt: string;
-    parse: (payload: unknown) => T;
-    /** Extra arguments; `root` is a private temporary folder for files they name. */
-    args?: (root: string) => Promise<string[]>;
-    /** Claude Code settings; by default every Claude Code tool call is denied. */
-    settings?: Record<string, unknown>;
-    permissionMode?: string;
-    answer?: (payload: Record<string, unknown>) => RecorderAnswer | undefined;
-  },
-): Promise<T> {
+async function runRecorder<T>(input: RecorderInput & { maxTurns: number; parse?: (payload: unknown) => T }): Promise<T | string> {
   const command = await readyClaudeCommand({ ...process.env, ...input.env }, input.signal);
   const prefix = `/capture/${randomBytes(24).toString("base64url")}`;
   const root = await mkdtemp(join(tmpdir(), "pi-claude-code-prompt-"));
   let server: http.Server | undefined;
   let child: ChildProcess | undefined;
-  let output = "";
   let timer: NodeJS.Timeout | undefined;
   let onAbort: (() => void) | undefined;
 
   try {
     const settingsPath = join(root, "settings.json");
-    // Claude Code gets no answer, so it never calls a tool; the deny rules hold anyway.
+    // Claude Code gets no answer that calls a tool it may run; the deny rules hold anyway.
     const settings = { ...(input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES])), ...offeredWorkflows(input.cwd ?? process.cwd()) };
     await writeFile(settingsPath, JSON.stringify(settings), "utf8");
     const extraArgs = (await input.args?.(root)) ?? [];
@@ -410,7 +241,7 @@ export async function captureClaudeCodeRequest<T>(
         response
           .writeHead(400, { "content-type": "application/json", "content-length": CAPTURE_REJECTION.length })
           .end(CAPTURE_REJECTION);
-        if (payload === undefined) return;
+        if (payload === undefined || !input.parse) return;
         // Claude Code may retry in another shape after the error; the first full request wins.
         try {
           resolveCapture(input.parse(payload));
@@ -425,47 +256,81 @@ export async function captureClaudeCodeRequest<T>(
     });
     const { port } = server.address() as AddressInfo;
 
-    const env = { ...captureEnvironment(input.env), ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}${prefix}` };
-    const args = recorderArgs({
-      model: input.model,
-      effort: input.effort,
-      extraArgs,
+    const args = [
+      "-p",
+      ...(input.model ? ["--model", input.model] : []),
+      ...(input.effort ? ["--effort", input.effort] : []),
+      "--tools",
+      CLAUDE_CODE_ACTIVE_TOOL_NAMES.join(","),
+      ...extraArgs,
+      "--settings",
       settingsPath,
-      prompt: input.prompt,
-      permissionMode: input.permissionMode,
-      // The turn after the answer is the one to read.
-      maxTurns: input.answer ? 2 : 1,
-    });
+      "--setting-sources",
+      "",
+      "--strict-mcp-config",
+      "--max-turns",
+      String(input.maxTurns),
+      "--permission-mode",
+      input.permissionMode ?? "dontAsk",
+      "--no-session-persistence",
+      input.prompt,
+    ];
     child = spawnCommand(command, args, {
       // Claude Code's environment note names its working directory.
       cwd: input.cwd,
-      env,
+      env: { ...captureEnvironment(input.env), ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}${prefix}` },
       detached: process.platform !== "win32",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
     // Claude Code prints why it stopped without a request (a failed `!` command, an
     // unknown command) on stdout, and other problems on stderr.
+    let output = "";
+    let stderr = "";
     for (const stream of [child.stdout, child.stderr]) {
       stream?.setEncoding("utf8");
-      stream?.on("data", (chunk: string) => (output = (output + chunk).slice(-4_000)));
+      stream?.on("data", (chunk: string) => {
+        output = (output + chunk).slice(-4_000);
+        if (stream === child!.stderr) stderr = (stderr + chunk).slice(-4_000);
+      });
+    }
+    let result: Record<string, unknown> | undefined;
+    if (!input.parse) {
+      // Only the result event is kept: the others repeat the whole prompt.
+      createInterface({ input: child.stdout! }).on("line", (line) => {
+        if (!line.includes('"result"')) return;
+        try {
+          const event: unknown = JSON.parse(line);
+          if (isRecord(event) && event.type === "result") result = event;
+        } catch {
+          // Not an event.
+        }
+      });
     }
 
     const failure = (why: string) => {
       const reason = lastError instanceof Error ? ` ${lastError.message}.` : "";
-      const said = output.trim() ? ` Claude Code said: ${output.trim()}` : "";
-      return new Error(`Couldn't read ${input.what}: ${why}.${reason}${said}`);
+      const said = (input.parse ? output : (stderr || output).slice(-1_000)).trim();
+      return new Error(`Couldn't read ${input.what}: ${why}.${reason}${said ? ` Claude Code said: ${said}` : ""}`);
     };
-    const exited = new Promise<never>((_, reject) => {
+    const finished = new Promise<string>((resolve, reject) => {
       child!.once("error", reject);
-      child!.once("exit", (code) => reject(failure(`Claude Code exited (code ${code ?? "none"})`)));
+      if (input.parse) child!.once("exit", (code) => reject(failure(`Claude Code exited (code ${code ?? "none"})`)));
+      else
+        child!.once("close", () => {
+          if (!answered) reject(failure("Claude Code never asked for the answer"));
+          else if (!result) reject(failure("Claude Code printed no result"));
+          else if (result.is_error === true || typeof result.result !== "string") reject(failure("Claude Code reported an error"));
+          else resolve(result.result);
+        });
     });
     const stopped = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(failure("Claude Code took too long")), input.timeoutMs ?? 60_000);
       onAbort = () => reject(input.signal?.reason ?? new Error("Aborted"));
-      input.signal?.addEventListener("abort", onAbort, { once: true });
+      if (input.signal?.aborted) onAbort();
+      else input.signal?.addEventListener("abort", onAbort, { once: true });
     });
-    return await Promise.race([captured, exited, stopped]);
+    return await Promise.race([captured, finished, stopped]);
   } finally {
     clearTimeout(timer);
     if (onAbort) input.signal?.removeEventListener("abort", onAbort);
@@ -476,6 +341,25 @@ export async function captureClaudeCodeRequest<T>(
     }
     await rm(root, { recursive: true, force: true });
   }
+}
+
+/**
+ * Give Claude Code `answer` as the model's whole answer and return what `claude -p`
+ * prints as its result. That is how Claude Code presents an answer it post-processes
+ * (code-review's findings).
+ */
+export async function replayClaudeCodeRequest(input: RecorderInput & Required<Pick<RecorderInput, "answer">>): Promise<string> {
+  // Claude Code formats code-review's findings in its stream-json result; its plain json result keeps the raw text.
+  return runRecorder<never>({ ...input, args: async () => ["--output-format", "stream-json", "--verbose"], maxTurns: 1 });
+}
+
+/**
+ * Return what `parse` reads from a request Claude Code makes for `prompt`. With
+ * `answer`, `parse` can read what Claude Code makes of that answer.
+ */
+export async function captureClaudeCodeRequest<T>(input: RecorderInput & { parse: (payload: unknown) => T }): Promise<T> {
+  // With an answer, the turn after it is the one to read.
+  return runRecorder({ ...input, maxTurns: input.answer ? 2 : 1 }) as Promise<T>;
 }
 
 function promptCacheEnabled(env: Record<string, string | undefined>): boolean {

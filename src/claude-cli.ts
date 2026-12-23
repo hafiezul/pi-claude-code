@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { access, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -10,6 +10,7 @@ import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { denyRulesForTools } from "./claude-tools/names.ts";
+import { contentText, isRecord } from "./shared.ts";
 import { claudeCodeToolsMode, envFlagEnabled } from "./env.ts";
 import { relayCacheControl, rememberBilling, requestRetention, type CacheControl, type CacheRetention } from "./cache-retention.ts";
 import type { DiscoveredClaudeModel } from "./model-catalog.ts";
@@ -796,18 +797,6 @@ function deriveInitialSystemMessages(messages: NativeRequestMessage[] | undefine
   return systems.length ? structuredClone(systems) : undefined;
 }
 
-function contentText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((block) =>
-      block && typeof block === "object" && typeof (block as Record<string, unknown>).text === "string"
-        ? ((block as Record<string, unknown>).text as string)
-        : "",
-    )
-    .join("");
-}
-
 /** Claude Code's date reminder, alone or as the last paragraph of another reminder. */
 const DATE_REMINDER = /(?:^|\n\n)(Today's date is \d{4}-\d{2}-\d{2}\.)\s*$/u;
 
@@ -822,12 +811,12 @@ function takeDateReminders(messages: NativeRequestMessage[], start: number): str
   };
   for (let index = start; index < messages.length; index++) {
     const message = messages[index]!;
-    if (message.role !== "system" || !contentText(message.content)) continue;
+    if (message.role !== "system" || !contentText(message.content, "")) continue;
     message.content =
       typeof message.content === "string"
         ? strip(message.content)
         : (message.content as unknown[]).flatMap((block) => {
-            if (!isBlock(block) || typeof block.text !== "string") return [block];
+            if (!isRecord(block) || typeof block.text !== "string") return [block];
             const text = strip(block.text);
             return text || text === block.text ? [{ ...block, text }] : [];
           });
@@ -877,7 +866,7 @@ const MAX_CACHE_BREAKPOINTS = 4;
 
 /** Markers on top-level entries: tools and system blocks are the only places they apply. */
 function countCacheBreakpoints(entries: unknown): number {
-  return Array.isArray(entries) ? entries.filter((entry) => isBlock(entry) && entry.cache_control).length : 0;
+  return Array.isArray(entries) ? entries.filter((entry) => isRecord(entry) && entry.cache_control).length : 0;
 }
 
 /**
@@ -891,9 +880,9 @@ function stripMessageCacheControl(message: NativeRequestMessage): void {
 /** A message's blocks, and with `nested` also those inside its tool results. */
 function messageBlocks(message: NativeRequestMessage, nested = false): ContentBlock[] {
   if (!Array.isArray(message.content)) return [];
-  return message.content.filter(isBlock).flatMap((block) =>
+  return message.content.filter(isRecord).flatMap((block) =>
     nested && block.type === "tool_result" && Array.isArray(block.content)
-      ? [block, ...block.content.filter(isBlock)]
+      ? [block, ...block.content.filter(isRecord)]
       : [block],
   );
 }
@@ -973,18 +962,14 @@ function replayBreakpoints(messages: NativeRequestMessage[]) {
 
 function hasMarkableContent(message: NativeRequestMessage): boolean {
   if (typeof message.content === "string") return message.content.length > 0;
-  return Array.isArray(message.content) && isBlock(message.content.at(-1));
+  return Array.isArray(message.content) && isRecord(message.content.at(-1));
 }
 
 type ContentBlock = Record<string, unknown>;
 
-function isBlock(value: unknown): value is ContentBlock {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
 /** The note a text block starts with after a downscaled image, mapping coordinates to the original. */
 function imageScaleNote(block: unknown): string | undefined {
-  if (!isBlock(block) || block.type !== "text" || typeof block.text !== "string") return undefined;
+  if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") return undefined;
   return /^\[Image: original \d+x\d+[^\]]*\]/u.exec(block.text)?.[0];
 }
 
@@ -994,7 +979,7 @@ function imageScaleNote(block: unknown): string | undefined {
  */
 function isMediaRemovedNote(block: unknown): boolean {
   return (
-    isBlock(block) &&
+    isRecord(block) &&
     block.type === "text" &&
     typeof block.text === "string" &&
     /^(?:<system-reminder>\n)?\[media removed: request limit\./u.test(block.text)
@@ -1003,7 +988,7 @@ function isMediaRemovedNote(block: unknown): boolean {
 
 /** Images in a message that Claude Code neither kept nor left a note for. */
 function countUnmarkedRemovals(canonical: unknown[], wire: unknown[]): number {
-  const isImage = (block: unknown) => isBlock(block) && block.type === "image";
+  const isImage = (block: unknown) => isRecord(block) && block.type === "image";
   const accounted = wire.filter((block) => isImage(block) || isMediaRemovedNote(block)).length;
   return Math.max(0, canonical.filter(isImage).length - accounted);
 }
@@ -1040,7 +1025,7 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
     for (const note of addedNotes.slice(cursor, end)) if (note) output.push({ type: "text", text: note });
   };
   for (const block of canonical) {
-    if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
+    if (!isRecord(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
     if (block.type === "image" && unmarkedRemovals > 0) {
       unmarkedRemovals -= 1;
       continue;
@@ -1051,7 +1036,7 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
       (candidate, position) =>
         (position >= cursor || block.type === "tool_result") &&
         !addedNotes[position] &&
-        isBlock(candidate) &&
+        isRecord(candidate) &&
         (candidate.type === block.type || (block.type === "image" && isMediaRemovedNote(candidate))) &&
         (block.type !== "tool_result" || candidate.tool_use_id === block.tool_use_id),
     );
@@ -1082,10 +1067,10 @@ function restoreToolInputs(messages: NativeRequestMessage[], frames: NativeFrame
     list.flatMap((message) => (message.role === "assistant" && Array.isArray(message.content) ? message.content : []));
   const inputs = new Map<unknown, unknown>();
   for (const block of blocksOf(frames.map((frame) => frame.message))) {
-    if (isBlock(block) && block.type === "tool_use") inputs.set(block.id, block.input);
+    if (isRecord(block) && block.type === "tool_use") inputs.set(block.id, block.input);
   }
   for (const block of blocksOf(messages)) {
-    if (isBlock(block) && block.type === "tool_use" && inputs.has(block.id)) block.input = inputs.get(block.id);
+    if (isRecord(block) && block.type === "tool_use" && inputs.has(block.id)) block.input = inputs.get(block.id);
   }
 }
 
@@ -1105,7 +1090,7 @@ function restoreCanonicalUserContent(messages: NativeRequestMessage[], frames: N
         ? [{ type: "text", text: message.content }]
         : [];
     // Keep Claude Code's breakpoint on this message even if it marked a dropped block.
-    const marker = (wire.findLast((block) => isBlock(block) && block.cache_control) as ContentBlock | undefined)
+    const marker = (wire.findLast((block) => isRecord(block) && block.cache_control) as ContentBlock | undefined)
       ?.cache_control;
     const content = alignCanonicalContent(canonical[index]!.message.content, wire, `user message ${index}`);
     if (marker && content.length) {
@@ -1162,11 +1147,11 @@ function splitSystemPrompt(
 ): boolean {
   if (!sessionPrompt || !Array.isArray(payload.system)) return false;
   const last: unknown = payload.system.at(-1);
-  if (!isBlock(last) || typeof last.text !== "string" || !last.text.endsWith(sessionPrompt)) return false;
+  if (!isRecord(last) || typeof last.text !== "string" || !last.text.endsWith(sessionPrompt)) return false;
   const at = last.text.length - sessionPrompt.length;
   if (at === 0) return false;
   const before = [...(Array.isArray(payload.tools) ? payload.tools : []), ...payload.system.slice(0, -1)];
-  for (const entry of before.filter((block) => isBlock(block) && block.cache_control).slice(1)) delete entry.cache_control;
+  for (const entry of before.filter((block) => isRecord(block) && block.cache_control).slice(1)) delete entry.cache_control;
   payload.system.splice(
     -1,
     1,
@@ -1202,8 +1187,8 @@ function normalizeCacheMarkers(
   const apply = (block: ContentBlock) => {
     if (block.cache_control !== undefined) block.cache_control = { ...marker };
   };
-  if (Array.isArray(payload.tools)) payload.tools.filter(isBlock).forEach(apply);
-  if (Array.isArray(payload.system)) payload.system.filter(isBlock).forEach(apply);
+  if (Array.isArray(payload.tools)) payload.tools.filter(isRecord).forEach(apply);
+  if (Array.isArray(payload.system)) payload.system.filter(isRecord).forEach(apply);
   for (const message of payload.messages ?? []) messageBlocks(message, true).forEach(apply);
 }
 
@@ -1281,7 +1266,7 @@ export function withoutReplayedThinking(messages: NativeRequestMessage[]): void 
   for (const message of messages) {
     if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
     const content = message.content.filter(
-      (block) => !isBlock(block) || (block.type !== "thinking" && block.type !== "redacted_thinking"),
+      (block) => !isRecord(block) || (block.type !== "thinking" && block.type !== "redacted_thinking"),
     );
     if (content.length > 0 && content.length !== message.content.length) message.content = content;
   }
@@ -1379,7 +1364,7 @@ export function rewriteInitialRequest(
     messages.splice(1, systemEnd - 1, ...(structuredClone(initialSystemMessages) as NativeRequestMessage[]));
 
     const initialText = initialSystemMessages
-      .map((message) => contentText((message as NativeRequestMessage).content))
+      .map((message) => contentText((message as NativeRequestMessage).content, ""))
       .join("\n");
     const initialEnd = 1 + initialSystemMessages.length;
     // After the date changes, Claude Code states the new one at the end of every request a
@@ -1391,7 +1376,7 @@ export function rewriteInitialRequest(
     if (newest && (stated ? newest !== stated : !initialText.includes(newest))) dates.added = newest;
 
     while (messages.at(-1)?.role === "system") {
-      const trailingText = contentText(messages.at(-1)?.content);
+      const trailingText = contentText(messages.at(-1)?.content, "");
       if (!trailingText || !initialText.includes(trailingText)) break;
       messages.pop();
     }
@@ -1403,7 +1388,7 @@ export function rewriteInitialRequest(
     messages = messages.filter((message, index) => {
       if (index < initialEnd || message.role !== "system") return true;
       if ((message as Record<string, unknown>).output_config) return true;
-      const text = contentText(message.content);
+      const text = contentText(message.content, "");
       return !text || !initialText.includes(text);
     });
     messages = placeReminders(messages, initialEnd, reminders);
@@ -1481,10 +1466,10 @@ function frameHistoryHash(frames: NativeFrame[]): string {
 function bringsToolImages(frame: NativeFrame): boolean {
   return frame.message.content.some(
     (block) =>
-      isBlock(block) &&
+      isRecord(block) &&
       block.type === "tool_result" &&
       Array.isArray(block.content) &&
-      block.content.some((part) => isBlock(part) && part.type === "image"),
+      block.content.some((part) => isRecord(part) && part.type === "image"),
   );
 }
 

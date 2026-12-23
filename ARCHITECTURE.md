@@ -283,12 +283,10 @@ ripgrep with no path argument reads stdin and would otherwise wait forever.
 
 `WebSearch` sends one Haiku request with Anthropic's server-side
 `web_search_20250305` tool and formats the `web_search_tool_result` links and
-text the way Claude Code does. On `claude-code` models it goes through
-`runClaudeRequest`, on the subscription the session already uses. As a
-safeguard on any other provider (the tool only runs in Claude Code mode) it
-only ever posts to that provider's own `/v1/messages` with the provider's own
-auth, and if that fails or the gateway lacks the server tool it returns a
-`<tool_use_error>`: it never falls back to the user's Claude Code subscription.
+text the way Claude Code does. It goes through `runClaudeRequest`, on the
+subscription the session already uses. The tool only runs in Claude Code mode;
+as a safeguard, on any other provider it returns a `<tool_use_error>` and never
+falls back to the user's Claude Code subscription.
 
 `WebFetch` sends an honest `pi-claude-code/0.1 (compatible; Pi coding agent)`
 User-Agent (`WEB_FETCH_USER_AGENT`) rather than posing as Claude Code, and
@@ -336,7 +334,7 @@ first two.
 `workflow-script.ts` reads and runs a script, `workflow.ts` does what its calls ask for.
 
 - **Availability.** Claude Code decides: captures get the user's `enableWorkflows`,
-  `disableWorkflows` and `workflowSizeGuideline` (`workflow-settings.ts`, part of the cache
+  `disableWorkflows` and `workflowSizeGuideline` (`claude-settings.ts`, part of the cache
   key), and `Workflow` is registered as hidden unless the captured tools include it.
 - **Checking.** `meta` is read by a small literal parser, never evaluated. Node's own parser
   finds syntax errors; `export` is blanked out, so lines and columns stay those of the file.
