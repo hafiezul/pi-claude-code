@@ -209,6 +209,13 @@ tool execution. In particular, it:
 - ties cancellation to the active upstream socket as well as the Claude Code
   process.
 
+The relay uses Node's shared HTTPS agent, which closes a connection after 5 seconds without a
+request. Keeping them for a minute would save a handshake of about 31 ms before the fifth of
+requests that follow a pause of 5 to 60 seconds. It isn't done: when the other side's own limit
+ends a connection just as a request goes out, that request is reset without a response (73 of
+160 requests in a local test at that moment). The relay can't tell whether Anthropic received
+it, so it couldn't send it again.
+
 ### System prompt layout
 
 Anthropic's cache matches from the start of the request (tools, system prompt,
