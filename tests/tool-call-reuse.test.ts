@@ -45,7 +45,7 @@ function alive(pid: number): boolean {
  * call, and one containing "hang" with a tool call it never finishes. Like the real one, the
  * fake answers its own tool calls, fills in a default in their input, and keeps its answer
  * when a second one with the same id arrives. With LOSE set, its history no longer lines up
- * with Pi's after a tool call.
+ * with Pi's after a tool call. With ODD_END set, a tool call doesn't end at the turn limit.
  */
 async function setup(t: TestContext) {
   const upstreamBodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
@@ -117,7 +117,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     history.push({ role: "user", content: [answer] });
     if (process.env.LOSE) history.push({ role: "assistant", content: [] });
   } else history.push({ role: "assistant", content: [{ type: "text", text: "done" }] });
-  console.log(JSON.stringify({ type: "result", subtype: tool ? "error_max_turns" : "success", is_error: tool, user_message_uuids: [uuid] }));
+  console.log(JSON.stringify({ type: "result", subtype: tool ? (process.env.ODD_END ? "success" : "error_max_turns") : "success", is_error: tool, user_message_uuids: [uuid] }));
 }
 `,
   );
@@ -210,6 +210,15 @@ test("a kept process whose history doesn't line up is replaced before anything i
   assert.equal((await started()).length, 2);
   assert.equal(upstreamBodies.length, 2, "the failed attempt never reached the upstream");
   assert.deepEqual(upstreamBodies[1]!.messages, frames.map((frame) => frame.message));
+});
+
+test("a process whose tool call ended another way isn't kept", async (t) => {
+  const { ask, env, started } = await setup(t);
+  env.ODD_END = "1";
+  await ask([user("use the tool")]).catch(() => undefined);
+  assert.equal(cachedClaudeProcessCount(), 0);
+  const [pid] = await started();
+  await until(() => !alive(pid!), "the process has exited");
 });
 
 test("exiting leaves no process folder behind", async (t) => {

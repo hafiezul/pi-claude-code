@@ -64,6 +64,8 @@ interface ReplayCarrier {
   initialSystemMessages?: unknown[];
   /** The date reminder this turn was the first to answer, when the date changed during the session. */
   dateReminder?: string;
+  /** Claude Code's other reminders at the end of the request this turn answered. Unset: not recorded. */
+  reminders?: unknown[];
 }
 
 interface AssistantProjection {
@@ -223,12 +225,21 @@ function withoutAdvisorReferences(systemMessages: unknown[]): unknown[] {
   });
 }
 
-/** For each replayed assistant turn, the date reminder that was first sent right before it. */
-export function getDateReminders(messages: Message[]): Array<string | undefined> {
+function replayedCarriers(messages: Message[]): Array<ReplayCarrier | undefined> {
   return messages
     .filter((message): message is AssistantMessage => message.role === "assistant")
     .filter(hasAssistantContent)
-    .map((message) => replayCarrier(message)?.dateReminder);
+    .map(replayCarrier);
+}
+
+/** For each replayed assistant turn, the date reminder that was first sent right before it. */
+export function getDateReminders(messages: Message[]): Array<string | undefined> {
+  return replayedCarriers(messages).map((carrier) => carrier?.dateReminder);
+}
+
+/** For each replayed assistant turn, the contents of Claude Code's other reminders sent right before it. */
+export function getReminders(messages: Message[]): Array<unknown[] | undefined> {
+  return replayedCarriers(messages).map((carrier) => carrier?.reminders);
 }
 
 /** How many assistant turns may pass before the snapshot is stored again. */
@@ -681,6 +692,7 @@ export function makeReplayDiagnostic(
   output: AssistantMessage,
   initialSystemMessages?: unknown[],
   dateReminder?: string,
+  reminders?: unknown[],
 ) {
   return {
     type: NATIVE_REPLAY_DIAGNOSTIC,
@@ -692,6 +704,7 @@ export function makeReplayDiagnostic(
         projection: clone(assistantProjection(output)),
         ...(initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
         ...(dateReminder ? { dateReminder } : {}),
+        ...(reminders ? { reminders } : {}),
       },
     },
   };

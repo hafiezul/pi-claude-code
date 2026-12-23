@@ -36,7 +36,7 @@ function describe(task: BgTask): string {
 
 /** Running work that holds this run open. */
 function heldBy(state: ClaudeSessionState): BgTask[] {
-  const running = [...state.bgTasks.values()].filter((task) => task.status === "running");
+  const running = [...state.bgTasks.values()].filter((task) => task.status === "running" || task.noticeDue);
   // A subagent its parent waits for ends with its answer, and its commands with it.
   return isForegroundSubagent() ? running.filter((task) => task.type === "agent" || task.type === "workflow") : running;
 }

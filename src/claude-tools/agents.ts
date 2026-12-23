@@ -900,7 +900,12 @@ export async function startBackgroundAgent(ctx: Partial<ExtensionToolContext>, i
       record.status = "stopped";
       controller.abort(new Error("Stopped"));
       // After the result of the call that stopped it, as in Claude Code.
-      if (by) setTimeout(() => notify({ status: "killed", summary: `Agent "${record.description}" was stopped by Claude`, note: FINISHED_NOTE }), STOP_NOTICE_DELAY_MS);
+      if (!by) return;
+      task.noticeDue = true;
+      setTimeout(() => {
+        task.noticeDue = false;
+        notify({ status: "killed", summary: `Agent "${record.description}" was stopped by Claude`, note: FINISHED_NOTE });
+      }, STOP_NOTICE_DELAY_MS);
     },
   };
   record.stop = () => void task.stop();

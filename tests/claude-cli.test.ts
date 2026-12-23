@@ -1124,6 +1124,54 @@ test("sends a reminder that came with the date as later requests repeat it", () 
   assert.deepEqual(send([other])[4], { role: "system", content: [other] });
 });
 
+test("finds parallel results by their call when a process answered them in another order", () => {
+  const call = (id: string) => ({ type: "tool_use", id, name: "mcp__pi__read", input: { path: id } });
+  const result = (id: string, content: string) => ({ type: "tool_result", tool_use_id: id, content });
+  const canonical: WireMessage[] = [
+    { role: "user", content: [text("read both")] },
+    { role: "assistant", content: [call("a"), call("b")] },
+    { role: "user", content: [result("a", "A"), result("b", "B"), text("and now?")] },
+  ];
+  const wire: WireMessage[] = [
+    canonical[0]!,
+    { role: "assistant", content: [{ ...call("a"), input: { path: "a", limit: 1 } }, call("b")] },
+    { role: "user", content: [result("b", "denied"), result("a", "denied"), text("and now?")] },
+  ];
+  const sent = JSON.parse(rewriteInitialRequest(Buffer.from(JSON.stringify({ messages: wire })), framesFor(canonical), []).toString("utf8"));
+  assert.deepEqual(withoutMarkers(sent.messages), canonical);
+});
+
+test("repeats Claude Code's reminders where they were first sent, wherever it puts them later", () => {
+  const nudge = (value: string): WireMessage => ({ role: "system", content: [text(value)] });
+  const initial = [{ role: "system", content: [text("# Environment")] }];
+  const turn = (index: number): WireMessage[] => [
+    { role: "assistant", content: [text(`answer ${index}`)] },
+    { role: "user", content: [text(`question ${index + 1}`)] },
+  ];
+  const canonical: WireMessage[] = [{ role: "user", content: [text("question 0")] }, ...turn(0), ...turn(1)];
+  const send = (wire: WireMessage[], history: Array<unknown[] | undefined>) => {
+    const reminders = { history, added: undefined as unknown[] | undefined };
+    const body = Buffer.from(JSON.stringify({ messages: wire }));
+    const sent = JSON.parse(
+      rewriteInitialRequest(body, framesFor(canonical), initial, undefined, undefined, undefined, true, undefined, undefined, undefined, reminders).toString("utf8"),
+    );
+    return { messages: withoutMarkers(sent.messages) as WireMessage[], added: reminders.added };
+  };
+  // The first is where it was; the one at the end is new.
+  const warm = send([...canonical.slice(0, 3), nudge("a"), ...canonical.slice(3), nudge("b")], [[], [[text("a")]]]);
+  assert.deepEqual(warm.added, [[text("b")]]);
+  // A fresh process that counts differently puts them elsewhere.
+  canonical.push(...turn(2));
+  const history = [[], [[text("a")]], warm.added];
+  const fresh = send([canonical[0]!, nudge("a"), ...canonical.slice(1, 5), ...canonical.slice(5)], history);
+  assert.deepEqual(fresh.added, []);
+  assert.deepEqual(fresh.messages.slice(0, warm.messages.length), warm.messages);
+  assert.equal(fresh.messages.length, warm.messages.length + 2);
+  // Sessions from before the record keep what Claude Code sends.
+  const old = send([canonical[0]!, ...canonical.slice(1, 3), nudge("a"), ...canonical.slice(3)], [undefined, undefined, undefined]);
+  assert.deepEqual(old.messages[4], nudge("a"));
+});
+
 test("states a new date once, so that warm and fresh processes only add to the last request", () => {
   const date = (day: number) => `Today's date is 2026-11-${day}.`;
   const initial = [{ role: "system", content: `# Environment\n\n${date(25)}` }];

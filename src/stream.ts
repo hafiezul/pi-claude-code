@@ -29,6 +29,7 @@ import {
   buildExtraBody,
   getDateReminders,
   getInitialSystemMessages,
+  getReminders,
   hasRecentInitialSystemMessages,
   makeReplayDiagnostic,
   EFFORT_MESSAGES_BETA,
@@ -250,6 +251,7 @@ class EventTranslator {
     usage: NativeUsage,
     initialSystemMessages?: unknown[],
     dateReminder?: string,
+    reminders?: unknown[],
   ): void {
     const authoritative = nativeContent(message.content, this.piNames);
     if (!this.sawContentEvent) {
@@ -266,7 +268,7 @@ class EventTranslator {
     this.output.errorMessage = mapped.errorMessage;
     this.output.diagnostics = [
       ...(this.output.diagnostics ?? []),
-      makeReplayDiagnostic(message, this.output, initialSystemMessages, dateReminder) as never,
+      makeReplayDiagnostic(message, this.output, initialSystemMessages, dateReminder, reminders) as never,
     ];
   }
 
@@ -514,6 +516,7 @@ export function streamClaudeCode(
         env: options?.env,
         initialSystemMessages,
         dateReminders: getDateReminders(transcript.messages),
+        reminders: getReminders(transcript.messages),
         nativeSystemInjections: nativeTranscript?.systemInjections,
         betas: betas.length ? betas : undefined,
         effortPlan,
@@ -532,6 +535,7 @@ export function streamClaudeCode(
         response.usage,
         hasRecentInitialSystemMessages(context.messages) ? undefined : response.initialSystemMessages,
         response.dateReminder,
+        response.reminders,
       );
       output.providerThinkingLevel = options?.reasoning;
       output.diagnostics = [

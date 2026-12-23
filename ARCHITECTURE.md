@@ -68,13 +68,12 @@ it does for every user message. The relay also gives replayed calls the input Cl
 wrote, because a process fills in defaults in its own calls (`Edit` gets
 `replace_all: false`) and a fresh one doesn't. With 2.1.357 the requests are the same as
 from a fresh process, except that Claude Code's own reminders ("The user hasn't heard from
-you in a while", task tools) are there one request earlier, where Claude Code puts them.
-A fresh process adds some of them to history that was already sent.
+you in a while", task tools) can come a request or two earlier.
 
 Two cases start a fresh process instead. Images in a tool result do, since a process that
 answered the call itself never sees them, so it can't size them or count them towards its
 media limits. So does a turn in which Claude Code tried a request of its own, whose refusal
-stays in its history. If a kept process sends a request that doesn't line up with Pi's
+stays in its history, or whose tool call didn't end the usual way. If a kept process sends a request that doesn't line up with Pi's
 history, the relay refuses it before anything goes upstream and a fresh process takes the turn.
 
 Claude Code is always started with a full model id (`modelRoute`), never an
@@ -180,6 +179,11 @@ tool execution. In particular, it:
   or more. A replayed history without a record (compaction kept no turn that
   holds one, or the session comes from another provider) takes it from the
   request itself and uses that layout at once;
+- repeats Claude Code's other reminders ("The task tools haven't been used recently") where
+  they were first sent (`placeReminders`). When one is due depends on how Claude Code counts
+  turns, and it counts parallel calls it received itself differently from replayed ones, so
+  a process that takes over would move them and the cache would miss from there on. Each
+  turn stores the reminders its request ended with;
 - injects supported mid-conversation tool additions and removals at their
   original assistant boundaries and adds the corresponding Anthropic beta
   header; and
@@ -749,6 +753,9 @@ Anthropic, and none is part of the published package.
 - `npx tsx bench/e2e.ts` runs an agent loop with the real, logged-in `claude`
   against a local fake upstream. It reports the time until each request leaves,
   and with `BODIES=file` writes the requests so two checkouts can be compared.
+- `npx tsx bench/scale.ts` measures one more tool call in sessions of 50, 500 and 2,000 with
+  the real `claude` and a local fake upstream: CPU, waiting time, processes and memory.
+  `FRESH=7`, `IMAGE=1` and `STEER=1` mix in fresh processes, images and prompts.
 - `npx tsx bench/cpu.ts` measures CPU time in Pi's process and the replay data
   stored per turn, with a fake `claude`.
 - `npx tsx bench/cache.ts` plays a working day (new worktrees, breaks of 2 to 112

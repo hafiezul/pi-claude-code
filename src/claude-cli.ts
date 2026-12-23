@@ -80,6 +80,8 @@ export interface RunClaudeInput {
   initialSystemMessages?: unknown[];
   /** For each replayed assistant turn, the date reminder first sent right before it. */
   dateReminders?: Array<string | undefined>;
+  /** For each replayed assistant turn, Claude Code's other reminders sent right before it. */
+  reminders?: Array<unknown[] | undefined>;
   /** Pi system/tool deltas to restore at their historical assistant boundaries. */
   nativeSystemInjections?: NativeSystemInjection[];
   /** Beta features appended to Claude Code's own request header by the turn relay. */
@@ -121,6 +123,8 @@ export interface RunClaudeOutput {
   initialSystemMessages?: unknown[];
   /** The date reminder this request ended with, if the date had changed. */
   dateReminder?: string;
+  /** Claude Code's other reminders at the end of this request. */
+  reminders?: unknown[];
   /** Latest plan-limit status Claude Code reported for this turn. */
   rateLimit?: RateLimitInfo;
 }
@@ -354,8 +358,8 @@ function readyStatusKey(env: Record<string, string>): string {
 
 /**
  * Resolve a logged-in Claude Code executable. Successful checks (getClaudeStatus)
- * are cached briefly because a fresh worker is spawned after every tool call, and
- * an extra `claude auth status` process on each of those turns adds latency.
+ * are cached briefly because a session goes through many workers, and an extra
+ * `claude auth status` process before each of them adds latency.
  */
 export async function readyClaudeCommand(
   envInput: Record<string, string | undefined>,
@@ -1041,9 +1045,11 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
       unmarkedRemovals -= 1;
       continue;
     }
+    // Results are found by their call. A process that made several calls holds its own
+    // answers to them in the order they finished, and Pi's results after those.
     const index = wire.findIndex(
       (candidate, position) =>
-        position >= cursor &&
+        (position >= cursor || block.type === "tool_result") &&
         !addedNotes[position] &&
         isBlock(candidate) &&
         (candidate.type === block.type || (block.type === "image" && isMediaRemovedNote(candidate))) &&
@@ -1052,7 +1058,7 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
     if (index < 0) throw new Error(`Claude Code request lost a ${String(block.type)} block in ${where}`);
     const native = wire[index] as ContentBlock;
     keepAddedNotes(index);
-    cursor = index + 1;
+    cursor = Math.max(cursor, index + 1);
 
     if (block.type === "image") {
       output.push(withoutCacheControl(native));
@@ -1289,6 +1295,36 @@ export interface DateReminders {
   added?: string;
 }
 
+/** Claude Code's other reminders ("The task tools haven't been used recently"), by their content. */
+export interface Reminders {
+  /** For each replayed assistant turn, those sent right before it, if that was recorded. */
+  history: Array<unknown[] | undefined>;
+  /** Set by `rewriteInitialRequest`: those at the end of this request. */
+  added?: unknown[];
+}
+
+/**
+ * Keep Claude Code's reminders where they were first sent. When one is due depends on how
+ * Claude Code counts turns, and it counts those it received itself (parallel calls one by
+ * one) differently from replayed ones. Without the record, a fresh process would move them,
+ * and the prompt cache would miss from there on.
+ */
+function placeReminders(messages: NativeRequestMessage[], start: number, reminders: Reminders): NativeRequestMessage[] {
+  const turns = messages.filter((message) => message.role === "assistant").length;
+  const history = reminders.history.length === turns ? reminders.history : [];
+  const added: unknown[] = (reminders.added = []);
+  let ordinal = 0;
+  return messages.flatMap((message, index): NativeRequestMessage[] => {
+    if (message.role === "assistant") {
+      const sent = history[ordinal++] ?? [];
+      return [...sent.map((content) => ({ role: "system", content: structuredClone(content) })), message];
+    }
+    if (index < start || message.role !== "system") return [message];
+    if (ordinal === turns) added.push(withoutCacheControl(message.content));
+    return history[ordinal] ? [] : [message];
+  });
+}
+
 export function rewriteInitialRequest(
   body: Buffer,
   frames: NativeFrame[],
@@ -1300,6 +1336,7 @@ export function rewriteInitialRequest(
   cacheRetention?: CacheRetention,
   sessionPrompt?: string,
   dates: DateReminders = { history: [] },
+  reminders: Reminders = { history: [] },
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
@@ -1369,6 +1406,7 @@ export function rewriteInitialRequest(
       const text = contentText(message.content);
       return !text || !initialText.includes(text);
     });
+    messages = placeReminders(messages, initialEnd, reminders);
   }
 
   if (nativeSystemInjections) messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
@@ -1751,12 +1789,19 @@ class ClaudeProcess {
    * answer Claude Code recorded for it. The next turn brings Pi's result under the same id:
    * Claude Code keeps its own answer, and the relay puts Pi's in its place, as it does for
    * every user message (`restoreCanonicalUserContent`).
+   *
+   * False when it can't take the next turn: a refused request of its own leaves an error in
+   * its history, and a call that didn't end the usual way may not be recorded as one.
    */
-  commit(input: RunClaudeInput, message: NativeMessage): void {
+  commit(input: RunClaudeInput, { message, result, relay }: RunClaudeOutput): boolean {
+    const calledTools = message.content.some((block) => block.type === "tool_use");
+    const usual = !calledTools || (message.stop_reason === "tool_use" && result.subtype === "error_max_turns");
+    if (relay.blockedRequests > 0 || !usual) return false;
     this.tipHash = frameHistoryHash([
       ...input.frames,
       { type: "assistant", message: { role: "assistant", content: message.content } },
     ]);
+    return true;
   }
 
   /** True once the current turn streamed output or its request left for the upstream API. */
@@ -1776,6 +1821,7 @@ class ClaudeProcess {
       input.onEvent?.(event);
     };
     const dates: DateReminders = { history: input.dateReminders ?? [] };
+    const reminders: Reminders = { history: input.reminders ?? [] };
     this.relay.beginTurn(
       deliver,
       (body) =>
@@ -1790,6 +1836,7 @@ class ClaudeProcess {
           requestRetention(input.cacheRetention, input.env),
           input.sessionPrompt,
           dates,
+          reminders,
         ),
       input.betas,
     );
@@ -1908,6 +1955,7 @@ class ClaudeProcess {
         initialSystemMessages:
           input.initialSystemMessages ?? deriveInitialSystemMessages(requestMessages(this.relay.originalRequestBody)),
         dateReminder: dates.added,
+        reminders: reminders.added,
         rateLimit,
       };
     } finally {
@@ -2066,10 +2114,8 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
   const acquired = await acquireProcess(input, plan);
   try {
     const output = await acquired.worker.run(input, acquired.continuation);
-    // A refused recovery attempt leaves an error of Claude Code's own in its history.
     const { sessionId, worker } = acquired;
-    if (acquired.retained && output.relay.blockedRequests === 0 && processCache.get(sessionId!) === worker) {
-      worker.commit(input, output.message);
+    if (acquired.retained && processCache.get(sessionId!) === worker && worker.commit(input, output)) {
       worker.busy = false;
       armExpiry(sessionId!, worker);
     } else {

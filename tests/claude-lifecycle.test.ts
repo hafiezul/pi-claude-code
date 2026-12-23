@@ -364,6 +364,7 @@ await sleep(20_000);`,
   await until(() => existsSync(`${mark}.ready`), "the subagent didn't start");
   const stopped = JSON.parse(textOf(await claudeTaskStopTool.execute("t", { task_id: id }, undefined, undefined, ctx)));
   assert.deepEqual(stopped, { message: `Successfully stopped task: ${id} (Long)`, task_id: id, task_type: "local_agent", command: "Long" });
+  assert.equal(await waitForBackgroundWork(ctx), "event", "a run that ends now still waits until Claude is told");
   await until(() => existsSync(mark), "it was killed without being asked");
   await until(() => sent.length === 1, "Claude isn't told");
   assert.match(sent[0]!.content, /<status>killed<\/status>\n<summary>Agent "Long" was stopped by Claude<\/summary>/u);

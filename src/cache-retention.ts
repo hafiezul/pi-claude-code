@@ -90,8 +90,8 @@ function chosenCacheTtl(env: Record<string, string | undefined>): "5m" | "1h" | 
 /**
  * The retention to send a request with: the one someone asked for, five minutes while the
  * account draws on usage credits, or undefined for Claude Code's own choice. Claude Code
- * makes the same choice on credits, but learns about them from its own responses, and here
- * every tool call is followed by a new process: each would write the cache for an hour, at
+ * makes the same choice on credits, but learns about them from its own responses, and here a
+ * session goes through many processes: each would write the cache for an hour, at
  * 2x the input price instead of 1.25x. A lifetime the user chose holds on credits too.
  */
 export function requestRetention(

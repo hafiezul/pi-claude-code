@@ -48,6 +48,8 @@ export interface BgTask {
   description?: string;
   outputFile?: string;
   status: "running" | "completed" | "failed" | "stopped";
+  /** Set while Claude is still to be told that it was stopped. */
+  noticeDue?: boolean;
   /** `by` names who stopped it, for tasks that report being stopped (subagents). */
   stop: (by?: "claude") => void | Promise<void>;
 }
