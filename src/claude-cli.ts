@@ -1584,7 +1584,11 @@ function createProcessFolder(): string {
 }
 
 async function removeProcessFolder(root: string): Promise<void> {
-  await rm(root, { recursive: true, force: true });
+  try {
+    await rm(root, { recursive: true, force: true });
+  } catch {
+    return; // Such as a file still open on Windows. It is tried again when Pi exits.
+  }
   processFolders.delete(root);
   if (processFolders.size === 0) process.off("exit", removeProcessFolders);
 }

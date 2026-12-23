@@ -46,7 +46,7 @@ function alive(pid: number): boolean {
  * fake answers its own tool calls, fills in a default in their input, and keeps its answer
  * when a second one with the same id arrives. With LOSE set, its history no longer lines up
  * with Pi's after a tool call. With ODD_END set, a tool call doesn't end at the turn limit.
- * With DEAF set, it never reads its input.
+ * With DEAF set, it never reads its input. With LOCK set, its folder can't be removed.
  */
 async function setup(t: TestContext) {
   const upstreamBodies: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
@@ -83,7 +83,8 @@ async function setup(t: TestContext) {
   await writeFile(
     executable,
     `#!/usr/bin/env node
-import { appendFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import readline from "node:readline";
 const log = (entry) => appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ pid: process.pid, ...entry }) + "\\n");
 if (process.argv.includes("auth")) {
@@ -92,6 +93,12 @@ if (process.argv.includes("auth")) {
   process.exit(0);
 }
 log({ event: "start" });
+if (process.env.LOCK) {
+  const folder = join(dirname(process.argv[process.argv.indexOf("--settings") + 1]), "locked");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "file"), "");
+  chmodSync(folder, 0o500);
+}
 if (process.env.DEAF) await new Promise(() => setInterval(() => {}, 1_000));
 const post = (messages) =>
   fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", { method: "POST", body: JSON.stringify({ messages }) });
@@ -327,6 +334,23 @@ test("an idle process is closed at the end of its lifetime, even when the timer 
   const [pid] = await started();
   await until(() => !alive(pid!), "the process has exited");
   assert.equal(cachedClaudeProcessCount(), 0);
+});
+
+test("a process folder that can't be removed doesn't fail the turn", { skip: process.platform === "win32" }, async (t) => {
+  const { ask, env, root } = await setup(t);
+  const temporary = join(root, "tmp");
+  await mkdir(temporary);
+  const { TMPDIR } = process.env;
+  process.env.TMPDIR = temporary;
+  t.after(() => {
+    if (TMPDIR === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = TMPDIR;
+  });
+  env.LOCK = "1";
+  const answer = await ask([user("hi")], { sessionId: undefined });
+  assert.equal(answer.message.stop_reason, "end_turn");
+  const [folder] = await readdir(temporary);
+  await chmod(join(temporary, folder!, "locked"), 0o700);
 });
 
 test("closing the session right after a tool call closes its process", async (t) => {
