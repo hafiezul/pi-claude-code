@@ -1452,15 +1452,18 @@ function historyOf(frames: NativeFrame[]): unknown[] {
   return frames.map(({ type, message }) => [type, message.content]);
 }
 
-/** Images in tool results, which only a process that gets them by replay would size and count. */
-function bringsToolImages(frame: NativeFrame): boolean {
-  return frame.message.content.some(
-    (block) =>
-      isRecord(block) &&
-      block.type === "tool_result" &&
-      Array.isArray(block.content) &&
-      block.content.some((part) => isRecord(part) && part.type === "image"),
-  );
+/**
+ * Whether new images need a process that has seen all earlier ones. Claude Code sends images in
+ * tool results as they are, but refuses one over 5 MB and removes the oldest when a request has
+ * too many (about 80 MB with 2.1.357). A process that answered a call itself never saw its images.
+ */
+function imagesNearLimits(frames: NativeFrame[]): boolean {
+  const sizes = (frame: NativeFrame) =>
+    messageBlocks(frame.message, true).flatMap(({ source }) => (isRecord(source) ? [String(source.data).length] : []));
+  const added = sizes(frames.at(-1)!);
+  if (!added.length) return false;
+  const all = frames.flatMap(sizes);
+  return all.length > 100 || all.reduce((sum, size) => sum + size, 0) > 20e6 || Math.max(...added) > 5e6;
 }
 
 /**
@@ -1726,7 +1729,7 @@ class ClaudeProcess {
 
   canContinue(input: RunClaudeInput): boolean {
     const next = input.frames.at(-1);
-    if (!this.history || !next || bringsToolImages(next)) return false;
+    if (!this.history || !next || imagesNearLimits(input.frames)) return false;
     return isDeepStrictEqual(historyOf(input.frames.slice(0, -1)), this.history);
   }
 

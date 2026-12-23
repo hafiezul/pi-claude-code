@@ -184,15 +184,35 @@ test("a tool result goes to the process that made the call", async (t) => {
   assert.equal(upstreamBodies.length, 3);
 });
 
-test("a changed history, a changed model or an image result gets a fresh process", async (t) => {
+const imageResult = (size: number): NativeFrame => ({
+  type: "user",
+  message: {
+    role: "user",
+    content: [
+      {
+        type: "tool_result",
+        tool_use_id: "toolu_1",
+        content: [{ type: "image", source: { type: "base64", media_type: "image/png", data: "A".repeat(size) } }],
+      },
+    ],
+  },
+});
+
+test("an image result goes to the process that made the call, as Pi has it", async (t) => {
+  const { ask, started, upstreamBodies } = await setup(t);
+  const call = await ask([user("use the tool")]);
+  const frames = [...called(call.message.content), imageResult(4)];
+  await ask(frames);
+  assert.equal((await started()).length, 1);
+  assert.deepEqual(upstreamBodies.at(-1)!.messages, frames.map((frame) => frame.message));
+});
+
+test("a changed history, a changed model or an image near Claude Code's limits gets a fresh process", async (t) => {
   const { ask, framesOf, started, upstreamBodies } = await setup(t);
-  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } };
-  const withImage = toolResult("x");
-  (withImage.message.content[0] as { content: unknown }).content = [image];
   const cases: Array<[string, (content: unknown[]) => NativeFrame[], { model?: string }]> = [
     ["history", () => [user("something else")], {}],
     ["model", (content) => [...called(content), toolResult("x")], { model: "claude-opus-5-5" }],
-    ["image", (content) => [...called(content), withImage], {}],
+    ["image", (content) => [...called(content), imageResult(5_000_004)], {}],
   ];
   for (const [sessionId, next, options] of cases) {
     const before = (await started()).length;
