@@ -61,7 +61,7 @@ thinking-level fix is always on for models that support it.
 
 **Check that it works:** run `/claude-code-status` with a `claude-code` model
 selected. It checks that Claude Code is installed and logged in, its version
-against the one this fork was tested with (2.1.355; a newer or older version
+against the one this fork was tested with (2.1.357; a newer or older version
 passes when the prompt capture below reads all its tool definitions), your
 `PI_CLAUDE_CODE_*` settings, that Claude Code mode is on with its tools
 active, that Claude Code's prompt can be read for the current model and
@@ -177,7 +177,7 @@ Code talks only to a local recorder), so Pi's tool declarations carry Claude
 Code's own text and tools added mid-session keep the prompt cache. If that
 fails, the turn still runs, with Claude Code's own tool list.
 
-- **Tools.** Claude gets the built-in tools Claude Code 2.1.355 declares,
+- **Tools.** Claude gets the built-in tools Claude Code 2.1.357 declares,
   with Claude Code's own names, descriptions and schemas, and the same result
   wording. Pi runs every call, so approvals and history work as before.
   `Read`, `Edit`, `Write`, `Bash`, `Glob` and `Grep` replace Pi's `read`,
@@ -396,7 +396,7 @@ Notes:
   (`/usage`, `/plugin`, `/teleport`, `/ship`).
 - `npx tsx bench/parity.ts` runs the same scripted conversations through
   `claude -p` and `pi -p`, without sending anything to Anthropic, and shows where
-  they differ (`LINES=1` prints only those lines). With Claude Code 2.1.355 all but two
+  they differ (`LINES=1` prints only those lines). With Claude Code 2.1.357 all but two
   are the same: `/debug`, which reads the Pi session's log here, and `/fast`, which
   `claude -p` doesn't have. `npx tsx bench/parity-interactive.ts` does the same with
   Claude Code's terminal UI (it needs tmux) and Pi's RPC mode, for plan mode, questions,
