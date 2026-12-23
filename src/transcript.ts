@@ -60,8 +60,12 @@ export interface NativeTranscriptPlan {
 
 interface ReplayCarrier {
   version: 1;
+  /** With `hash`, its content leaves out what Pi's own content of the turn holds (`swapShared`). */
   message: NativeMessage;
-  projection: AssistantProjection;
+  /** Of the complete native content. Filled in from a turn that was edited since, it differs. */
+  hash?: string;
+  /** Instead of `hash` when `message` is complete: in older sessions, and for blocks Pi can't hold. */
+  projection?: AssistantProjection;
   initialSystemMessages?: unknown[];
   /** The date reminder this turn was the first to answer, when the date changed during the session. */
   dateReminder?: string;
@@ -194,7 +198,7 @@ function assistantProjection(message: AssistantMessage): AssistantProjection {
 function isReplayCarrier(value: unknown): value is ReplayCarrier {
   if (!value || typeof value !== "object") return false;
   const carrier = value as Partial<ReplayCarrier>;
-  return carrier.version === 1 && !!carrier.message && !!carrier.projection;
+  return carrier.version === 1 && !!carrier.message && !!(carrier.hash || carrier.projection);
 }
 
 function replayCarrier(message: AssistantMessage): ReplayCarrier | undefined {
@@ -262,6 +266,39 @@ export function hasRecentInitialSystemMessages(messages: Message[]): boolean {
     turns += 1;
   }
   return false;
+}
+
+/** Fields that hold the same in Claude's blocks and in Pi's: nearly all of a reply. */
+const SHARED_FIELDS: Record<string, Array<[native: string, pi: string]>> = {
+  text: [["text", "text"]],
+  thinking: [["thinking", "thinking"], ["signature", "thinkingSignature"]],
+  redacted_thinking: [["data", "thinkingSignature"]],
+  tool_use: [["id", "id"], ["input", "arguments"]],
+};
+
+/** Native blocks with their shared fields taken from Pi's content of the same turn, or blank. */
+function swapShared(blocks: NativeContentBlock[], pi?: AssistantMessage["content"]): NativeContentBlock[] {
+  return blocks.map((block, index) => {
+    const from = pi?.[index] as unknown as Record<string, unknown> | undefined;
+    const shared = SHARED_FIELDS[block.type] ?? [];
+    // Replaced in place, so the keys keep Claude's order.
+    return { ...block, ...Object.fromEntries(shared.map(([native, own]) => [native, from?.[own] ?? null])) } as NativeContentBlock;
+  });
+}
+
+/** Hash of a turn's content, to tell whether it is still as Claude wrote it. */
+function contentHash(content: unknown[]): string {
+  // Plain JSON: Pi and its session files keep the key order Claude sent.
+  return createHash("sha256").update(JSON.stringify(content)).digest("base64");
+}
+
+/** The turn as Claude wrote it, or undefined when it was edited since. */
+function originalContent(message: AssistantMessage, carrier: ReplayCarrier): NativeContentBlock[] | undefined {
+  if (carrier.projection) {
+    return projectionsEqual(assistantProjection(message), carrier.projection) ? [...carrier.message.content] : undefined;
+  }
+  const blocks = swapShared(carrier.message.content, message.content);
+  return blocks.length === message.content.length && contentHash(blocks) === carrier.hash ? blocks : undefined;
 }
 
 function projectionsEqual(left: AssistantProjection, right: AssistantProjection): boolean {
@@ -388,11 +425,10 @@ function assistantContent(
 
 function replayedContent(message: AssistantMessage, claudeTools: ReadonlySet<string>): NativeContentBlock[] {
   const carrier = replayCarrier(message);
-  if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
-    return carrier.message.content.filter((block) => !isBlankText(block));
-  }
+  const original = carrier && originalContent(message, carrier);
+  if (original) return original.filter((block) => !isBlankText(block));
 
-  // A changed projection must not restore stale signed thinking. For messages
+  // A changed turn must not restore stale signed thinking. For messages
   // produced by this provider without a carrier (for example an old session),
   // canonical signed blocks are still the best available replay.
   if (carrier) {
@@ -695,14 +731,18 @@ export function makeReplayDiagnostic(
   dateReminder?: string,
   reminders?: unknown[],
 ) {
+  const hash = contentHash(message.content);
+  const inPi =
+    message.content.length === output.content.length && contentHash(swapShared(message.content, output.content)) === hash;
   return {
     type: NATIVE_REPLAY_DIAGNOSTIC,
     timestamp: Date.now(),
     details: {
       carrier: {
         version: 1,
-        message: clone(message),
-        projection: clone(assistantProjection(output)),
+        ...(inPi
+          ? { message: clone({ ...message, content: swapShared(message.content) }), hash }
+          : { message: clone(message), projection: clone(assistantProjection(output)) }),
         ...(initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
         ...(dateReminder ? { dateReminder } : {}),
         ...(reminders ? { reminders } : {}),

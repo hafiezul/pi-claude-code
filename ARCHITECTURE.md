@@ -191,6 +191,12 @@ tool execution. In particular, it:
   turn it produced itself: the two sent different prefixes, the prompt cache
   missed from that turn on, and Claude lost its earlier reasoning.
   `PI_CLAUDE_CODE_KEEP_THINKING=0` drops replayed thinking everywhere instead;
+- replays each reply exactly as Claude wrote it, from what the turn stores in Pi's session
+  (`makeReplayDiagnostic`). That leaves out what Pi's own message holds already: text,
+  thinking, signatures and tool input (`SHARED_FIELDS`). A hash of the whole tells at replay
+  whether the turn is unedited; an edited one is sent without its thinking. A block Pi has
+  no counterpart for is stored whole, as every reply was in older sessions, which still
+  replay the same;
 - records Claude Code's initial native system messages (environment, date),
   then restores their stable layout during full-history replay. It also adjusts
   cache breakpoints so tool rounds do not continually invalidate the

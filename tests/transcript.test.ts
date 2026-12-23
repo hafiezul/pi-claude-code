@@ -184,6 +184,54 @@ test("replays native signed blocks only while the visible projection is unchange
   assert.deepEqual(edited[1]?.message.content, [{ type: "text", text: "edited" }]);
 });
 
+test("stores a reply once, and replays it and older sessions exactly", () => {
+  const input = { path: "src/a.ts", content: "a long file ".repeat(100), 2: "b", 1: "a" };
+  const content = [
+    { type: "thinking", thinking: "private", signature: "signed" },
+    { type: "redacted_thinking", data: "opaque" },
+    { type: "text", text: " visible \ud800" },
+    // `caller` has no place in Pi's block, and the tool's native name differs from Pi's.
+    { type: "tool_use", id: "t1", name: "mcp__pi__write", input, caller: { type: "direct" } },
+  ] as NativeContentBlock[];
+  const assistant = {
+    role: "assistant",
+    api: "test",
+    provider: "claude-code",
+    model: "sonnet",
+    content: [
+      { type: "thinking", thinking: "private", thinkingSignature: "signed" },
+      { type: "thinking", thinking: "[Reasoning redacted]", thinkingSignature: "opaque", redacted: true },
+      { type: "text", text: " visible \ud800" },
+      { type: "toolCall", id: "t1", name: "write", arguments: input },
+    ],
+    usage,
+    stopReason: "toolUse",
+    timestamp: 1,
+  } as AssistantMessage;
+  const native = { role: "assistant" as const, content };
+  const result: Message = { role: "toolResult", toolCallId: "t1", toolName: "write", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 };
+  // As Pi's session file gives it back.
+  const replayed = (message: AssistantMessage) =>
+    prepareFrames([{ role: "user", content: "go", timestamp: 0 }, JSON.parse(JSON.stringify(message)), result])[1]!.message.content;
+
+  const diagnostic = makeReplayDiagnostic(native, assistant);
+  assert.doesNotMatch(JSON.stringify(diagnostic), /private|signed|opaque|visible|long file/u);
+  const stored = { ...assistant, diagnostics: [diagnostic as never] };
+  assert.equal(JSON.stringify(replayed(stored)), JSON.stringify(content));
+
+  // Sessions from before hold the whole reply, and its text and calls once more.
+  const projection = { text: "visible \ud800", toolCalls: [{ id: "t1", name: "write", input }] };
+  const older = { ...diagnostic, details: { carrier: { version: 1, message: native, projection } } };
+  assert.equal(JSON.stringify(replayed({ ...assistant, diagnostics: [older as never] })), JSON.stringify(content));
+
+  // An edit of any part, thinking included, takes the signed thinking out.
+  const more = [...assistant.content, { type: "text" as const, text: "added" }];
+  for (const content of [more, ...assistant.content.map((_, index) => assistant.content.toSpliced(index, 1))]) {
+    const edited = replayed({ ...stored, content });
+    assert.ok(edited.every((block) => !/thinking/u.test((block as NativeContentBlock).type)));
+  }
+});
+
 test("builds cache-stable native tool declarations and chronological system changes", () => {
   const alpha = {
     name: "alpha",
