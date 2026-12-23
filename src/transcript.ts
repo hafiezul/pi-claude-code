@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   getDeclaredTools,
   getInitialSystemMessage,
@@ -302,9 +303,20 @@ function toolResultBlock(message: ToolResultMessage): Record<string, unknown> {
   return result(message.isError ? [{ type: "text", text: "This tool call failed.\n" }, ...blocks] : blocks, false);
 }
 
+/**
+ * A Pi tool's name behind `TOOL_PREFIX`. One that is too long or has other characters gets a
+ * short alias, which depends on nothing but the name, so that the tool list and the replayed
+ * calls agree on every turn.
+ */
+function wireToolName(name: string): string {
+  if (/^[A-Za-z0-9_-]{1,50}$/u.test(name)) return name;
+  const digest = createHash("sha256").update(name).digest("hex").slice(0, 8);
+  return `${name.replace(/[^A-Za-z0-9_-]/gu, "_").slice(0, 41)}_${digest}`;
+}
+
 /** Native name of a Pi tool: Claude Code's own tools keep their name, the rest go through the inert MCP server. */
 export function nativeToolName(name: string, claudeTools: ReadonlySet<string>): string {
-  return claudeTools.has(name) ? name : `${TOOL_PREFIX}${name}`;
+  return claudeTools.has(name) ? name : `${TOOL_PREFIX}${wireToolName(name)}`;
 }
 
 function canonicalAssistantContent(
@@ -485,26 +497,26 @@ export interface ToolManifestEntry {
 export function prepareTools(tools: Tool[]): {
   manifest: ToolManifestEntry[];
   nativeTools: Array<Record<string, unknown>>;
-  names: Set<string>;
+  /** Name Claude Code uses (without `TOOL_PREFIX`) to the Pi tool's name. */
+  piNames: Map<string, string>;
 } {
-  const names = new Set<string>();
+  const piNames = new Map<string, string>();
   const manifest: ToolManifestEntry[] = [];
   const nativeTools: Array<Record<string, unknown>> = [];
 
   for (const tool of tools) {
-    if (!/^[A-Za-z0-9_-]{1,50}$/u.test(tool.name) || names.has(tool.name)) {
-      throw new Error("Claude Code tool names must be unique ASCII identifiers of at most 50 characters");
-    }
-    names.add(tool.name);
+    const wireName = wireToolName(tool.name);
+    if (piNames.has(wireName)) throw new Error(`Duplicate Claude Code tool name: ${wireName}`);
+    piNames.set(wireName, tool.name);
     const schema = normalizeInputSchema(tool.parameters);
-    manifest.push({ name: tool.name, description: tool.description, inputSchema: schema });
+    manifest.push({ name: wireName, description: tool.description, inputSchema: schema });
     nativeTools.push({
-      name: `${TOOL_PREFIX}${tool.name}`,
+      name: `${TOOL_PREFIX}${wireName}`,
       description: tool.description,
       input_schema: schema,
     });
   }
-  return { manifest, nativeTools, names };
+  return { manifest, nativeTools, piNames };
 }
 
 function nativeSystemBlocks(message: SystemMessage, claudeTools: ReadonlySet<string>): Array<Record<string, unknown>> {

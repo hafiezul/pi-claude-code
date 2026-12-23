@@ -466,6 +466,42 @@ test("labels replayed assistant turns with their model only when thinking is kep
   assert.equal(prepareFrames([messages[0]!, plain, messages[2]!], new Set(), true)[1]?.message.model, "default");
 });
 
+test("gives long tool names one short alias in the tool list, its changes and replayed calls", () => {
+  const tool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } }) as unknown as Tool;
+  const prefix = "x".repeat(50);
+  const names = [prefix, prefix + "a", prefix.repeat(2), "probe.v2"];
+  const { manifest, nativeTools, piNames } = prepareTools(names.map(tool));
+  assert.equal(manifest[0]?.name, prefix);
+  manifest.forEach(({ name }, i) => {
+    assert.match(name, /^[A-Za-z0-9_-]{1,50}$/u);
+    assert.equal(nativeTools[i]?.name, TOOL_PREFIX + name);
+    assert.equal(piNames.get(name), names[i]);
+  });
+  assert.throws(() => prepareTools([tool("probe"), tool("probe")]), /Duplicate/);
+
+  const long = tool("beta_".repeat(20));
+  const alias = prepareTools([long]).nativeTools[0]!.name;
+  const messages: Message[] = [
+    { role: "system", content: "prompt", toolsAdded: [tool("alpha")], timestamp: 0 } as Message,
+    { role: "user", content: "first", timestamp: 1 },
+    { role: "system", content: "", toolsAdded: [long], timestamp: 2 } as Message,
+    {
+      role: "assistant", api: "test", provider: "claude-code", model: "opus", usage, stopReason: "toolUse", timestamp: 3,
+      content: [{ type: "toolCall", id: "t1", name: long.name, arguments: {} }],
+    },
+    { role: "toolResult", toolCallId: "t1", toolName: long.name, content: [{ type: "text", text: "ok" }], isError: false, timestamp: 4 },
+    { role: "system", content: "", toolsRemoved: [{ name: long.name }], timestamp: 5 } as Message,
+    { role: "user", content: "second", timestamp: 6 },
+  ];
+  const plan = prepareNativeTranscript(messages, true)!;
+  assert.deepEqual(plan.requestTools.map((entry) => entry.name), [`${TOOL_PREFIX}alpha`, "__pi_deferred_placeholder__", alias]);
+  assert.deepEqual(plan.systemInjections.map(({ content }) => content), [
+    [{ type: "tool_addition", tool: { type: "tool_reference", name: alias } }],
+    [{ type: "tool_removal", tool: { type: "tool_reference", name: alias } }],
+  ]);
+  assert.deepEqual(prepareFrames(messages)[1]?.message.content, [{ type: "tool_use", id: "t1", name: alias, input: {} }]);
+});
+
 test("keeps Claude Code's tool names in the native tool list and its changes", () => {
   const tool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } }) as unknown as Tool;
   const messages: Message[] = [
