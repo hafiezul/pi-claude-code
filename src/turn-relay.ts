@@ -324,6 +324,9 @@ export class TurnRelay {
         path: `${pathPrefix}/v1/messages${requestUrl.search}`,
         headers,
         timeout: this.timeoutMs,
+        // Bun, which standalone Pi runs on, silently sends a request again when a kept connection
+        // drops, even in the middle of the answer. Only a connection of its own is never retried.
+        ...(process.versions.bun ? { agent: false } : {}),
       });
       this.sockets.add(upstreamRequest);
 

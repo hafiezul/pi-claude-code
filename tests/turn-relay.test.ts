@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { execFile, spawnSync } from "node:child_process";
 import * as http from "node:http";
 import test from "node:test";
+import { promisify } from "node:util";
 import { describeFailure, TurnRelay } from "../src/turn-relay.ts";
 
 function listen(server: http.Server): Promise<number> {
@@ -143,6 +145,39 @@ test("still listens after a turn ends in Bun, where closing all connections stop
   relay.finishTurn();
   assert.equal((await fetch(url, { method: "POST", headers: { connection: "close" }, body: "{}" })).status, 400);
   await relay.close();
+});
+
+const noBun = spawnSync("bun", ["--version"], { shell: process.platform === "win32" }).status !== 0;
+test("sends a turn once in Bun when its connection drops during the answer", { skip: noBun && "Bun isn't installed" }, async () => {
+  const turns: string[] = [];
+  const upstream = http.createServer(async (request, response) => {
+    let turn = "";
+    for await (const chunk of request) turn += chunk;
+    turns.push(turn);
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    response.write('data: {"type":"ping"}\n\n');
+    // The first turn leaves a connection that Bun would keep, and reuse for the second.
+    if (turn === "first") response.end();
+    else setTimeout(() => request.socket.destroy(), 20);
+  });
+  const script = `
+    const { TurnRelay } = await import(${JSON.stringify(new URL("../src/turn-relay.ts", import.meta.url).href)});
+    const relay = new TurnRelay("http://127.0.0.1:${await listen(upstream)}", 5_000);
+    const url = (await relay.start()) + "/v1/messages";
+    for (const body of ["first", "second"]) {
+      relay.beginTurn();
+      await fetch(url, { method: "POST", body }).then((response) => response.text()).catch(() => {});
+      await relay.settled();
+      relay.finishTurn();
+    }
+    process.exit();`;
+  try {
+    await promisify(execFile)("bun", ["-e", script], { timeout: 20_000 });
+    assert.deepEqual(turns, ["first", "second"]);
+  } finally {
+    upstream.closeAllConnections();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
 });
 
 test("refuses requests between turns and lets go of the last one", async () => {

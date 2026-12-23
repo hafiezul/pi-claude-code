@@ -230,6 +230,11 @@ ends a connection just as a request goes out, that request is reset without a re
 160 requests in a local test at that moment). The relay can't tell whether Anthropic received
 it, so it couldn't send it again.
 
+In Bun, which standalone Pi runs on, every request gets a connection of its own, for about one
+more handshake per request. Bun itself sends a request a second time when a reused connection drops
+before the answer is complete, even with half of it read, and tells nobody (Bun 1.3.11: every
+such drop in a local test, none on a new connection). That could charge a turn twice.
+
 ### System prompt layout
 
 Anthropic's cache matches from the start of the request (tools, system prompt,
