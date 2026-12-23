@@ -152,7 +152,8 @@ tool execution. In particular, it:
   turn fails rather than sending a guess;
 - never replays a tool call without a result, which Anthropic rejects. Calls
   from an interrupted or failed turn never ran and are left out; a finished
-  turn's unanswered call gets the error result pi-ai gives other providers
+  turn's unanswered call gets the error result pi-ai gives other providers.
+  A result without a call before it is left out, as Claude Code does
   (`settleToolCalls`);
 - sends a failed tool call's images without `is_error`, which Anthropic only accepts
   with text, and starts the result with "This tool call failed." instead. Claude Code
