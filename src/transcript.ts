@@ -261,19 +261,29 @@ function userContent(content: string | (TextContent | ImageContent)[]): unknown[
     );
 }
 
-function toolResultContent(message: ToolResultMessage): string | unknown[] {
+/**
+ * A tool result as Claude Code sends it. Anthropic rejects images in a result marked as an
+ * error, on this and every later request, so a failed call with images says so in words.
+ */
+function toolResultBlock(message: ToolResultMessage): Record<string, unknown> {
+  const result = (content: string | unknown[], isError: boolean) => ({
+    type: "tool_result",
+    tool_use_id: message.toolCallId,
+    content,
+    is_error: isError,
+  });
   const hasImages = message.content.some((block) => block.type === "image");
   if (!hasImages) {
-    return sanitizeSurrogates(
-      message.content
-        .filter((block): block is TextContent => block.type === "text")
-        .map((block) => block.text)
-        .join("\n"),
-    );
+    const text = message.content
+      .filter((block): block is TextContent => block.type === "text")
+      .map((block) => block.text)
+      .join("\n");
+    return result(sanitizeSurrogates(text), message.isError);
   }
-  return message.content.map((block) =>
+  const blocks = message.content.map((block) =>
     block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
   );
+  return result(message.isError ? [{ type: "text", text: "This tool call failed.\n" }, ...blocks] : blocks, false);
 }
 
 /** Native name of a Pi tool: Claude Code's own tools keep their name, the rest go through the inert MCP server. */
@@ -388,14 +398,7 @@ export function prepareFrames(
       blocks = assistantContent(message, claudeTools);
     } else {
       role = "user";
-      blocks = [
-        {
-          type: "tool_result",
-          tool_use_id: message.toolCallId,
-          content: toolResultContent(message),
-          is_error: message.isError,
-        },
-      ];
+      blocks = [toolResultBlock(message)];
     }
 
     if (blocks.length === 0) continue;
