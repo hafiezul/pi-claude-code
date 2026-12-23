@@ -108,6 +108,37 @@ test("drops blank user text that Claude Code would remove from its request", () 
   );
 });
 
+test("sends a failed tool call's images without the error flag, as Claude Code does", () => {
+  const replay = (content: Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }>, isError: boolean) =>
+    prepareFrames([
+      { role: "user", content: "shoot", timestamp: 1 },
+      { role: "toolResult", toolCallId: "t1", toolName: "codemode", content, isError, timestamp: 2 },
+    ])[0]?.message.content[1];
+  const text = (value: string) => ({ type: "text" as const, text: value });
+  const image = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "a" } };
+  const content = [text("Script failed"), { type: "image" as const, data: "a", mimeType: "image/jpeg" }, text("Script error")];
+
+  // Anthropic: "all content must be type `text` if `is_error` is true".
+  assert.deepEqual(replay(content, true), {
+    type: "tool_result",
+    tool_use_id: "t1",
+    content: [text("This tool call failed.\n"), text("Script failed"), image, text("Script error")],
+    is_error: false,
+  });
+  assert.deepEqual(replay(content, false), {
+    type: "tool_result",
+    tool_use_id: "t1",
+    content: [text("Script failed"), image, text("Script error")],
+    is_error: false,
+  });
+  assert.deepEqual(replay([text("Script failed"), text("Script error")], true), {
+    type: "tool_result",
+    tool_use_id: "t1",
+    content: "Script failed\nScript error",
+    is_error: true,
+  });
+});
+
 test("replays native signed blocks only while the visible projection is unchanged", () => {
   const assistant: AssistantMessage = {
     role: "assistant",

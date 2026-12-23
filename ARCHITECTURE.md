@@ -154,6 +154,9 @@ tool execution. In particular, it:
   from an interrupted or failed turn never ran and are left out; a finished
   turn's unanswered call gets the error result pi-ai gives other providers
   (`settleToolCalls`);
+- sends a failed tool call's images without `is_error`, which Anthropic only accepts
+  with text, and starts the result with "This tool call failed." instead. Claude Code
+  does the same (checked with 2.1.353 to 2.1.357);
 - keeps thinking in replayed assistant messages. Claude Code keeps a replayed
   message's signed thinking only when its frame names the request's model, so
   each assistant frame carries the model that produced it. Without the label a
