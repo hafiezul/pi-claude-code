@@ -1064,9 +1064,9 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
     if (block.type === "image") {
       output.push(withoutCacheControl(native));
     } else if (block.type === "tool_result" && Array.isArray(block.content) && Array.isArray(native.content)) {
-      output.push({ ...structuredClone(block), content: alignCanonicalContent(block.content, native.content, where) });
+      output.push({ ...block, content: alignCanonicalContent(block.content, native.content, where) });
     } else {
-      output.push(structuredClone(block));
+      output.push({ ...block });
     }
   }
   keepAddedNotes(wire.length);
