@@ -577,7 +577,7 @@ and for code-review the level and flags, so nothing is bundled:
 - `parseCapturedCommand` takes the first user message's text without
   Claude Code's `<system-reminder>` blocks (account e-mail, session details).
   It reads only the layout Claude Code is recorded to send (2.1.339 to
-  2.1.355): each reminder is a text block of its own with one opening and one
+  2.1.357): each reminder is a text block of its own with one opening and one
   closing tag, and the command's blocks never start or end with one, though
   they may quote the tags inside (security-review's diff). `commandBlock`
   drops such a reminder block and refuses any block that mixes a reminder with
