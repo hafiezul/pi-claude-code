@@ -332,6 +332,72 @@ test("keeps image notes from Pi and from Claude Code once each, in order", () =>
   }
 });
 
+test("keeps replaying a long session after Claude Code removes images to fit its limits", () => {
+  // Recorded from Claude Code 2.1.357 with about 70 MB of images.
+  const note =
+    "[media removed: request limit. You have already seen this, and what you concluded from it still stands. " +
+    "It made room for newer images and documents. Re-reading pushes out others and re-sends everything, so don't re-read them all.]";
+  const removed = text(note);
+  const removedByUser = text(`<system-reminder>\n${note}\n</system-reminder>`);
+  const image = (data: string): Block => ({ type: "image", source: { type: "base64", media_type: "image/png", data } });
+
+  const cases: Array<{ name: string; canonical: Block[]; wire: Block[]; expected: Block[] }> = [
+    {
+      name: "all removed",
+      canonical: [text("shot"), image("1"), text("mid"), image("2"), text("after")],
+      wire: [text("shot"), removed, text("mid"), removed, text("after")],
+      expected: [text("shot"), removed, text("mid"), removed, text("after")],
+    },
+    {
+      name: "the first removed",
+      canonical: [text("shot"), image("1"), image("2"), text("after")],
+      wire: [text("shot"), removed, image("2"), text("after"), text(account)],
+      expected: [text("shot"), removed, image("2"), text("after")],
+    },
+    {
+      name: "one after a kept one removed",
+      canonical: [image("1"), text("mid"), image("2")],
+      wire: [image("1"), text("mid"), removed],
+      expected: [image("1"), text("mid"), removed],
+    },
+    {
+      name: "only images",
+      canonical: [image("1")],
+      wire: [text(memory), removedByUser],
+      expected: [removedByUser],
+    },
+    {
+      name: "the user's own images",
+      canonical: [text("look"), image("1"), text("end")],
+      wire: [text("look"), removedByUser, text("end")],
+      expected: [text("look"), removedByUser, text("end")],
+    },
+    {
+      name: "removed without a note, as upstream reported for 2.1.325",
+      canonical: [image("1"), text("compare these"), image("2")],
+      wire: [text(memory), text("compare these"), image("2")],
+      expected: [text("compare these"), image("2")],
+    },
+  ];
+  for (const { name, canonical, wire, expected } of cases) {
+    const user = rewrite([{ role: "user", content: wire }], framesFor([{ role: "user", content: canonical }]));
+    assert.deepEqual(user[0]?.content, expected, `${name}, in a user message`);
+
+    const turn = (content: Block[]): WireMessage[] => [
+      { role: "user", content: [text("inspect")] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content }] },
+    ];
+    assert.deepEqual(rewrite(turn(wire), framesFor(turn(canonical))), turn(expected), `${name}, in a tool result`);
+  }
+
+  // Any other block that is missing still fails the turn.
+  assert.throws(
+    () => rewrite([{ role: "user", content: [removed] }], framesFor([{ role: "user", content: [image("1"), text("lost")] }])),
+    /lost a text block/,
+  );
+});
+
 test("keeps user-authored reminder-like text and ordinary output unchanged", () => {
   const canonical = [
     { role: "user", content: [text("<system-reminder>mine</system-reminder>"), text("inspect")] },

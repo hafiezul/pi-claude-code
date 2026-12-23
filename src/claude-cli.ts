@@ -950,6 +950,26 @@ function imageScaleNote(block: unknown): string | undefined {
 }
 
 /**
+ * Claude Code's note in place of an image it removed to fit its media limits. In a tool
+ * result it is a plain text block, in the user's own message it is wrapped in a reminder.
+ */
+function isMediaRemovedNote(block: unknown): boolean {
+  return (
+    isBlock(block) &&
+    block.type === "text" &&
+    typeof block.text === "string" &&
+    /^(?:<system-reminder>\n)?\[media removed: request limit\./u.test(block.text)
+  );
+}
+
+/** Images in a message that Claude Code neither kept nor left a note for. */
+function countUnmarkedRemovals(canonical: unknown[], wire: unknown[]): number {
+  const isImage = (block: unknown) => isBlock(block) && block.type === "image";
+  const accounted = wire.filter((block) => isImage(block) || isMediaRemovedNote(block)).length;
+  return Math.max(0, canonical.filter(isImage).length - accounted);
+}
+
+/**
  * Rebuild native user content from Pi's canonical blocks. Claude Code adds
  * reminders (auto-memory, account context, attachments) to user messages and
  * appends them to tool-result text; none of that is Pi history. Canonical
@@ -958,6 +978,9 @@ function imageScaleNote(block: unknown): string | undefined {
  * downscale them and add a coordinate note, after the image or at the end of
  * the message, so its copies and notes are kept. Pi writes the same note after
  * an image it downscaled itself; that one is a canonical block like any other.
+ * In a long session Claude Code also removes images to fit its media limits. Those
+ * stay removed, since sending them back would only hit the same limit, and the note
+ * Claude Code puts in their place is kept.
  */
 function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: string): unknown[] {
   const output: unknown[] = [];
@@ -972,17 +995,23 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
     return undefined;
   });
   let cursor = 0;
+  // Older versions (2.1.325) left no note in the user's own message; the oldest images went first.
+  let unmarkedRemovals = countUnmarkedRemovals(canonical, wire);
   const keepAddedNotes = (end: number) => {
     for (const note of addedNotes.slice(cursor, end)) if (note) output.push({ type: "text", text: note });
   };
   for (const block of canonical) {
     if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
+    if (block.type === "image" && unmarkedRemovals > 0) {
+      unmarkedRemovals -= 1;
+      continue;
+    }
     const index = wire.findIndex(
       (candidate, position) =>
         position >= cursor &&
         !addedNotes[position] &&
         isBlock(candidate) &&
-        candidate.type === block.type &&
+        (candidate.type === block.type || (block.type === "image" && isMediaRemovedNote(candidate))) &&
         (block.type !== "tool_result" || candidate.tool_use_id === block.tool_use_id),
     );
     if (index < 0) throw new Error(`Claude Code request lost a ${String(block.type)} block in ${where}`);

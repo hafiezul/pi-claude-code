@@ -143,7 +143,10 @@ tool execution. In particular, it:
   in order and drops the rest. It keeps Claude Code's copies of images, because
   it may have downscaled them and added a note on how to map coordinates back
   to the original. Pi writes the same note for images it downscaled itself;
-  a note that is in Pi's history is matched like any other block. Workers also
+  a note that is in Pi's history is matched like any other block. Past its
+  media limits (with 2.1.357, about 68 MB of images in one request) Claude Code
+  replaces older images with a note, tool results' before the user's own; those
+  images stay out and the note stays in. Workers also
   disable auto-memory and CLAUDE.md loading, so those reminders are not created
   in the first place. If a request no longer lines up with Pi's history, the
   turn fails rather than sending a guess;
