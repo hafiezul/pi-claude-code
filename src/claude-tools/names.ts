@@ -105,18 +105,17 @@ export const CLAUDE_CODE_DEFERRED_TOOL_NAMES = [
   "Workflow",
   "PushNotification",
   "ReportFindings",
+  // Used in few sessions, but their descriptions are among the longest.
+  "Agent",
+  ...CLAUDE_CODE_INTERACTIVE_TOOL_NAMES,
 ] as const;
 
 /**
  * Non-deferred extra Claude Code tools (beyond the 1:1 Pi replacements
- * Read/Edit/Write/Bash/Glob/Grep). Kept to everyday orchestration tools so
- * heavy specialist tools (`ScheduleWakeup`, `ReportFindings`, `ListAgents`,
- * `Workflow`) stay deferred until needed.
+ * Read/Edit/Write/Bash/Glob/Grep). Every description here is sent with each request, so
+ * the rest stay deferred until needed.
  */
-export const CLAUDE_CODE_DIRECT_EXTRA_TOOLS = [
-  "Skill",
-  "Agent",
-] as const;
+export const CLAUDE_CODE_DIRECT_EXTRA_TOOLS = ["Skill"] as const;
 
 /**
  * Tools Claude Code leaves out of its request on this extension's provider (Monitor,
@@ -138,7 +137,9 @@ export const CLAUDE_CODE_NAMESPACE: ToolNamespace = {
   description:
     "Claude Code built-in tools: NotebookEdit, WebFetch, WebSearch, TaskCreate/Get/List/Update/Stop, " +
     "Monitor, CronCreate/Delete/List, ScheduleWakeup, EnterWorktree, ExitWorktree, SendMessage, ListAgents, " +
-    "PushNotification, ReportFindings, and Workflow where workflows are turned on.",
+    "PushNotification, ReportFindings, and Workflow where workflows are turned on; " +
+    "Agent, which starts a subagent (only when the user asks for one); and where the user can answer, " +
+    "AskUserQuestion, EnterPlanMode and ExitPlanMode. Read a tool's description before its first use.",
 };
 
 export interface ClaudeCodeToolSpec {
