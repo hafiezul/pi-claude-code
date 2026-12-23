@@ -2025,7 +2025,7 @@ function armExpiry(sessionId: string, worker: ClaudeProcess): void {
 
 async function expireProcess(sessionId: string, worker: ClaudeProcess): Promise<void> {
   const expired = await withManagerLock(() => {
-    if (processCache.get(sessionId) !== worker || worker.busy || !worker.isExpired()) return false;
+    if (processCache.get(sessionId) !== worker || worker.busy) return false;
     processCache.delete(sessionId);
     return true;
   });

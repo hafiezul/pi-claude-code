@@ -316,6 +316,19 @@ test("many large messages leave no listeners behind", async (t) => {
   assert.deepEqual(warnings, []);
 });
 
+test("an idle process is closed at the end of its lifetime, even when the timer fires early", async (t) => {
+  const { ask, started } = await setup(t);
+  // Only the timers move here. Real ones also fire up to a few milliseconds before the clock says so.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await ask([user("use the tool")]);
+  assert.equal(cachedClaudeProcessCount(), 1);
+  t.mock.timers.tick(5 * 60 * 1_000);
+  t.mock.timers.reset();
+  const [pid] = await started();
+  await until(() => !alive(pid!), "the process has exited");
+  assert.equal(cachedClaudeProcessCount(), 0);
+});
+
 test("closing the session right after a tool call closes its process", async (t) => {
   const { ask, started } = await setup(t);
   for (const when of ["during", "after"]) {
