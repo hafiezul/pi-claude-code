@@ -10,7 +10,7 @@ import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { denyRulesForTools } from "./claude-tools/names.ts";
-import { contentText, isRecord } from "./shared.ts";
+import { contentText, isBlankText, isRecord } from "./shared.ts";
 import { claudeCodeToolsMode, envFlagEnabled } from "./env.ts";
 import { relayCacheControl, rememberBilling, requestRetention, type CacheControl, type CacheRetention } from "./cache-retention.ts";
 import type { DiscoveredClaudeModel } from "./model-catalog.ts";
@@ -1792,7 +1792,7 @@ class ClaudeProcess {
     if (relay.blockedRequests > 0 || !usual) return false;
     this.tipHash = frameHistoryHash([
       ...input.frames,
-      { type: "assistant", message: { role: "assistant", content: message.content } },
+      { type: "assistant", message: { role: "assistant", content: message.content.filter((block) => !isBlankText(block)) } },
     ]);
     return true;
   }

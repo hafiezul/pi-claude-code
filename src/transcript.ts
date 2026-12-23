@@ -17,6 +17,7 @@ import {
 import { cacheControlFor, type CacheRetention } from "./cache-retention.ts";
 import { supportsAdaptiveThinking, supportsDisabledThinking, supportsEffortMessages } from "./model-catalog.ts";
 import type { NativeContentBlock, NativeFrame, NativeMessage } from "./native-types.ts";
+import { isBlankText } from "./shared.ts";
 
 export const TOOL_PREFIX = "mcp__pi__";
 export const NATIVE_REPLAY_DIAGNOSTIC = "claude-code.native-assistant.v1";
@@ -388,7 +389,7 @@ function assistantContent(
 function replayedContent(message: AssistantMessage, claudeTools: ReadonlySet<string>): NativeContentBlock[] {
   const carrier = replayCarrier(message);
   if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
-    return [...carrier.message.content];
+    return carrier.message.content.filter((block) => !isBlankText(block));
   }
 
   // A changed projection must not restore stale signed thinking. For messages

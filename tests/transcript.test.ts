@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { NativeMessage } from "../src/native-types.ts";
 import type { AssistantMessage, Message, Model, Tool } from "@earendil-works/pi-ai";
 import type { NativeContentBlock } from "../src/native-types.ts";
 import {
@@ -578,6 +579,29 @@ test("replays a session from before the advisor was removed", () => {
     messages.map((message) => (message === reply ? { ...reply, ...changed } : message));
   assert.deepEqual(replayed(withReply({ diagnostics: [] })), [native[0], native[3]]);
   assert.deepEqual(replayed(withReply({ model: "claude-sonnet-5-5" })), [native[3]]);
+});
+
+test("replays no blank text, which would leave a turn that Claude Code drops", () => {
+  const turn = (content: NativeMessage["content"]): AssistantMessage => {
+    const message = {
+      role: "assistant",
+      api: "test",
+      provider: "claude-code",
+      model: "claude-opus-5-5",
+      content: content.map((block) => (block.type === "tool_use" ? { type: "toolCall", id: block.id, name: "probe", arguments: block.input } : block)),
+      usage,
+      stopReason: "stop",
+      timestamp: 0,
+    } as AssistantMessage;
+    message.diagnostics = [makeReplayDiagnostic({ role: "assistant", content }, message) as never];
+    return message;
+  };
+  const blank = { type: "text" as const, text: "\n\n" };
+  const call = { type: "tool_use" as const, id: "toolu_1", name: "mcp__pi__probe", input: {} };
+  const user = (text: string): Message => ({ role: "user", content: text, timestamp: 0 });
+  assert.deepEqual(prepareFrames([user("one"), turn([blank]), user("two")]).map((frame) => frame.message.content.length), [2]);
+  const result: Message = { role: "toolResult", toolCallId: "toolu_1", toolName: "probe", content: [], isError: false, timestamp: 0 };
+  assert.deepEqual(prepareFrames([user("one"), turn([blank, call]), result])[1]!.message.content, [call]);
 });
 
 test("leaves out an interrupted turn that holds only thinking, as Claude Code does", () => {

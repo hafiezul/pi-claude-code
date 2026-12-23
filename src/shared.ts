@@ -12,6 +12,11 @@ export function contentText(content: unknown, joiner = "\n"): string {
   return content.map((block) => (isRecord(block) && typeof block.text === "string" ? block.text : "")).join(joiner);
 }
 
+/** Blank text in a turn of Claude's: Anthropic rejects it, and Claude Code drops it from the turns it holds. */
+export function isBlankText(block: unknown): boolean {
+  return isRecord(block) && block.type === "text" && !String(block.text).trim();
+}
+
 /** Tell the user a command's result: `pi -p` prints it, as `claude -p` does. */
 export function answer(ctx: ExtensionCommandContext, text: string, level: "info" | "warning" = "info"): void {
   if (ctx.mode === "print") writeSync(1, `${text}\n`);
