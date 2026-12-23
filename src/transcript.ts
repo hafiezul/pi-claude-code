@@ -335,7 +335,7 @@ function wireToolName(name: string): string {
   return `${name.replace(/[^A-Za-z0-9_-]/gu, "_").slice(0, 41)}_${digest}`;
 }
 
-/** Native name of a Pi tool: Claude Code's own tools keep their name, the rest go through the inert MCP server. */
+/** Native name of a Pi tool: Claude Code's own tools keep their name, the rest get an MCP name. */
 export function nativeToolName(name: string, claudeTools: ReadonlySet<string>): string {
   return claudeTools.has(name) ? name : `${TOOL_PREFIX}${wireToolName(name)}`;
 }
@@ -651,7 +651,7 @@ export function planEffortMessages(
 /**
  * Request fields Claude Code merges into its own request. Without `nativeTools`
  * the request keeps Claude Code's tool list: its own declared tools plus Pi's
- * tools from the inert MCP server.
+ * tools by their MCP names.
  */
 export function buildExtraBody(
   modelId: string,

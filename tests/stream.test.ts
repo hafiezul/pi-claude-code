@@ -25,18 +25,15 @@ if (process.argv.includes("auth") && process.argv.includes("status")) {
   process.exit(0);
 }
 ${discover ? `
-const { execFileSync } = await import("node:child_process");
 const { readFileSync } = await import("node:fs");
 const option = (name) => process.argv[process.argv.indexOf(name) + 1];
-const { pi } = JSON.parse(option("--mcp-config")).mcpServers;
-const listing = execFileSync(pi.command, pi.args, {
-  input: JSON.stringify({jsonrpc:"2.0", id:1, method:"tools/list"}) + "\\n",
-  encoding: "utf8", env: {...process.env, ...pi.env},
-});
-const wireName = "mcp__pi__" + JSON.parse(listing).result.tools[0].name;
 const settings = JSON.parse(readFileSync(option("--settings"), "utf8"));
-if (!JSON.parse(settings.env.CLAUDE_CODE_EXTRA_BODY).tools.some(t => t.name === wireName)) {
-  throw new Error("Discovered tool is absent from native declarations: " + wireName);
+const wireName = JSON.parse(settings.env.CLAUDE_CODE_EXTRA_BODY).tools.find(t => t.name.startsWith("mcp__pi__")).name;
+// The request brings the tools, so no server declares them. Claude Code would tell the
+// model that it has no tools if it knew none, so it knows one, which it can't run.
+if (option("--mcp-config") !== '{"mcpServers":{}}') throw new Error("Unneeded MCP server: " + option("--mcp-config"));
+if (option("--tools") !== "Read" || settings.permissions.deny[0] !== "Read(//**)" || !settings.hooks.PreToolUse.length) {
+  throw new Error("Expected one denied tool: " + option("--tools"));
 }
 ` : 'const wireName = "mcp__pi__aggregate_rum_events";'}
 const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});

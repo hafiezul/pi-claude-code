@@ -129,6 +129,7 @@ test("launches Claude Code with its own tools declared and blocked", async (t) =
     executable,
     `#!/usr/bin/env node
 import readline from "node:readline";
+import {execFileSync} from "node:child_process";
 import {readFileSync, writeFileSync} from "node:fs";
 if (process.argv.includes("auth") && process.argv.includes("status")) {
   console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
@@ -136,11 +137,15 @@ if (process.argv.includes("auth") && process.argv.includes("status")) {
 }
 const arg = name => process.argv[process.argv.indexOf(name) + 1];
 const mcp = JSON.parse(arg("--mcp-config")).mcpServers.pi;
+const listTools = () => JSON.parse(execFileSync(mcp.command, mcp.args, {
+  input: JSON.stringify({jsonrpc: "2.0", id: 1, method: "tools/list"}) + "\\n",
+  encoding: "utf8", env: {...process.env, ...mcp.env},
+})).result.tools.map(t => t.name);
 writeFileSync(${JSON.stringify(record)}, JSON.stringify({
   tools: arg("--tools"),
   promptFlag: process.argv.find(a => a.endsWith("system-prompt-file")),
   settings: JSON.parse(readFileSync(arg("--settings"), "utf8")),
-  manifest: JSON.parse(readFileSync(mcp.args[1], "utf8")).map(t => t.name),
+  manifest: mcp && listTools(),
 }));
 const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
 for await (const line of input) {
@@ -189,6 +194,7 @@ for await (const line of input) {
   assert.equal(launch.tools, "Read,Bash");
   // Default: Claude Code's own system prompt stays, with Pi's after it.
   assert.equal(launch.promptFlag, "--append-system-prompt-file");
+  // This request keeps Claude Code's tool list, so a server has to declare Pi's tools in it.
   assert.deepEqual(launch.manifest, ["todo"]);
   assert.deepEqual(launch.settings.permissions.deny, ["Read(//**)", "Bash(**)"]);
   assert.equal("tools" in JSON.parse(launch.settings.env.CLAUDE_CODE_EXTRA_BODY), false);
@@ -208,6 +214,7 @@ for await (const line of input) {
   const second = JSON.parse(await readFile(record, "utf8"));
   assert.equal(second.promptFlag, "--system-prompt-file");
   assert.equal(second.tools, "");
+  assert.equal(second.manifest, undefined, "a request with its own tool list needs no server");
   assert.equal(second.settings.permissions, undefined);
 });
 

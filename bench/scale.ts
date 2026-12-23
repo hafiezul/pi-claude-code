@@ -124,6 +124,7 @@ function reply(native: { content: any[]; model?: string }, initialSystemMessages
   return { ...output, diagnostics: [transcript.makeReplayDiagnostic(native as never, output as never, initialSystemMessages, dateReminder, reminders)] } as never;
 }
 
+const PROBE_SCHEMA = { type: "object", properties: { path: { type: "string" } } };
 async function ask(messages: Message[], sessionId: string) {
   const start = performance.now();
   const cpu = process.cpuUsage();
@@ -133,8 +134,9 @@ async function ask(messages: Message[], sessionId: string) {
     model: MODEL,
     frames: transcript.prepareFrames(prepared, claudeNames, true),
     systemPrompt: "You are a benchmark.",
-    manifest: [{ name: "probe", description: "Probe", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
-    extraBody: {},
+    manifest: [{ name: "probe", description: "Probe", inputSchema: PROBE_SCHEMA }],
+    // As the provider does: the request brings its own tool list.
+    extraBody: { tools: [{ name: "mcp__pi__probe", description: "Probe", input_schema: PROBE_SCHEMA }] },
     claudeTools: CLAUDE_TOOLS,
     upstreamUrl,
     sessionId,

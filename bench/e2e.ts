@@ -175,6 +175,7 @@ function sideEffects(): void {
   writeFileSync(join(cwd, "CLAUDE.md"), `Rule ${effects}\n`);
 }
 
+const PROBE_SCHEMA = { type: "object", properties: { path: { type: "string" } } };
 async function ask(messages: Message[], sessionId: string, kind: "tool" | "text") {
   answer = kind;
   const start = performance.now();
@@ -185,8 +186,10 @@ async function ask(messages: Message[], sessionId: string, kind: "tool" | "text"
     // Pi hands providers a fresh copy of the history on every turn.
     frames: transcript.prepareFrames(structuredClone(messages), new Set(), true),
     systemPrompt: "You are a benchmark.",
-    manifest: [{ name: "probe", description: "Probe", inputSchema: { type: "object", properties: { path: { type: "string" } } } }],
-    extraBody: {},
+    manifest: [{ name: "probe", description: "Probe", inputSchema: PROBE_SCHEMA }],
+    // The provider sends the whole tool list itself. OWN_TOOLS=0 measures the fallback, where
+    // Claude Code declares Pi's tools from an MCP server.
+    extraBody: process.env.OWN_TOOLS === "0" ? {} : { tools: [{ name: "mcp__pi__probe", description: "Probe", input_schema: PROBE_SCHEMA }] },
     claudeTools: CLAUDE_TOOLS,
     upstreamUrl,
     sessionId,

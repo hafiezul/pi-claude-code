@@ -20,9 +20,15 @@ on another provider to a "didn't run" note; see
 [Claude Code's commands](#claude-codes-commands).)
 
 Pi remains responsible for conversation history, approvals, compaction, and tool
-execution. The extension exposes Pi's tools to Claude Code through an inert MCP
-inventory. Claude can request a tool, but Claude Code cannot execute it; the
-request is returned to Pi instead.
+execution. The request carries Pi's tool list in place of Claude Code's own. Claude
+can request a tool, but Claude Code doesn't know it or is denied it; the request is
+returned to Pi instead. Only a request without that list (see
+[This extension's provider](#this-extensions-provider)) needs an inert MCP server to
+declare Pi's tools. It used to run for every worker without changing the request: it cost
+about 90 ms of CPU per start, 50 to 130 ms before a cold request left, and 8 ms after each
+call to one of Pi's tools. A Claude Code that knows no
+tool at all adds "You have no tools that can run commands" to its prompt, so when
+only Pi's tools are offered (codemode `only`), a worker declares `Read`, denied like the others.
 
 ## Authentication
 
@@ -61,9 +67,8 @@ continuations reuse one. Branches, edits, configuration changes and errors fall
 back to a fresh process, which replays Pi's full conversation. At most two
 processes are retained, and no process is retained for more than five minutes.
 
-A process also continues after a tool call. By then Claude Code has recorded the inert
-MCP server's or the hook's answer to the call. The next turn sends Pi's result under the
-same id; Claude Code keeps its own answer, and the relay puts Pi's result in its place, as
+A process also continues after a tool call. By then Claude Code has recorded its own
+answer to the call, an error. The next turn sends Pi's result under the same id; Claude Code keeps its own answer, and the relay puts Pi's result in its place, as
 it does for every user message. The relay also gives replayed calls the input Claude
 wrote, because a process fills in defaults in its own calls (`Edit` gets
 `replace_all: false`) and a fresh one doesn't. With 2.1.357 the requests are the same as
@@ -73,8 +78,9 @@ you in a while", task tools) can come a request or two earlier.
 Two cases start a fresh process instead. Images in a tool result do, since a process that
 answered the call itself never sees them, so it can't size them or count them towards its
 media limits. So does a turn in which Claude Code tried a request of its own, whose refusal
-stays in its history, or whose tool call didn't end the usual way. If a kept process sends a request that doesn't line up with Pi's
-history, the relay refuses it before anything goes upstream and a fresh process takes the turn.
+stays in its history, or whose tool call didn't end the usual way. If a kept process sends a
+request that doesn't line up with Pi's history, the relay refuses it before anything goes
+upstream and a fresh process takes the turn.
 
 Claude Code is always started with a full model id (`modelRoute`), never an
 alias. What an alias means depends on Claude Code's version: with 2.1.354,

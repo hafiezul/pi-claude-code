@@ -1596,6 +1596,16 @@ async function removeProcessFolder(root: string): Promise<void> {
 const STREAM_EVENT_PREFIX = '{"type":"stream_event"';
 const RELAYED_STREAM_EVENT: NativeOutputEvent = { type: "relayed_stream_event" };
 
+/** Declares Pi's tools to Claude Code without being able to run them. */
+async function inertMcpServer(root: string, manifest: ToolManifestEntry[]) {
+  const toolsPath = join(root, "tools.json");
+  await writeFile(toolsPath, JSON.stringify(manifest), "utf8");
+  const script = fileURLToPath(new URL("./inert-mcp.mjs", import.meta.url));
+  // Standalone Pi is a Bun-compiled binary, so process.execPath is `pi` itself rather than
+  // a JS runtime. BUN_BE_BUN makes it run the script as Bun; Node ignores it.
+  return { pi: { command: process.execPath, args: [script, toolsPath], env: { BUN_BE_BUN: "1" } } };
+}
+
 class ClaudeProcess {
   busy = false;
   readonly createdAt = Date.now();
@@ -1626,20 +1636,24 @@ class ClaudeProcess {
     const command = await readyClaudeCommand({ ...process.env, ...input.env }, input.signal);
 
     const root = createProcessFolder();
-    const toolsPath = join(root, "tools.json");
     const settingsPath = join(root, "settings.json");
     const systemPath = join(root, "system.md");
-    const inertMcpPath = fileURLToPath(new URL("./inert-mcp.mjs", import.meta.url));
+    // The request usually brings its own tool list, which replaces Claude Code's. Only
+    // without one does Claude Code have to learn Pi's tools, from a server of its own,
+    // which is a second process to start for every worker.
+    const ownTools = !!input.extraBody.tools;
+    // A Claude Code without any tool tells the model that it has none, so with only Pi's
+    // tools it gets one, which is denied and leaves the request like all of its own.
+    const claudeTools = input.claudeTools?.length ? input.claudeTools : ownTools && input.manifest.length ? ["Read"] : [];
     let child: ChildProcess | undefined;
     let relay: TurnRelay | undefined;
 
     try {
       await Promise.all([
-        writeFile(toolsPath, JSON.stringify(input.manifest), "utf8"),
         writeFile(
           settingsPath,
           JSON.stringify(
-            workerSettings(input.extraBody, input.claudeTools ?? [], {
+            workerSettings(input.extraBody, claudeTools, {
               fastMode: input.fastMode,
             }),
           ),
@@ -1652,14 +1666,7 @@ class ClaudeProcess {
       const env = { ...plan.env, ANTHROPIC_BASE_URL: await relay.start() };
       // Nothing may go upstream before a turn begins.
       relay.finishTurn();
-      const mcp = {
-        mcpServers: {
-          // Standalone Pi is a Bun-compiled binary, so process.execPath is `pi`
-          // itself rather than a JS runtime. BUN_BE_BUN makes it run the script
-          // as Bun; Node ignores it.
-          pi: { command: process.execPath, args: [inertMcpPath, toolsPath], env: { BUN_BE_BUN: "1" } },
-        },
-      };
+      const mcp = { mcpServers: ownTools ? {} : await inertMcpServer(root, input.manifest) };
       const args = [
         "-p",
         "--model",
@@ -1671,7 +1678,7 @@ class ClaudeProcess {
         "--verbose",
         "--include-partial-messages",
         "--tools",
-        (input.claudeTools ?? []).join(","),
+        claudeTools.join(","),
         replacesSystemPrompt(env) ? "--system-prompt-file" : "--append-system-prompt-file",
         systemPath,
         "--settings",
@@ -1679,7 +1686,7 @@ class ClaudeProcess {
         "--setting-sources",
         "",
         "--strict-mcp-config",
-        ...((input.claudeTools ?? []).includes("Skill") ? [] : ["--disable-slash-commands"]),
+        ...(claudeTools.includes("Skill") ? [] : ["--disable-slash-commands"]),
         "--max-turns",
         "1",
         "--permission-mode",
@@ -1785,8 +1792,8 @@ class ClaudeProcess {
   }
 
   /**
-   * Remember the history this process now holds. After a tool call that includes the inert
-   * answer Claude Code recorded for it. The next turn brings Pi's result under the same id:
+   * Remember the history this process now holds. After a tool call that includes the
+   * error Claude Code answered it with. The next turn brings Pi's result under the same id:
    * Claude Code keeps its own answer, and the relay puts Pi's in its place, as it does for
    * every user message (`restoreCanonicalUserContent`).
    *
