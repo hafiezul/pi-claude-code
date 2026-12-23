@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { SessionManager, type SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { compactingEarlier } from "../src/auto-compact.ts";
-import { CACHED_COMPACTION_ENV, cachedSummary, registerCachedCompaction, summaryInstructions, whyNotCached } from "../src/cached-compaction.ts";
+import { CACHED_COMPACTION_ENV, IDLE_MIN_TOKENS_ENV, cachedSummary, registerCachedCompaction, summaryInstructions, whyNotCached } from "../src/cached-compaction.ts";
 import { forgetRequest, lastRequest, refreshRequest, rememberRequest } from "../src/last-request.ts";
 import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
 
@@ -184,6 +187,53 @@ test("keeps the file lists of an earlier summary, also for Pi's own", async (t) 
   assert.equal(await handler!(compact, { model, sessionManager: { getSessionId: () => sessionId } }), undefined);
   assert.ok(compact.preparation.fileOps.read.has("/src/old.ts"));
   assert.ok(compact.preparation.fileOps.edited.has("/src/changed.ts"));
+});
+
+test("compacts a long conversation left idle in the terminal, only from the cache", async (t) => {
+  const { sessionId, event } = session(t);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  t.after(() => delete process.env[IDLE_MIN_TOKENS_ENV]);
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  let compaction: { enabled: boolean } | undefined;
+  registerCachedCompaction({ on: (name: string, fn: never) => handlers.set(name, fn), getSettings: () => ({ compaction }) } as never);
+  /** How many compactions start when the session is left alone for `minutes`. */
+  const leave = (extra: Record<string, unknown> = {}, minutes = 54) => {
+    const started: Array<{ onError: (error: Error) => void }> = [];
+    refreshRequest(sessionId, Date.now());
+    const ctx = {
+      mode: "tui", model, cwd: tmpdir(), sessionManager: { getSessionId: () => sessionId }, isIdle: () => true,
+      getContextUsage: () => ({ tokens: 200_000 }), compact: (options: (typeof started)[number]) => started.push(options), ...extra,
+    };
+    handlers.get("agent_settled")!({}, ctx);
+    t.mock.timers.tick(minutes * 60_000);
+    return { started, ctx };
+  };
+  assert.equal(leave({}, 53).started.length, 0);
+  assert.equal(leave({ mode: "rpc" }).started.length, 0);
+  assert.equal(leave({ isIdle: () => false }).started.length, 0);
+  assert.equal(leave({ model: { ...model, id: "claude-opus-5-5" } }).started.length, 0);
+  assert.equal(leave({ getContextUsage: () => ({ tokens: 199_999 }) }).started.length, 0);
+  compaction = { enabled: false };
+  assert.equal(leave().started.length, 0);
+  compaction = undefined;
+  process.env[IDLE_MIN_TOKENS_ENV] = "150000";
+  assert.equal(leave({ getContextUsage: () => ({ tokens: 150_000 }) }).started.length, 1);
+  const cwd = mkdtempSync(join(tmpdir(), "pi-claude-code-idle-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, ".claude"));
+  writeFileSync(join(cwd, ".claude", "settings.json"), '{"idleCompaction": false}');
+  assert.equal(leave({ cwd }).started.length, 0);
+
+  // If the cache can't be read after all, nothing is summarized. Asked for, Pi would do it, and
+  // it still does when its own prompt costs less.
+  const { started, ctx } = leave();
+  assert.equal(started.length, 1);
+  const short = event();
+  short.preparation.messagesToSummarize = [user("short") as never];
+  assert.equal(await handlers.get("session_before_compact")!(short, ctx), undefined);
+  assert.deepEqual(await handlers.get("session_before_compact")!(event({ reason: "overflow" }), ctx), { cancel: true });
+  started[0]!.onError(new Error("Compaction cancelled"));
+  assert.equal(await handlers.get("session_before_compact")!(event({ reason: "overflow" }), ctx), undefined);
 });
 
 test("stays out of other providers' compactions, when turned off, and when cancelled", async (t) => {

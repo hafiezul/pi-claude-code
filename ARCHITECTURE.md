@@ -586,8 +586,20 @@ Reading 30K tokens again after each compaction takes the cost saving on Opus 5.6
 A 300K window would have saved 56% of its tokens, and 12% to 16% of the cost. Sessions
 that stay below 400K don't change. How well Claude continues from a summary was not measured.
 
-Compacting idle sessions, as Claude Code also does, was left out: only two breaks of over
-an hour in those sessions came at more than 200K tokens.
+Pi's terminal also compacts idle sessions, by [Claude Code's rules](https://code.claude.com/docs/en/settings-reference#idlecompaction):
+200K tokens or more, 54 minutes after the last request, only with one-hour caching, and not
+with `idleCompaction: false`. `cached-compaction.ts` starts it with a timer. It never
+writes the conversation to the cache for this: when it can't be read, nothing is compacted.
+Hosts that use Pi over RPC are left out, as in Claude Code; T3 Code also stops an idle Pi
+after 30 minutes. Claude Code 2.1.357 was left alone for 65 minutes with default settings and a
+local server: in the terminal it summarized a conversation of 321K tokens exactly 54 minutes
+after the last request, and with `-p` and an open stdin it did nothing.
+
+In `pi` with the real `claude` against a local server, the timer shortened, the summary of a
+session of 365K tokens read 313,357 from the cache and wrote 630 (by `bench/prompt-cache.ts`),
+and the next request came to 61K tokens instead of 365K. It is rare: of 25 breaks of over an hour in
+178 real sessions, five came at 200K tokens or more, two of them outside T3 Code. Those two saved
+about 0.6% of all cost, and summaries of sessions that nobody continued would have cost 0.2%.
 
 ### Compaction summary
 
