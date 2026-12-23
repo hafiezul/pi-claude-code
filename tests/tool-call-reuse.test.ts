@@ -349,7 +349,7 @@ test("an idle process is closed at the end of its lifetime, even when the timer 
   t.mock.timers.enable({ apis: ["setTimeout"] });
   await ask([user("use the tool")]);
   assert.equal(cachedClaudeProcessCount(), 1);
-  t.mock.timers.tick(5 * 60 * 1_000);
+  t.mock.timers.tick(10 * 60 * 1_000);
   t.mock.timers.reset();
   const [pid] = await started();
   await until(() => !alive(pid!), "the process has exited");

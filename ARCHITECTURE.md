@@ -73,8 +73,9 @@ processes share) and uses 0.4 ms of CPU per second, so after about 15 minutes it
 as much CPU as the start it would save.
 
 A process also continues after a tool call. By then Claude Code has recorded its own
-answer to the call, an error. The next turn sends Pi's result under the same id; Claude Code keeps its own answer, and the relay puts Pi's result in its place, as
-it does for every user message. The relay also gives replayed calls the input Claude
+answer to the call, an error. The next turn sends Pi's result under the same id; Claude Code
+keeps its own answer, and the relay puts Pi's result in its place, as it does for every user
+message. The relay also gives replayed calls the input Claude
 wrote, because a process fills in defaults in its own calls (`Edit` gets
 `replace_all: false`) and a fresh one doesn't. With 2.1.357 the requests are the same as
 from a fresh process, except that Claude Code's own reminders ("The user hasn't heard from
@@ -84,9 +85,9 @@ Two cases start a fresh process instead. Images do when they come near Claude Co
 limits (more than 100, 20 MB in all, or one of 5 MB), since a process that answered a call
 itself never sees the images in its result, so it can't count them. Below that it doesn't
 matter: Claude Code sends images in tool results as they are, whatever their dimensions, and
-only sizes the user's own. So does a turn in which Claude Code tried a request of its own, whose refusal
-stays in its history, or whose tool call didn't end the usual way. If a kept process sends a
-request that doesn't line up with Pi's history, the relay refuses it before anything goes
+only sizes the user's own. The other case is a turn in which Claude Code tried a request of
+its own, whose refusal stays in its history, or whose tool call didn't end the usual way. If
+a kept process sends a request that doesn't line up with Pi's history, the relay refuses it before anything goes
 upstream and a fresh process takes the turn.
 
 Starting a process and replaying the history after every tool call cost more the longer the
@@ -95,11 +96,11 @@ medians of three interleaved runs, Claude Code 2.1.357):
 
 | Tool calls so far | CPU of `claude` | CPU in Pi's process | Wait for the request |
 | - | - | - | - |
-| 50 | 409 → 19 ms | 21 → 11 ms | 21 → 12 ms |
-| 500 | 956 → 28 ms | 105 → 52 ms | 282 → 38 ms |
+| 50 | 410 → 19 ms | 21 → 11 ms | 22 → 12 ms |
+| 500 | 958 → 30 ms | 102 → 43 ms | 256 → 33 ms |
 
-Peak memory of the processes at 500 calls falls from 491 to 262 MB. Real sessions on Opus 5.6
-with thinking, edits, parallel calls and a restart of Pi read from the cache all that the
+Peak memory of the processes at 500 calls falls from 489 to 265 MB. Real sessions on Opus 5.6
+with thinking, edits, parallel calls, an image and a restart of Pi read from the cache all that the
 previous request had left there, on every request.
 
 Claude Code is always started with a full model id (`modelRoute`), never an
