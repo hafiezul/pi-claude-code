@@ -92,6 +92,8 @@ export interface EditedRegion {
   /** Its lines before the edit; the last is before the first when only text was added. */
   before: LineRange;
   after: LineRange;
+  /** How many lines the edit moved those below it down; negative for up. */
+  added: number;
   /** Its new lines are exactly what Claude wrote, so there is no need to show them. */
   known: boolean;
 }
@@ -119,6 +121,8 @@ export function replaceAt(original: string, offsets: readonly number[], oldText:
     regions.push({
       before: [first, Math.max(first, lastLine(first, oldText))],
       after: wholeLines ? [start, lastLine(start, newText)] : [start, start + newText.split("\n").length - 1],
+      // Not from the ranges: they leave out a trailing newline, which only one of the texts may have.
+      added: newText.split("\n").length - oldText.split("\n").length,
       known: wholeLines,
     });
     next += newText;
@@ -138,8 +142,7 @@ export function shiftSeen(seen: readonly LineRange[], regions: readonly EditedRe
   return seen.map(([from, to]) => {
     let shiftFrom = 0;
     let shiftTo = 0;
-    for (const { before, after } of regions) {
-      const added = after[1] - after[0] - (before[1] - before[0]);
+    for (const { before, added } of regions) {
       if (before[1] < from) shiftFrom += added;
       if (before[1] <= to) shiftTo += added;
     }
