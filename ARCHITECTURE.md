@@ -470,6 +470,41 @@ small need many more of them.
 Every run solved its task, so none of this can show a small loss of quality. Sessions of
 hundreds of turns, other kinds of work and Sonnet 5.6 were not measured.
 
+### Compaction window
+
+Claude Code compacts current 1M models near 400K tokens. Its workers can't do that here,
+because Pi owns the conversation (`DISABLE_COMPACT`), and Pi compacts at the model's context
+window minus `compaction.reserveTokens`: near 984K. `auto-compact.ts` therefore gives Pi
+a smaller `contextWindow`. Nothing else in the extension limits a request by it, except the
+length of the transcript a goal's judge reads.
+
+- The size comes from `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, then Claude Code's settings files
+  (managed, local, project, user; in each, the model's `modelSettings` entry before
+  `autoCompactWindow`), then `auto`. `/autocompact` saves to the user file and registers the
+  provider again, which makes Pi read the models anew, the session's current one included.
+- The provider maps the models when Pi lists them. Pi's saved catalog keeps the real windows.
+- A `reserveTokens` above Pi's default was chosen for the real window. It is added back, so
+  Pi compacts at whichever point comes first; taken from 400K, it could leave no room at all.
+- `contextWindow` under `modelOverrides` in Pi's `models.json` still wins.
+- Opus 4.6 and Sonnet 4.6 keep their full window, as in Claude Code.
+
+What it saves, estimated by replaying the recorded token counts of three weeks of real
+sessions (a conversation is 45K tokens after compaction, one-hour cache writes, no extra
+turns to read files again):
+
+| Model | Requests | Tokens processed | Cost at API prices |
+| - | - | - | - |
+| Opus 5.6 | 685 | 222M → 121M (-46%) | $132 → $116 (-13%) |
+| Opus 5.5 | 2,670 | 363M → 334M (-8%) | $303 → $294 (-3%) |
+
+Reading 30K tokens again after each compaction takes the cost saving on Opus 5.6 to 11%.
+A 300K window would have saved 56% of its tokens, and 12% to 16% of the cost. Sessions
+that stay below 400K don't change. How well Claude continues from a summary was not measured.
+
+Compacting idle sessions, as Claude Code also does, was left out: Pi's summary request
+doesn't read the conversation from the cache, and only two breaks of over an hour in
+those sessions came at more than 200K tokens.
+
 ### Session toggles, hooks, instructions & subagents
 
 - `src/claude-session-options.ts` registers `/fast` and `/output-style`,

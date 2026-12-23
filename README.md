@@ -192,6 +192,14 @@ fails, the turn still runs, with Claude Code's own tool list.
   (`PI_CLAUDE_CODE_LEAN_OUTPUT=0` leaves it out). In a small test (see
   [Architecture](ARCHITECTURE.md#smaller-tool-output)) Opus 5.6 processed about
   a third fewer tokens on short tasks with the same results; long sessions gain less.
+- **Compaction near 400K tokens.** Every request reads the whole conversation again,
+  so long sessions cost the most near their end. Claude Code therefore
+  [compacts near 400K tokens](https://code.claude.com/docs/en/model-config#compaction-near-400k-on-a-1m-model)
+  on its current 1M models. Pi used to fill the whole 1M; now it compacts at the same
+  size, and its footer counts against 400K. `/autocompact 300k` sets another size for the
+  current model (`1m` for the old behavior), and is saved where Claude Code saves it, so the
+  two share it. Pi's own `compaction` settings still apply, and `compaction.enabled`
+  turns it on and off, not Claude Code's `autoCompactEnabled`. See [Architecture](ARCHITECTURE.md#compaction-window) for what it saves.
 - **Instruction files, rules & git snapshot.** On top of Pi's `CLAUDE.md` files:
   Claude Code's managed policy, `~/.claude/CLAUDE.md`, `~/.claude/rules/`,
   `.claude/CLAUDE.md`, `.claude/rules/`, and `CLAUDE.local.md` (with `@path`
@@ -336,6 +344,7 @@ With Claude Code mode on, Claude Code's built-in commands work in Pi:
 | `/effort [level]` | Sets how much Claude thinks (`low` to `max`), or `ultracode [on\|off]`. |
 | `/debug [issue]` | Turns on a log of this Pi session and diagnoses an issue from it. |
 | `/fast [on\|off]` | Toggles fast mode for the session, moving to Opus 5.5 if your model lacks it. On a plan it is paid with usage credits, so it needs `PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS=1`. |
+| `/autocompact [auto\|<tokens>]` | Shows or sets how full the context gets before Pi summarizes the conversation, for the current model. Saved to `~/.claude/settings.json` (`modelSettings`), as in Claude Code. |
 | `/output-style [style]` | Lists or switches output styles (built-in and `.claude/output-styles/*.md`). Saved to `.claude/settings.local.json`, as in Claude Code. |
 
 `/review` and `/proactive` work as aliases of `/code-review` and `/loop`, unless
@@ -405,6 +414,7 @@ Claude Code mode:
 | `PI_CLAUDE_CODE_AUTO_MEMORY=1` | Opt in to loading Claude Code's per-project `MEMORY.md` auto-memory index and `# Memory` instructions (off by default). |
 | `PI_CLAUDE_CODE_GIT_STATUS=0` | Skip the one-time session-start `# gitStatus` snapshot. |
 | `PI_CLAUDE_CODE_LEAN_OUTPUT=0` | Leave out the note that asks Claude 5.6 to keep tool output small. |
+| `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | Claude Code's own variable for scripts: the size `/autocompact` sets, for every model and ahead of any saved one (at least `100k`). |
 | `PI_CLAUDE_CODE_HOOKS=1` | Opt in to running `PreToolUse` / `PostToolUse` command hooks from `~/.claude/settings.json`, `.claude/settings.json`, and `.claude/settings.local.json`. |
 | `PI_CLAUDE_CODE_FAST_MODE=1` | Start sessions with `/fast` enabled. |
 | `PI_CLAUDE_CODE_OUTPUT_STYLE` | Start sessions with this output style, whatever Claude Code's settings files say (e.g. `Concise`). |

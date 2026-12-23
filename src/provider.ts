@@ -1,4 +1,5 @@
 import { createProvider, type AuthContext, type Provider, type ProviderEnv } from "@earendil-works/pi-ai";
+import { compactingEarlier } from "./auto-compact.ts";
 import { PROMPT_CACHE } from "./cache-retention.ts";
 import { discoverClaudeModels, getClaudeStatus, LOGIN_HINT, POWERSHELL_ENV } from "./claude-cli.ts";
 import { claudeCodeEnv, rememberProviderEnv } from "./env.ts";
@@ -105,6 +106,10 @@ export function createClaudeCodeProvider(): Provider<typeof API_ID> {
   });
   return {
     ...provider,
+    // Only what Pi is shown: its saved catalog keeps the real windows, so that a change of the
+    // setting also reaches `pi -p`.
+    getModels: () => compactingEarlier(provider.getModels()),
+    getAllModels: () => compactingEarlier(provider.getModels()),
     // `pi -p`, which subagents use, runs on the saved catalog without discovery. That one
     // holds the cache lifetimes of the process that saved it; this one's can differ.
     refreshModels: (context) =>
