@@ -30,7 +30,6 @@ import {
   getDateReminders,
   getInitialSystemMessages,
   getReminders,
-  hasRecentInitialSystemMessages,
   makeReplayDiagnostic,
   EFFORT_MESSAGES_BETA,
   normalizeInputSchema,
@@ -504,7 +503,9 @@ export function streamClaudeCode(
       translator.finish(
         response.message,
         response.usage,
-        hasRecentInitialSystemMessages(context.messages) ? undefined : response.initialSystemMessages,
+        // Once is enough. When compaction drops the turn that holds them, the next request
+        // takes them anew and already uses them (see `rewriteInitialRequest`).
+        initialSystemMessages ? undefined : response.initialSystemMessages,
         response.dateReminder,
         response.reminders,
       );

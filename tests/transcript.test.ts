@@ -7,7 +7,6 @@ import {
   buildExtraBody,
   getDateReminders,
   getInitialSystemMessages,
-  hasRecentInitialSystemMessages,
   makeReplayDiagnostic,
   normalizeInputSchema,
   planEffortMessages,
@@ -789,24 +788,6 @@ test("replays no tool result without its call", () => {
     ["user", "assistant", "result:t1:false", "system", "result:t2:false", "assistant", "result:t3:true", "user"],
   );
   assert.deepEqual(messages, original);
-});
-
-test("stores Claude Code's initial system messages every tenth turn and still finds them", () => {
-  const environment = [{ role: "system", content: [{ type: "text", text: "environment" }] }];
-  const messages: Message[] = [];
-  const stored: number[] = [];
-  for (let turn = 0; turn < 25; turn++) {
-    messages.push({ role: "user", content: `question ${turn}`, timestamp: 0 });
-    const output = { role: "assistant", content: [{ type: "text", text: "ok" }], timestamp: 0, usage } as unknown as AssistantMessage;
-    const snapshot = hasRecentInitialSystemMessages(messages) ? undefined : environment;
-    if (snapshot) stored.push(turn);
-    const native = { role: "assistant" as const, content: [{ type: "text" as const, text: "ok" }] };
-    messages.push({ ...output, diagnostics: [makeReplayDiagnostic(native, output, snapshot) as never] });
-    assert.deepEqual(getInitialSystemMessages(messages), environment);
-  }
-  assert.deepEqual(stored, [0, 10, 20]);
-  // Compaction kept only turns without it: the next turn stores it again.
-  assert.equal(hasRecentInitialSystemMessages(messages.slice(-4)), false);
 });
 
 test("keeps the date reminder a turn answered with its replay data", () => {

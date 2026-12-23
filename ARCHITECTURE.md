@@ -205,11 +205,11 @@ tool execution. In particular, it:
   with the turn that answers it (`dateReminder`), and repeats it at that place, so
   the history only grows: a reminder that moves would rewrite the last exchange in
   the cache on every turn, and Anthropic drops thinking whose history has changed.
-  The record of the initial messages is stored in Pi's session with the first
-  response and again about every tenth, not with each one, since it is 11 KB
-  or more. A replayed history without a record (compaction kept no turn that
-  holds one, or the session comes from another provider) takes it from the
-  request itself and uses that layout at once;
+  The record of the initial messages is stored in Pi's session once, with the first
+  response. A replayed history without a record (compaction dropped the turn that
+  held it, or the session comes from another provider) takes it from the
+  request itself, uses that layout at once and stores it again. That costs no cache reads:
+  compaction changes the first user message, and these messages follow it;
 - repeats Claude Code's other reminders ("The task tools haven't been used recently") where
   they were first sent (`placeReminders`). When one is due depends on how Claude Code counts
   turns, and it counts parallel calls it received itself differently from replayed ones, so

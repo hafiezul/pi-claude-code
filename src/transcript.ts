@@ -247,27 +247,6 @@ export function getReminders(messages: Message[]): Array<unknown[] | undefined> 
   return replayedCarriers(messages).map((carrier) => carrier?.reminders);
 }
 
-/** How many assistant turns may pass before the snapshot is stored again. */
-const SNAPSHOT_INTERVAL = 10;
-
-/**
- * Whether one of the last few assistant turns already stores the initial system messages.
- * The snapshot is about 11 KB and the same on every turn, so storing it each time makes up
- * much of a long session's file. It is still repeated now and then, so the turns that
- * compaction keeps usually hold one. If they don't, the next request takes a new snapshot
- * and already uses it (see `rewriteInitialRequest`).
- */
-export function hasRecentInitialSystemMessages(messages: Message[]): boolean {
-  let turns = 0;
-  for (let index = messages.length - 1; index >= 0 && turns < SNAPSHOT_INTERVAL - 1; index--) {
-    const message = messages[index];
-    if (message?.role !== "assistant") continue;
-    if (replayCarrier(message)?.initialSystemMessages) return true;
-    turns += 1;
-  }
-  return false;
-}
-
 /** Fields that hold the same in Claude's blocks and in Pi's: nearly all of a reply. */
 const SHARED_FIELDS: Record<string, Array<[native: string, pi: string]>> = {
   text: [["text", "text"]],
