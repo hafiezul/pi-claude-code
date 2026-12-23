@@ -6,6 +6,7 @@ import { delimiter, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { spawn, type ChildProcess } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
@@ -1456,25 +1457,9 @@ function digest(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
-/** A turn hashes its history before and after the response; nothing changes a frame in between. */
-const contentHashes = new WeakMap<NativeFrame["message"], string>();
-
-function contentHash(message: NativeFrame["message"]): string {
-  let hash = contentHashes.get(message);
-  if (!hash) {
-    // Plain JSON, not canonicalJson: both sides keep the key order Claude Code sent, and
-    // a difference would only cost a fresh replay.
-    hash = createHash("sha256").update(JSON.stringify(message.content)).digest("hex");
-    contentHashes.set(message, hash);
-  }
-  return hash;
-}
-
 /** The model label is left out: it only matters for replay, and a warm process holds its own turns. */
-function frameHistoryHash(frames: NativeFrame[]): string {
-  const hash = createHash("sha256");
-  for (const { type, message } of frames) hash.update(JSON.stringify([type, message.role, contentHash(message)]));
-  return hash.digest("hex");
+function historyOf(frames: NativeFrame[]): unknown[] {
+  return frames.map(({ type, message }) => [type, message.content]);
 }
 
 /** Images in tool results, which only a process that gets them by replay would size and count. */
@@ -1615,7 +1600,8 @@ class ClaudeProcess {
   readonly createdAt = Date.now();
   lastUsed = this.createdAt;
 
-  private tipHash?: string;
+  /** What the process holds. Pi's memory has these texts anyway, and comparing them is cheaper than hashing them. */
+  private history?: unknown[];
   private expiryTimer?: NodeJS.Timeout;
   private closed = false;
   private delivered = false;
@@ -1751,8 +1737,8 @@ class ClaudeProcess {
 
   canContinue(input: RunClaudeInput): boolean {
     const next = input.frames.at(-1);
-    if (!this.tipHash || !next || bringsToolImages(next)) return false;
-    return frameHistoryHash(input.frames.slice(0, -1)) === this.tipHash;
+    if (!this.history || !next || bringsToolImages(next)) return false;
+    return isDeepStrictEqual(historyOf(input.frames.slice(0, -1)), this.history);
   }
 
   /**
@@ -1802,7 +1788,7 @@ class ClaudeProcess {
     const calledTools = message.content.some((block) => block.type === "tool_use");
     const usual = !calledTools || (message.stop_reason === "tool_use" && result.subtype === "error_max_turns");
     if (relay.blockedRequests > 0 || !usual) return false;
-    this.tipHash = frameHistoryHash([
+    this.history = historyOf([
       ...input.frames,
       { type: "assistant", message: { role: "assistant", content: message.content.filter((block) => !isBlankText(block)) } },
     ]);
