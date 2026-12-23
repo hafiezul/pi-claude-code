@@ -486,6 +486,26 @@ small need many more of them.
 Every run solved its task, so none of this can show a small loss of quality. Sessions of
 hundreds of turns, other kinds of work and Sonnet 5.6 were not measured.
 
+**Saving long output to a file** was built and left out. Claude Code does it for Bash output
+over about 30,000 characters. Here any result over 10,000 characters went to a file, and
+Claude got its start and end (3,000 characters), its size and the path. Replaying real
+sessions had promised 16% to 33% fewer tokens on Opus 5.6, assuming that Claude reads 10% to
+25% of the files again. Measured with the two harder tasks above (Opus 5.6, `high`, with the
+note, 4 runs each), without → with it:
+
+| Per run | Review | Session |
+| - | - | - |
+| Tokens processed | 162k → 215k (+33%) | 1,306k → 1,358k (+4%) |
+| Turns | 5.5 → 8.5 | 19.8 → 25.0 |
+| Characters of tool output | 74k → 66k | 161k → 135k |
+| Cost at API prices | $0.46 → $0.48 | $1.22 → $1.19 |
+
+Every run solved its task. 35 results were saved, and only one run opened such files, six
+times. Instead Claude repeated its own command in smaller pieces, and so got most of the
+output after all, over more turns. With the note, what it prints is mostly what it needs. Two
+review runs each on Opus 5.5, which doesn't get the note, went the same way (174k → 261k).
+Other sizes and sessions of hundreds of turns were not measured.
+
 ### Compaction window
 
 Claude Code compacts current 1M models near 400K tokens. Its workers can't do that here,
