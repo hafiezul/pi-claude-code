@@ -4,6 +4,7 @@ import type { AssistantMessage, Message, Model, Tool } from "@earendil-works/pi-
 import type { NativeContentBlock } from "../src/native-types.ts";
 import {
   buildExtraBody,
+  getDateReminders,
   getInitialSystemMessages,
   hasRecentInitialSystemMessages,
   makeReplayDiagnostic,
@@ -734,6 +735,27 @@ test("stores Claude Code's initial system messages every tenth turn and still fi
   assert.deepEqual(stored, [0, 10, 20]);
   // Compaction kept only turns without it: the next turn stores it again.
   assert.equal(hasRecentInitialSystemMessages(messages.slice(-4)), false);
+});
+
+test("keeps the date reminder a turn answered with its replay data", () => {
+  const date = "Today's date is 2026-11-26.";
+  const turn = (content: AssistantMessage["content"], reminder?: string): AssistantMessage => {
+    const output: AssistantMessage = {
+      role: "assistant", api: "test", provider: "claude-code", model: "opus", content, usage, stopReason: "stop", timestamp: 1,
+    };
+    const native = { role: "assistant" as const, content: content as never };
+    return { ...output, diagnostics: [makeReplayDiagnostic(native, output, undefined, reminder) as never] };
+  };
+  const messages: Message[] = [
+    { role: "user", content: "one", timestamp: 0 },
+    turn([{ type: "text", text: "a" }]),
+    // Not replayed, so it has no place in the request.
+    turn([]),
+    turn([{ type: "text", text: "b" }], date),
+  ];
+  assert.deepEqual(getDateReminders(messages), [undefined, date]);
+  // As stored in Pi's session file.
+  assert.deepEqual(getDateReminders(JSON.parse(JSON.stringify(messages))), [undefined, date]);
 });
 
 test("counts exactly the assistant turns that are replayed", () => {

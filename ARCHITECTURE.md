@@ -168,7 +168,12 @@ tool execution. In particular, it:
 - records Claude Code's initial native system messages (environment, date),
   then restores their stable layout during full-history replay. It also adjusts
   cache breakpoints so tool rounds do not continually invalidate the
-  prompt-cache prefix. The record is stored in Pi's session with the first
+  prompt-cache prefix. When the date changes during a session, a fresh process
+  states the new one at the end of every request. The relay adds it once, stores it
+  with the turn that answers it (`dateReminder`), and repeats it at that place, so
+  the history only grows: a reminder that moves would rewrite the last exchange in
+  the cache on every turn, and Anthropic drops thinking whose history has changed.
+  The record of the initial messages is stored in Pi's session with the first
   response and again about every tenth, not with each one, since it is 11 KB
   or more. A replayed history without a record (compaction kept no turn that
   holds one, or the session comes from another provider) takes it from the
