@@ -69,7 +69,7 @@ export interface RunClaudeInput {
   claudeTools?: string[];
   /**
    * Pi's definitions for `claudeTools`. Claude Code leaves some of its tools out
-   * of the request (Monitor, PushNotification and DesignSync under
+   * of the request (Monitor and PushNotification under
    * CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC; Workflow, whose settings it isn't given), so the relay adds
    * any that are missing. Calls to them come back to Pi like any other tool call.
    */

@@ -5,8 +5,6 @@ import { join } from "node:path";
 import test from "node:test";
 import { closeClaudeProcesses, replacesSystemPrompt, workerSettings } from "../src/claude-cli.ts";
 import {
-  autoMemoryFile,
-  claudeProjectSlug,
   findImports,
   hasPathsFrontmatter,
   launchInstructionFiles,
@@ -21,12 +19,11 @@ import {
 import claudeCodeExtension from "../src/index.ts";
 import { orderContextFiles, planActiveTools, skillsSection, SUBFOLDER_INSTRUCTIONS_MESSAGE, type ModeState } from "../src/claude-mode.ts";
 import {
-  CLAUDE_CODE_ACTIVE_TOOL_NAMES,
+  CLAUDE_CODE_TOOL_NAMES,
   CLAUDE_CODE_DEFERRED_TOOL_NAMES,
   CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
   CLAUDE_CODE_INTERACTIVE_TOOL_NAMES,
   CLAUDE_CODE_TOOL_DESCRIPTIONS,
-  CLAUDE_CODE_TOOL_NAMES,
   hasCapturedDefinition,
   isClaudeCodeTool,
   rememberClaudeCodeDescription,
@@ -76,7 +73,7 @@ test("worker settings deny every Claude Code tool call twice over", () => {
   assert.ok(printed && !printed.includes("'"), "the denial must survive single-quoted shell");
   assert.equal(JSON.parse(printed!).hookSpecificOutput.permissionDecision, "deny");
   assert.deepEqual(
-    (workerSettings({}, ["WebFetch", "Glob", "Grep", "Monitor", "TaskCreate"]) as { permissions: { deny: string[] } }).permissions.deny,
+    (workerSettings({}, ["WebFetch", "Glob", "Grep", "Monitor", "TaskStop"]) as { permissions: { deny: string[] } }).permissions.deny,
     ["WebFetch(domain:*)", "Read(//**)", "Grep(//**)", "Monitor(**)"],
   );
   assert.throws(() => workerSettings({}, ["UnknownTool"]), /No deny rule/u);
@@ -283,8 +280,7 @@ test("swaps Pi's core tools for Claude Code's and back", () => {
   const state: ModeState = { on: false, removed: [] };
   const on = planActiveTools(["read", "bash", "edit", "write", "grep", "find", "ls", "todo"], state, true, { platform: "linux" });
   const interactive: readonly string[] = CLAUDE_CODE_INTERACTIVE_TOOL_NAMES;
-  assert.deepEqual(on.sort(), [...CLAUDE_CODE_ACTIVE_TOOL_NAMES.filter((name) => !interactive.includes(name) && name !== "Workflow"), "todo"].sort());
-  assert.equal(on.includes("DesignSync"), false, "unavailable tools stay out by default");
+  assert.deepEqual(on.sort(), [...CLAUDE_CODE_TOOL_NAMES.filter((name) => !interactive.includes(name) && name !== "Workflow"), "todo"].sort());
   // Plan mode and questions come with someone who can answer.
   const answered = planActiveTools(["read", "bash"], { on: false, removed: [] }, true, { platform: "linux", interactive: true });
   for (const name of interactive) assert.ok(answered.includes(name), name);
@@ -303,10 +299,6 @@ test("swaps Pi's core tools for Claude Code's and back", () => {
 
   // A user who turned bash off doesn't get Bash.
   assert.deepEqual(planActiveTools(["read"], { on: false, removed: [] }, true).sort(), ["Read"]);
-  assert.deepEqual(
-    planActiveTools(["read"], { on: false, removed: [] }, true, { effortTool: true }).sort(),
-    ["Read", "change_reasoning"],
-  );
 
   // Codemode stays; non-deferred Claude Code tools take the place of Pi's next to it,
   // while deferred tools stay callable via codemode's claude_code namespace.
@@ -543,20 +535,17 @@ test("under codemode, scripts call Claude Code's tools and Pi's stay off", async
   assert.equal(fake.definitions!.get("WebFetch").exposure, "hidden");
 });
 
-test("Claude Code mode, change_reasoning and ultrathink apply only to claude-code models", async (t) => {
+test("Claude Code mode and ultrathink apply only to claude-code models", async (t) => {
   const previous = {
     tools: process.env.PI_CLAUDE_CODE_TOOLS,
-    effort: process.env.PI_CLAUDE_CODE_EFFORT_TOOL,
     command: process.env.PI_CLAUDE_CODE_COMMAND,
   };
   delete process.env.PI_CLAUDE_CODE_TOOLS;
-  process.env.PI_CLAUDE_CODE_EFFORT_TOOL = "1";
   // The prompt capture fails fast instead of running a real `claude`.
   process.env.PI_CLAUDE_CODE_COMMAND = join(tmpdir(), "no-such-claude");
   t.after(() => {
     for (const [name, value] of [
       ["PI_CLAUDE_CODE_TOOLS", previous.tools],
-      ["PI_CLAUDE_CODE_EFFORT_TOOL", previous.effort],
       ["PI_CLAUDE_CODE_COMMAND", previous.command],
     ] as const) {
       if (value === undefined) delete process.env[name];
@@ -581,11 +570,10 @@ test("Claude Code mode, change_reasoning and ultrathink apply only to claude-cod
   assert.ok((await emit(fake, "input", { text: "ultrathink about it" }, anthropic)).every((result: any) => result.action === "continue"));
   assert.equal(thinking, "medium", "ultrathink is left to Pi there");
 
-  // The claude-code provider keeps the whole mode, per-message effort tool included.
+  // The claude-code provider keeps the whole mode.
   const own = { ...anthropic, model: { provider: "claude-code", api: "claude-code-stream-json", id: "claude-opus-5-5" } };
   await emit(fake, "model_select", {}, own);
   assert.ok(fake.active.includes("Read"));
-  assert.ok(fake.active.includes("change_reasoning"));
   await emit(fake, "input", { text: "ultrathink about it" }, own);
   assert.equal(thinking, "xhigh");
   await emit(fake, "agent_end", {}, own);
@@ -608,7 +596,7 @@ test("tells captured Claude Code definitions from the fallback ones", () => {
   assert.equal(hasCapturedDefinition({ name: "todo", description: "x" }), false);
 });
 
-test("loads path-scoped rules lazily on matching files, subfolder .claude/ rules, and auto-memory", async (t) => {
+test("loads path-scoped rules lazily on matching files, and subfolder .claude/ rules", async (t) => {
   const root = await tempDir(t);
   const config = join(root, "config");
   const repo = join(root, "repo");
@@ -640,23 +628,6 @@ test("loads path-scoped rules lazily on matching files, subfolder .claude/ rules
   const userMatched = await pathScopedRuleFiles(repo, join(repo, "package.json"), loadedRules, config);
   assert.deepEqual(userMatched.map((f) => f.content), ["Format JSON cleanly."]);
 
-  // Auto-memory MEMORY.md loads from ~/.claude/projects/<slug>/memory/MEMORY.md.
-  const realRepo = await (await import("node:fs/promises")).realpath(repo);
-  const memDir = join(config, "projects", claudeProjectSlug(realRepo), "memory");
-  await mkdir(memDir, { recursive: true });
-  await writeFile(join(memDir, "MEMORY.md"), "- [Note](note.md) — remember this", "utf8");
-  const mem = await autoMemoryFile(repo, config);
-  assert.equal(mem?.content, "- [Note](note.md) — remember this");
-  // Auto-memory is OFF by default so users who don't opt in never load MEMORY.md.
-  const defaultLaunched = await launchInstructionFiles({ cwd: repo, configDir: config, managedPolicy: join(root, "none.md") });
-  assert.ok(!defaultLaunched.some((f) => f.path.endsWith("MEMORY.md")));
-  const withMem = await launchInstructionFiles({
-    cwd: repo,
-    configDir: config,
-    managedPolicy: join(root, "none.md"),
-    autoMemory: true,
-  });
-  assert.ok(withMem.some((f) => f.path.endsWith("MEMORY.md") && f.content.includes("remember this")));
 });
 
 test("keeps Claude Code mode active when --exclude-tools blocks a subset (e.g. read-only Explore/Plan subagent)", async (t) => {
@@ -721,7 +692,6 @@ test("PI_CLAUDE_CODE_TOOLS=core exposes only Core 6 + Skill and hides overlappin
   fake.active = ["codemode", "read", "bash", "edit", "write", "grep", "find", "ls"];
   await emit(fake, "session_start", {}, { model: { provider: "claude-code", id: "claude-opus-5-5" }, cwd: "/", hasUI: false });
   assert.deepEqual(fake.active.sort(), ["Bash", "Edit", "Glob", "Grep", "Read", "Skill", "Write", "codemode"]);
-  assert.equal(registered.get("DesignSync")?.exposure, "hidden");
   assert.equal(registered.get("WebSearch")?.exposure, "hidden");
   assert.equal(registered.get("ScheduleWakeup")?.exposure, "hidden");
 

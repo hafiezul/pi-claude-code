@@ -87,7 +87,7 @@ test("reports a working setup without sending anything upstream", async (t) => {
   assert.deepEqual(checks.Version, { name: "Version", status: "ok", detail: TESTED_CLAUDE_CODE_VERSION });
   assert.equal(checks.Settings.detail, `PI_CLAUDE_CODE_COMMAND=${fake.executable}`);
   assert.equal(checks["Claude Code mode"].status, "ok");
-  assert.match(checks["Claude Code mode"].detail, /6 of 27 tools active/u);
+  assert.match(checks["Claude Code mode"].detail, /6 of 23 tools active/u);
   // Claude Code never sends the uncaptured tools, so all it does send counts as complete.
   assert.equal(checks["Prompt capture"].status, "ok");
   assert.match(checks["Prompt capture"].detail, new RegExp(`all ${CAPTURABLE.length} tool definitions`, "u"));

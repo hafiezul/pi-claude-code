@@ -226,20 +226,6 @@ const SCENARIOS: Record<string, Scenario> = {
       call("Bash", { command: "sleep 5", timeout: 1000, description: "Time out" }),
     ),
   },
-  "task list": {
-    env: { CLAUDE_CODE_ENABLE_TODO_TOOLS: "1" },
-    answer: main(
-      call("TaskCreate", { subject: "First", description: "Do it", activeForm: "Doing it" }),
-      call("TaskCreate", { subject: "Second", description: "Then this" }),
-      call("TaskUpdate", { taskId: "2", addBlockedBy: ["1"] }),
-      call("TaskList", {}),
-      call("TaskGet", { taskId: "2" }),
-      call("TaskUpdate", { taskId: "1", status: "completed" }),
-      call("TaskGet", { taskId: "9" }),
-      call("TaskUpdate", { taskId: "9", status: "completed" }),
-      call("TaskList", {}),
-    ),
-  },
   monitor: { answer: main(call("Monitor", { command: "echo one; sleep 1; echo two", description: "Watch it", timeout_ms: 20000, persistent: false })) },
   // Reads example.com. Claude Code would first ask Anthropic about the address.
   "web pages": {

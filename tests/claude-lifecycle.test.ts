@@ -249,7 +249,7 @@ test("withholds tools by nesting and by whether Claude waits", (t) => {
   const foreground = withheldTools({ background: false, depth: 1 });
   assert.deepEqual(foreground.sort(), ["AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "ScheduleWakeup", "Workflow"]);
   const background = withheldTools({ background: true, depth: 1 });
-  for (const name of ["CronCreate", "ListAgents", "ReportFindings", "TaskCreate"]) assert.ok(background.includes(name), name);
+  for (const name of ["CronCreate", "ListAgents", "ReportFindings"]) assert.ok(background.includes(name), name);
   for (const name of ["Read", "Bash", "Agent", "Skill", "SendMessage", "TaskStop"]) assert.ok(!background.includes(name), name);
   assert.ok(withheldTools({ background: false, depth: 3 }).includes("Agent"), "the third layer starts none");
   withEnv(t, { CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: "1" });

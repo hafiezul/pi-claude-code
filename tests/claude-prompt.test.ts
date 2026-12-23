@@ -11,7 +11,7 @@ import {
   parseCapturedRequest,
   type ClaudeCodePrompt,
 } from "../src/claude-prompt.ts";
-import { CLAUDE_CODE_ACTIVE_TOOL_NAMES } from "../src/claude-tools/names.ts";
+import { CLAUDE_CODE_TOOL_NAMES } from "../src/claude-tools/names.ts";
 import claudeCodeExtension from "../src/index.ts";
 
 const MARKER = "PI_MARKER_123";
@@ -138,7 +138,7 @@ test("captures the prompt from a local Claude Code run without sending it anywhe
   assert.equal(run.cwd, fake.cwd);
   assert.match(run.base, /^http:\/\/127\.0\.0\.1:\d+\/capture\//u, "Claude Code talks only to the local recorder");
   assert.equal(run.bedrock, null, "a cloud backend would bypass the recorder");
-  assert.deepEqual(run.args.slice(0, 5), ["-p", "--model", "claude-haiku-5-5", "--tools", CLAUDE_CODE_ACTIVE_TOOL_NAMES.join(",")]);
+  assert.deepEqual(run.args.slice(0, 5), ["-p", "--model", "claude-haiku-5-5", "--tools", CLAUDE_CODE_TOOL_NAMES.join(",")]);
 });
 
 test("caches captured tool definitions for every folder and invalidates on binary change, opt-out, age or corruption", async (t) => {
@@ -344,7 +344,7 @@ test("claude-code models get Claude Code's captured tool definitions; other prov
 
   await emit("session_start", {}, ctx);
   // The capture holds no Workflow: this Claude Code doesn't offer it.
-  assert.deepEqual(active.sort(), CLAUDE_CODE_ACTIVE_TOOL_NAMES.filter((name) => name !== "Workflow").sort());
+  assert.deepEqual(active.sort(), CLAUDE_CODE_TOOL_NAMES.filter((name) => name !== "Workflow").sort());
   assert.ok((await emit("input", { text: "hi" }, ctx)).every((result: any) => result.action === "continue"));
   // Pi's declarations carry Claude Code's captured definitions (codemode, cache-preserving tool additions).
   assert.equal(registered.get("Read")?.description, "CC Read");

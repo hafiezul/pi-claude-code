@@ -38,24 +38,6 @@ const reportFindingsParameters = Type.Object(
   { additionalProperties: false },
 );
 
-const designSyncParameters = Type.Object(
-  {
-    method: Type.String({ description: "DesignSync method to invoke (e.g. list_projects, get_project, read_file, write_files)" }),
-    projectId: Type.Optional(Type.String()),
-    path: Type.Optional(Type.String()),
-    writes: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Unknown()))),
-    deletes: Type.Optional(Type.Array(Type.String())),
-    planId: Type.Optional(Type.String()),
-    files: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Unknown()))),
-    paths: Type.Optional(Type.Array(Type.String())),
-    name: Type.Optional(Type.String()),
-    assets: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Unknown()))),
-    localDir: Type.Optional(Type.String()),
-    counts: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-  },
-  { additionalProperties: false },
-);
-
 export const claudePushNotificationTool = defineTool({
   name: "PushNotification",
   label: "PushNotification",
@@ -91,18 +73,5 @@ export const claudeReportFindingsTool = defineTool({
     const count = params.findings.length;
     const text = count === 0 ? "No findings reported." : `${count} finding${count === 1 ? "" : "s"} reported.`;
     return { content: [{ type: "text", text }], details: { level: params.level, findings: params.findings } };
-  },
-});
-
-export const claudeDesignSyncTool = defineTool({
-  name: "DesignSync",
-  label: "DesignSync",
-  description: CLAUDE_CODE_TOOL_DESCRIPTIONS.DesignSync,
-  parameters: designSyncParameters,
-  defaultActive: false,
-  async execute(_toolCallId, params) {
-    throw new Error(
-      `<tool_use_error>DesignSync (${params.method}) requires a claude.ai/design OAuth session from Claude Code's /design-login, which is not available in Pi (and standalone claude.ai/design retired on December 14, 2026).</tool_use_error>`,
-    );
   },
 });

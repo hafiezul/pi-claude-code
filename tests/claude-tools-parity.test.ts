@@ -25,7 +25,6 @@ import {
   getSessionState,
   SKILL_INSTRUCTIONS_MESSAGE,
   TASK_NOTIFICATION_MESSAGE,
-  TASKS_ENTRY_TYPE,
 } from "../src/claude-tools/state.ts";
 import {
   claudeBashTool,
@@ -41,7 +40,7 @@ import {
   claudeCronListTool,
   claudeScheduleWakeupTool,
 } from "../src/claude-tools/schedule.ts";
-import { claudeDesignSyncTool, claudePushNotificationTool, claudeReportFindingsTool } from "../src/claude-tools/misc.ts";
+import { claudePushNotificationTool, claudeReportFindingsTool } from "../src/claude-tools/misc.ts";
 import { claudeEnterWorktreeTool, claudeExitWorktreeTool } from "../src/claude-tools/worktree.ts";
 import { claudeGlobTool, claudeGrepTool } from "../src/claude-tools/search.ts";
 import { claudeListAgentsTool, claudeSendMessageTool } from "../src/claude-tools/agents.ts";
@@ -49,11 +48,7 @@ import { claudeMonitorTool } from "../src/claude-tools/monitor.ts";
 import { claudeNotebookEditTool } from "../src/claude-tools/notebook.ts";
 import { claudeSkillTool } from "../src/claude-tools/skill.ts";
 import {
-  claudeTaskCreateTool,
-  claudeTaskGetTool,
-  claudeTaskListTool,
   claudeTaskStopTool,
-  claudeTaskUpdateTool,
 } from "../src/claude-tools/tasks.ts";
 import {
   buildWebSearchServerTool,
@@ -560,49 +555,6 @@ test("Skill loads instructions, expands $ARGUMENTS, and steers follow-up message
   await assert.rejects(claudeSkillTool.execute("2", { skill: "nonexistent" }, undefined, undefined, ctx), /Unknown skill/u);
 });
 
-// ---------------------------------------------------------------- Task* parity
-
-test("TaskCreate, TaskGet, TaskList, TaskUpdate persist and manage blockers/metadata", async (t) => {
-  const root = await tempDir(t);
-  const entries: any[] = [];
-  bindToolRuntime({ sendMessage() {}, appendEntry: (type: string, data: any) => entries.push({ type, data }) } as any);
-  const ctx = makeCtx(root, "tasks-parity");
-  t.after(() => disposeSessionState(ctx));
-
-  assert.equal(textOf(await claudeTaskListTool.execute("0", {}, undefined, undefined, ctx)), "No tasks found");
-  assert.equal(
-    textOf(await claudeTaskCreateTool.execute("1", { subject: "First", description: "do 1" }, undefined, undefined, ctx)),
-    "Task #1 created successfully: First",
-  );
-  assert.equal(
-    textOf(await claudeTaskCreateTool.execute("2", { subject: "Second", description: "do 2" }, undefined, undefined, ctx)),
-    "Task #2 created successfully: Second",
-  );
-  assert.equal(
-    textOf(await claudeTaskUpdateTool.execute("3", { taskId: "1", status: "in_progress", metadata: { a: 1, b: 2 } }, undefined, undefined, ctx)),
-    "Updated task #1 status, metadata",
-  );
-  assert.equal(
-    textOf(await claudeTaskUpdateTool.execute("4", { taskId: "2", addBlockedBy: ["1"] }, undefined, undefined, ctx)),
-    "Updated task #2 blockedBy",
-  );
-  assert.equal(
-    textOf(await claudeTaskListTool.execute("5", {}, undefined, undefined, ctx)),
-    "#1 [in_progress] First\n#2 [pending] Second [blocked by #1]",
-  );
-  await claudeTaskUpdateTool.execute("6", { taskId: "1", status: "completed", metadata: { b: null } }, undefined, undefined, ctx);
-  assert.match(textOf(await claudeTaskGetTool.execute("7", { taskId: "1" }, undefined, undefined, ctx)), /Metadata: \{"a":1\}/u);
-  assert.equal(
-    textOf(await claudeTaskListTool.execute("8", {}, undefined, undefined, ctx)),
-    "#1 [completed] First\n#2 [pending] Second",
-  );
-  assert.equal(
-    textOf(await claudeTaskUpdateTool.execute("9", { taskId: "2", status: "deleted" }, undefined, undefined, ctx)),
-    "Updated task #2 deleted",
-  );
-  assert.ok(entries.some((e) => e.type === TASKS_ENTRY_TYPE));
-});
-
 // ---------------------------------------------------------------- Monitor parity
 
 test("Monitor streams stdout lines as batched <task-notification> events and ends cleanly", async (t) => {
@@ -853,9 +805,9 @@ test("WebSearch, WebFetch and Agent never cross from another provider to the cla
   assert.equal(resolveAgentModel("haiku", ccAgentCtx), "claude-code/claude-haiku-5-5");
 });
 
-// ---------------------------------------------------------------- Agents, Workflow, PushNotification, ReportFindings, DesignSync
+// ---------------------------------------------------------------- Agents, Workflow, PushNotification, ReportFindings
 
-test("Agent helpers, ListAgents, SendMessage, PushNotification, ReportFindings, and DesignSync work as specified", async (t) => {
+test("Agent helpers, ListAgents, SendMessage, PushNotification and ReportFindings work as specified", async (t) => {
   const root = await tempDir(t);
   const sent: any[] = [];
   const entries: any[] = [];
@@ -907,14 +859,8 @@ test("Agent helpers, ListAgents, SendMessage, PushNotification, ReportFindings, 
   );
   assert.ok(entries.some((e) => e.type === FINDINGS_ENTRY_TYPE));
 
-  // DesignSync reports clear auth/retirement message
-  await assert.rejects(
-    claudeDesignSyncTool.execute("8", { method: "list_projects" }, undefined, undefined, ctx),
-    /DesignSync \(list_projects\) requires a claude\.ai\/design OAuth session/u,
-  );
-
   // Every single tool in CLAUDE_CODE_TOOL_NAMES has a fallback description
-  assert.equal(CLAUDE_CODE_TOOL_NAMES.length, 32);
+  assert.equal(CLAUDE_CODE_TOOL_NAMES.length, 27);
   for (const name of CLAUDE_CODE_TOOL_NAMES) {
     assert.ok(CLAUDE_CODE_TOOL_DESCRIPTIONS[name].length > 10, "missing description for " + name);
   }

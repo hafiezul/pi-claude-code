@@ -31,7 +31,7 @@ const RESULT_CHARS = Number(process.env.RESULT_CHARS ?? 3_000);
 const MODEL_MS = Number(process.env.MODEL_MS ?? 600);
 const TOOL_MS = Number(process.env.TOOL_MS ?? 300);
 const MODEL = process.env.MODEL ?? "claude-opus-5-5";
-const CLAUDE_TOOLS = ["Read", "Edit", "Write", "Bash", "Glob", "Grep", "Skill", "Agent", "TaskCreate", "TaskUpdate"];
+const CLAUDE_TOOLS = ["Read", "Edit", "Write", "Bash", "Glob", "Grep", "Skill", "Agent", "TaskStop"];
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));

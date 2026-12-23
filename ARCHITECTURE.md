@@ -280,7 +280,7 @@ current tool state and may lose prompt-cache reuse.
 ## Claude Code mode
 
 `src/claude-mode.ts` swaps Pi's tools for Pi-side versions of Claude Code's
-32 built-in tools (`src/claude-tools/`) while a model from this extension's
+27 of its built-in tools (`src/claude-tools/`) while a model from this extension's
 `claude-code` provider is selected (`isClaudeModel` checks
 `model.provider === "claude-code"` and nothing else). Claude models on every
 other provider or API (`anthropic-messages`, `bedrock-converse-stream`,
@@ -308,12 +308,11 @@ stray call to one of these tools there is blocked.
   subagents and the WebFetch cache. Session start and shutdown dispose it and
   kill its children. Background work reports back as Claude Code's
   `<task-notification>` text in a steering message that starts a turn.
-- `tools.ts` registers all tools. Permanently unavailable tools
-  (`DesignSync`) stay `hidden`. After a capture, `applyCapturedDefinitions`
+- `tools.ts` registers all tools. After a capture, `applyCapturedDefinitions`
   re-registers each with Claude Code's captured description and schema
   (`$schema` removed), so direct calls, codemode `on` and codemode `only`
   script declarations all show Claude Code's text. `setDeferredMode` sets the
-  24 deferred tools' exposure: `deferred` in the `claude_code` namespace while
+  20 deferred tools' exposure: `deferred` in the `claude_code` namespace while
   codemode or `tool_search` is active, `direct` otherwise, `hidden` when the
   mode is off or under `PI_CLAUDE_CODE_TOOLS=core`, with per-tool direct
   overrides (`PI_CLAUDE_CODE_DIRECT_TOOLS`, e.g. `ReportFindings` inside
@@ -473,7 +472,7 @@ When the current tools include them, the provider:
   is passed only when `Skill` is not among them, since it removes `Skill`;
 - while the request keeps Claude Code's tool list (before the capture, see
   the next item), adds the ones Claude Code leaves out of its request
-  (`Monitor`, `PushNotification` and `DesignSync` under
+  (`Monitor` and `PushNotification` under
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`; `Workflow` unless it is turned on) in the relay,
   from Pi's definitions, at their sorted place (`addMissingClaudeTools`), so
   the list is the same every turn and the cache holds. Pi's full list already
@@ -701,7 +700,7 @@ to compact idle sessions before the cache expires. Keeping the cache warm instea
 but one refresh an hour for up to 1, 2 or 4 hours saved 0.5%, 0.5% and 0%: most sessions are
 never continued, and Pi stops warming after 30 idle minutes on purpose.
 
-### Session toggles, hooks, instructions & subagents
+### Session toggles, instructions & subagents
 
 - `src/claude-session-options.ts` registers `/fast` and `/output-style`,
   persisted per session branch (`claude-code-options` entry) and re-hydrated on
@@ -722,12 +721,7 @@ never continued, and Pi stops warming after 30 idle minutes on purpose.
 - `src/claude-md.ts` loads launch instruction files, subfolder `CLAUDE.md` /
   `.claude/` rules, lazy path-scoped `rules/` (`paths:` YAML frontmatter),
   a one-time email-free `# gitStatus` snapshot (`PI_CLAUDE_CODE_GIT_STATUS=0`
-  disables it), and strictly opt-in auto-memory (`MEMORY.md` + `# Memory`,
-  off unless `PI_CLAUDE_CODE_AUTO_MEMORY=1`).
-- `src/claude-hooks.ts` implements an opt-in (`PI_CLAUDE_CODE_HOOKS=1`)
-  bridge for `PreToolUse` / `PostToolUse` command hooks in
-  `~/.claude/settings.json`, `.claude/settings.json` and
-  `.claude/settings.local.json` using Claude Code's JSON stdin/stdout protocol.
+  disables it).
 - `src/claude-tools/agents.ts` includes Claude Code's built-in agent types
   (`Explore`, `Plan`, `claude-code-guide`, `statusline-setup`, `web-fetch`),
   enforces `tools:` / `disallowedTools:` frontmatter via `--tools` /

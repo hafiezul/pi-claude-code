@@ -7,7 +7,6 @@ import type { ExtensionAPI, ExtensionContext, Skill } from "@earendil-works/pi-c
 export const TASK_NOTIFICATION_MESSAGE = "claude-code-task-notification";
 export const SKILL_INSTRUCTIONS_MESSAGE = "claude-code-skill";
 export const ENVIRONMENT_UPDATE_MESSAGE = "claude-code-environment-update";
-export const TASKS_ENTRY_TYPE = "claude-code-tasks";
 export const FINDINGS_ENTRY_TYPE = "claude-code-findings";
 
 export const SYSTEM_NOTIFICATION_PREAMBLE =
@@ -26,18 +25,6 @@ export interface ReadFileRecord {
   seen?: Array<[number, number]>;
   /** Claude's own Write or Edit made it what it is. */
   own?: boolean;
-}
-
-export interface TaskItem {
-  id: string;
-  subject: string;
-  description: string;
-  activeForm?: string;
-  status: "pending" | "in_progress" | "completed";
-  blocks: string[];
-  blockedBy: string[];
-  owner?: string;
-  metadata: Record<string, unknown>;
 }
 
 export interface BgTask {
@@ -129,9 +116,6 @@ export interface ClaudeSessionState {
   /** When Claude was last told that a command was slow. */
   slowCommandToldAt?: number;
   worktree?: WorktreeSession;
-  tasks: Map<string, TaskItem>;
-  nextTaskId: number;
-  tasksHydrated: boolean;
   bgTasks: Map<string, BgTask>;
   cronJobs: Map<string, CronJob>;
   wakeup?: DynamicWakeup;
@@ -188,9 +172,6 @@ export function getSessionState(ctx?: Partial<ExtensionContext>): ClaudeSessionS
   if (!state) {
     state = {
       readFiles: new Map(),
-      tasks: new Map(),
-      nextTaskId: 1,
-      tasksHydrated: false,
       bgTasks: new Map(),
       cronJobs: new Map(),
       agents: new Map(),

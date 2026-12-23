@@ -1,16 +1,12 @@
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { formatSkillsForPrompt, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
-import { HOOKS_ENV, runClaudeToolHooks } from "./claude-hooks.ts";
 import {
   ancestorFolders,
-  autoMemoryPromptSection,
   captureGitStatusSnapshot,
   claudeConfigDir,
   launchInstructionFiles,
   pathScopedRuleFiles,
-  projectMemoryDir,
   subfolderInstructionFiles,
   subfolderInstructionText,
 } from "./claude-md.ts";
@@ -39,10 +35,10 @@ import { isSubagent } from "./claude-tools/subagent-env.ts";
 import { offerWorkflowCommands, savedWorkflowList, workflowCommandMessage } from "./claude-tools/workflow.ts";
 import { registerStructuredOutput } from "./claude-tools/structured-output.ts";
 import { registerSubagentInbox } from "./claude-tools/subagent-inbox.ts";
-import { activePrimaryCwd, disposeSessionState, emitSteerMessage, getSessionState } from "./claude-tools/state.ts";
+import { activePrimaryCwd, disposeSessionState, getSessionState } from "./claude-tools/state.ts";
 import { registerClaudeCodeTools, type DeferredExposureMode } from "./claude-tools/tools.ts";
 import { claudeCodeToolsMode, settingOn } from "./env.ts";
-import { PROVIDER_ID, resolvedModelId, supportsEffortMessages } from "./model-catalog.ts";
+import { PROVIDER_ID, resolvedModelId } from "./model-catalog.ts";
 
 /**
  * Claude Code mode: while a model from this extension's `claude-code` provider (the
@@ -50,7 +46,7 @@ import { PROVIDER_ID, resolvedModelId, supportsEffortMessages } from "./model-ca
  * Claude Code's full built-in tool set (Read, Edit, Write, Bash, Glob, Grep,
  * Skill, Agent, NotebookEdit, WebFetch, WebSearch, Task*, Monitor, Cron*,
  * ScheduleWakeup, EnterWorktree/ExitWorktree, SendMessage, ListAgents, Workflow,
- * PushNotification, ReportFindings, DesignSync), Claude Code's extra instruction
+ * PushNotification, ReportFindings), Claude Code's extra instruction
  * files are loaded, and `ultrathink` raises effort for one turn. Switching to
  * another model restores Pi's tools.
  *
@@ -70,18 +66,14 @@ import { PROVIDER_ID, resolvedModelId, supportsEffortMessages } from "./model-ca
  * - PI_CLAUDE_CODE_CLAUDE_MD=0 skips the extra instruction files;
  * - PI_CLAUDE_CODE_DEFER_TOOLS=0 activates deferred Claude Code tools directly even when codemode/tool_search is active;
  * - PI_CLAUDE_CODE_LEAN_OUTPUT=0 leaves out the note that keeps tool output small;
- * - PI_CLAUDE_CODE_EFFORT_TOOL=1 adds a change_reasoning tool (off by default).
  * The system prompt setting, PI_CLAUDE_CODE_SYSTEM_PROMPT, is read in claude-cli.ts.
  */
 
 export const MODE_ENV = "PI_CLAUDE_CODE_TOOLS";
 export const CLAUDE_MD_ENV = "PI_CLAUDE_CODE_CLAUDE_MD";
-export const AUTO_MEMORY_ENV = "PI_CLAUDE_CODE_AUTO_MEMORY";
 export const GIT_STATUS_ENV = "PI_CLAUDE_CODE_GIT_STATUS";
 export const DEFER_TOOLS_ENV = "PI_CLAUDE_CODE_DEFER_TOOLS";
-export const EFFORT_TOOL_ENV = "PI_CLAUDE_CODE_EFFORT_TOOL";
 export const LEAN_OUTPUT_ENV = "PI_CLAUDE_CODE_LEAN_OUTPUT";
-export const EFFORT_TOOL_NAME = "change_reasoning";
 
 /**
  * Claude 5.6 reads more than the models before it, and at times more than the task needs
@@ -119,7 +111,6 @@ function sameTools(left: string[], right: string[]): boolean {
 
 export interface PlanActiveToolsOptions {
   platform?: NodeJS.Platform;
-  effortTool?: boolean;
   /**
    * Whether to activate Claude Code's extra built-in tools (Skill, Agent, Task*, ...).
    * Defaults to true whenever the standard coding pair (read + bash) is active.
@@ -164,7 +155,7 @@ export function planActiveTools(
   want: boolean,
   options: PlanActiveToolsOptions = {},
 ): string[] {
-  const ours: string[] = [...CLAUDE_CODE_TOOL_NAMES, EFFORT_TOOL_NAME];
+  const ours: string[] = [...CLAUDE_CODE_TOOL_NAMES];
   if (want) {
     const replaced = unique([
       ...(state.on ? state.removed : []),
@@ -204,9 +195,8 @@ export function planActiveTools(
           ]
       : [];
     const forcedDirect = (options.directTools ?? []).filter(isKnownClaudeCodeToolName);
-    const effort = options.effortTool ? [EFFORT_TOOL_NAME] : [];
-    const kept = active.filter((name) => !replaced.includes(name) && (name !== EFFORT_TOOL_NAME || options.effortTool));
-    return unique([...kept, ...added, ...extras, ...forcedDirect, ...effort]);
+    const kept = active.filter((name) => !replaced.includes(name));
+    return unique([...kept, ...added, ...extras, ...forcedDirect]);
   }
   // Off. When turning off an active mode, restore the exact Pi tools it took out;
   // otherwise undo a persisted selection that still holds Claude Code's tools.
@@ -220,8 +210,6 @@ export function planActiveTools(
   return unique([...active.filter((name) => !ours.includes(name)), ...restored]);
 }
 
-/** Effort levels the change_reasoning tool offers, as Pi thinking levels. */
-const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 const ULTRATHINK = /\bultrathink\b/iu;
 const THINKING_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -309,25 +297,6 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   // to switch back to Pi's tools, which needs the names to be known tools.
   const registrar = registerClaudeCodeTools(pi);
 
-  const effortTool = settingOn(EFFORT_TOOL_ENV, false);
-  if (effortTool) {
-    pi.registerTool({
-      name: EFFORT_TOOL_NAME,
-      label: "Change reasoning",
-      description:
-        "Change how much you think before answering, from your next step on: low for simple steps, " +
-        "high or xhigh for hard problems, max only when nothing else works.",
-      parameters: Type.Object({
-        effort: Type.Union(EFFORT_LEVELS.map((level) => Type.Literal(level))),
-      }),
-      defaultActive: false,
-      async execute(_toolCallId, params) {
-        pi.setThinkingLevel(params.effort);
-        return { content: [{ type: "text", text: `Effort is now ${pi.getThinkingLevel()} from the next step.` }], details: undefined };
-      },
-    });
-  }
-
   const state: ModeState = { on: false, removed: [] };
   let loadedFolders = new Set<string>();
   let loadedRules = new Set<string>();
@@ -385,9 +354,6 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     );
     const deferTools = deferSetting && canDefer && !needsDirectForExplicit;
 
-    // `wanted` already limits the mode to this extension's provider.
-    const effortMessages = !!model && supportsEffortMessages(model.id);
-
     // Update deferred tools' exposure BEFORE calling setActiveTools so newly direct tools can be activated.
     const nextDeferredMode: DeferredExposureMode = !want
       ? "hidden"
@@ -401,7 +367,6 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     registrar.setInteractive(interactive);
 
     const next = planActiveTools(active, state, want, {
-      effortTool: effortTool && effortMessages,
       deferTools,
       profile,
       interactive,
@@ -474,12 +439,11 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     noticeRemovedAdvisor(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
-    // Switching branches via /tree may land before earlier subfolder/rule reminders or task mutations.
+    // Switching branches via /tree may land before earlier subfolder/rule reminders.
     hydrateSessionOptions(ctx);
     loadedFolders = new Set();
     loadedRules = new Set();
     gitStatusSnapshot = undefined;
-    getSessionState(ctx).tasksHydrated = false;
   });
   pi.on("session_shutdown", (_event, ctx) => {
     disposeSessionState(ctx);
@@ -545,80 +509,28 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     }
 
     if (!settingOn(CLAUDE_MD_ENV, true)) return;
-    // Auto-memory is strictly opt-in (PI_CLAUDE_CODE_AUTO_MEMORY=1): when off, neither
-    // MEMORY.md nor # Memory instructions are loaded.
-    const autoMemoryOn = settingOn(AUTO_MEMORY_ENV, false);
     const extra = await launchInstructionFiles({
       cwd: primaryCwd,
       alreadyLoaded: options.contextFiles.map((file) => file.path),
-      autoMemory: autoMemoryOn,
     });
     if (extra.length) options.contextFiles = orderContextFiles(primaryCwd, options.contextFiles, extra);
-    if (autoMemoryOn) {
-      options.sections.claude_memory = autoMemoryPromptSection(await projectMemoryDir(primaryCwd));
-    }
   });
 
-  // Claude Code's tools are only for claude-code models; stop a stray call elsewhere,
-  // and optionally run Claude Code's .claude/settings*.json PreToolUse hooks (PI_CLAUDE_CODE_HOOKS=1).
+  // Claude Code's tools are only for claude-code models; stop a stray call elsewhere.
   pi.on("tool_call", async (event, ctx) => {
     if (!state.on && isKnownClaudeCodeToolName(event.toolName)) {
       return { block: true, reason: `This tool is only available with ${PROVIDER_ID} models.` };
     }
     const planned = state.on ? await guardPlanMode(event.toolName, event.input as Record<string, unknown>, ctx) : undefined;
     if (planned) return planned;
-    if (state.on && settingOn(HOOKS_ENV, false)) {
-      const hookResult = await runClaudeToolHooks({
-        event: "PreToolUse",
-        toolName: event.toolName,
-        toolInput: event.input as Record<string, unknown>,
-        toolUseId: event.toolCallId,
-        sessionId: ctx.sessionManager?.getSessionId?.() ?? "",
-        cwd: activePrimaryCwd(ctx),
-        model: ctx.model?.id,
-        signal: ctx.signal,
-      });
-      if (hookResult.updatedInput) Object.assign(event.input as Record<string, unknown>, hookResult.updatedInput);
-      if (hookResult.additionalContext.length) {
-        emitSteerMessage("claude-code-hook", `<system-reminder>\n${hookResult.additionalContext.join("\n\n")}\n</system-reminder>`);
-      }
-      if (hookResult.blocked) {
-        return { block: true, reason: hookResult.reason ?? "Blocked by PreToolUse hook" };
-      }
-    }
     return undefined;
   });
 
   // Claude Code loads a subfolder's CLAUDE.md and matching path-scoped rules once
-  // Claude reads, writes or edits a file there, and runs optional PostToolUse hooks.
+  // Claude reads, writes or edits a file there.
   pi.on("tool_result", async (event, ctx) => {
     if (!state.on) return undefined;
     const primaryCwd = activePrimaryCwd(ctx);
-
-    if (settingOn(HOOKS_ENV, false)) {
-      const textResponse = event.content
-        .filter((b): b is { type: "text"; text: string } => b.type === "text")
-        .map((b) => b.text)
-        .join("\n");
-      const hookResult = await runClaudeToolHooks({
-        event: "PostToolUse",
-        toolName: event.toolName,
-        toolInput: event.input,
-        toolUseId: event.toolCallId,
-        toolResponse: textResponse,
-        sessionId: ctx.sessionManager?.getSessionId?.() ?? "",
-        cwd: primaryCwd,
-        model: ctx.model?.id,
-        signal: ctx.signal,
-      });
-      const notes = [
-        ...(hookResult.blocked && hookResult.reason ? [`PostToolUse hook feedback: ${hookResult.reason}`] : []),
-        ...hookResult.additionalContext,
-      ];
-      if (notes.length) {
-        emitSteerMessage("claude-code-hook", `<system-reminder>\n${notes.join("\n\n")}\n</system-reminder>`);
-      }
-    }
 
     if (event.isError || !settingOn(CLAUDE_MD_ENV, true)) return undefined;
     if (!["Read", "Edit", "Write", "NotebookEdit"].includes(event.toolName)) return undefined;

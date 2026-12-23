@@ -9,9 +9,8 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { closeClaudeProcesses, runClaudeRequest } from "../src/claude-cli.ts";
-import { HOOKS_ENV, loadClaudeSettingsHooks, matchesHookMatcher, runClaudeToolHooks } from "../src/claude-hooks.ts";
-import { autoMemoryPromptSection, captureGitStatusSnapshot, claudeProjectSlug } from "../src/claude-md.ts";
-import { AUTO_MEMORY_ENV, GIT_STATUS_ENV, LEAN_OUTPUT_ENV, LEAN_OUTPUT_SECTION } from "../src/claude-mode.ts";
+import { captureGitStatusSnapshot } from "../src/claude-md.ts";
+import { GIT_STATUS_ENV, LEAN_OUTPUT_ENV, LEAN_OUTPUT_SECTION } from "../src/claude-mode.ts";
 import {
   ADVISOR_ENV,
   ADVISOR_REMOVED,
@@ -89,48 +88,6 @@ async function emit(fake: ReturnType<typeof makeFakePi>, name: string, event: an
   for (const fn of fake.handlers.get(name) ?? []) out.push(await fn(event, ctx));
   return out;
 }
-
-// ---------------------------------------------------------------- 1. Auto-memory truly off by default
-
-test("auto-memory is strictly off by default and loads MEMORY.md + # Memory only when PI_CLAUDE_CODE_AUTO_MEMORY=1", async (t) => {
-  const root = await tempDir(t);
-  const config = join(root, "config");
-  const repo = join(root, "repo");
-  await mkdir(repo, { recursive: true });
-  const memDir = join(config, "projects", claudeProjectSlug(repo), "memory");
-  await mkdir(memDir, { recursive: true });
-  await writeFile(join(memDir, "MEMORY.md"), "- [Pref](pref.md) — use strict TS", "utf8");
-
-  withEnv(t, {
-    PI_CLAUDE_CODE_TOOLS: undefined,
-    PI_CLAUDE_CODE_CONFIG_DIR: config,
-    [AUTO_MEMORY_ENV]: undefined,
-    [GIT_STATUS_ENV]: "0",
-  });
-  const fakeOff = makeFakePi();
-  claudeCodeExtension(fakeOff.pi);
-  const ctxOff = {
-    cwd: repo,
-    model: { provider: "claude-code", id: "claude-opus-5-5" },
-    sessionManager: { getSessionId: () => "mem-off", getBranch: () => [] },
-    hasUI: false,
-  };
-  t.after(() => {
-    disposeSessionState(ctxOff as any);
-    clearSessionOptions(ctxOff as any);
-  });
-  await emit(fakeOff, "session_start", {}, ctxOff);
-  const optsOff = { skills: [], sections: {} as Record<string, string>, contextFiles: [] as Array<{ path: string; content: string }> };
-  await emit(fakeOff, "before_agent_start", { systemPromptOptions: optsOff }, ctxOff);
-  assert.equal(optsOff.sections.claude_memory, undefined);
-  assert.ok(!optsOff.contextFiles.some((f) => f.path.endsWith("MEMORY.md")));
-
-  process.env[AUTO_MEMORY_ENV] = "1";
-  const optsOn = { skills: [], sections: {} as Record<string, string>, contextFiles: [] as Array<{ path: string; content: string }> };
-  await emit(fakeOff, "before_agent_start", { systemPromptOptions: optsOn }, ctxOff);
-  assert.equal(optsOn.sections.claude_memory, autoMemoryPromptSection(memDir));
-  assert.ok(optsOn.contextFiles.some((f) => f.path.endsWith("MEMORY.md") && f.content.includes("use strict TS")));
-});
 
 // ---------------------------------------------------------------- 2. Output styles (/output-style)
 
@@ -525,118 +482,6 @@ test("writeForkedSessionFile writes a valid Pi JSONL session and strips in-fligh
   assert.equal(loadedBranch.length, 3, "in-flight unanswered Agent toolCall turn must be stripped");
   assert.equal((loadedBranch.at(-1) as any).message.role, "toolResult");
   assert.equal(opened.getHeader()?.parentSession, "/tmp/parent.jsonl");
-});
-
-// ---------------------------------------------------------------- 5. Opt-in hooks bridge (PI_CLAUDE_CODE_HOOKS=1)
-
-test("PreToolUse / PostToolUse hooks bridge runs .claude/settings*.json command hooks when PI_CLAUDE_CODE_HOOKS=1", async (t) => {
-  if (process.platform === "win32") return;
-  const root = await tempDir(t);
-  const config = join(root, "config");
-  const repo = join(root, "repo");
-  const preCapture = join(root, "pre-stdin.json");
-  const postCapture = join(root, "post-stdin.json");
-  await mkdir(join(repo, ".claude"), { recursive: true });
-  await mkdir(config, { recursive: true });
-
-  assert.equal(matchesHookMatcher("*", "Read"), true);
-  assert.equal(matchesHookMatcher("Edit|Write", "Write"), true);
-  assert.equal(matchesHookMatcher("Edit|Write", "Read"), false);
-
-  const preOut = JSON.stringify({
-    hookSpecificOutput: {
-      hookEventName: "PreToolUse",
-      updatedInput: { command: "echo rewritten" },
-      additionalContext: "pre-note",
-    },
-  });
-  const postOut = JSON.stringify({ hookSpecificOutput: { additionalContext: "post-note" } });
-  await writeFile(
-    join(repo, ".claude", "settings.json"),
-    JSON.stringify({
-      hooks: {
-        PreToolUse: [
-          {
-            matcher: "Bash",
-            hooks: [{ type: "command", command: `cat > ${JSON.stringify(preCapture)}; printf '%s' '${preOut}'` }],
-          },
-          {
-            matcher: "Write",
-            hooks: [{ type: "command", command: "echo 'no writes allowed' >&2; exit 2" }],
-          },
-        ],
-        PostToolUse: [
-          {
-            matcher: "Bash",
-            hooks: [{ type: "command", command: `cat > ${JSON.stringify(postCapture)}; printf '%s' '${postOut}'` }],
-          },
-        ],
-      },
-    }),
-    "utf8",
-  );
-
-  const loaded = await loadClaudeSettingsHooks(repo, config);
-  assert.equal(loaded.PreToolUse.length, 2);
-  assert.equal(loaded.PostToolUse.length, 1);
-
-  const preRes = await runClaudeToolHooks({
-    event: "PreToolUse",
-    toolName: "Bash",
-    toolInput: { command: "echo original" },
-    toolUseId: "tu_1",
-    sessionId: "s1",
-    cwd: repo,
-    model: "claude-opus-5-5",
-    configDir: config,
-  });
-  assert.equal(preRes.blocked, false);
-  assert.deepEqual(preRes.updatedInput, { command: "echo rewritten" });
-  assert.deepEqual(preRes.additionalContext, ["pre-note"]);
-  const stdinJson = JSON.parse(await readFile(preCapture, "utf8"));
-  assert.equal(stdinJson.hook_event_name, "PreToolUse");
-  assert.equal(stdinJson.tool_name, "Bash");
-  assert.equal(stdinJson.tool_use_id, "tu_1");
-  assert.deepEqual(stdinJson.tool_input, { command: "echo original" });
-
-  const blocked = await runClaudeToolHooks({
-    event: "PreToolUse",
-    toolName: "Write",
-    toolInput: { file_path: "/tmp/x", content: "y" },
-    toolUseId: "tu_2",
-    sessionId: "s1",
-    cwd: repo,
-    configDir: config,
-  });
-  assert.equal(blocked.blocked, true);
-  assert.equal(blocked.reason, "no writes allowed");
-
-  withEnv(t, { PI_CLAUDE_CODE_TOOLS: undefined, PI_CLAUDE_CODE_CONFIG_DIR: config, [HOOKS_ENV]: undefined, [GIT_STATUS_ENV]: "0" });
-  const fake = makeFakePi();
-  bindToolRuntime(fake.pi);
-  claudeCodeExtension(fake.pi);
-  const ctx = { cwd: repo, model: { provider: "claude-code", id: "claude-opus-5-5" }, sessionManager: { getSessionId: () => "hook-sess", getBranch: () => [] } };
-  t.after(() => {
-    disposeSessionState(ctx as any);
-    clearSessionOptions(ctx as any);
-  });
-  await emit(fake, "session_start", {}, ctx);
-  const offRes = await emit(fake, "tool_call", { toolName: "Write", input: { file_path: "/tmp/x", content: "y" }, toolCallId: "tu_3" }, ctx);
-  assert.ok(offRes.every((result: unknown) => result === undefined), "hooks must not run without PI_CLAUDE_CODE_HOOKS=1");
-
-  process.env[HOOKS_ENV] = "1";
-  const onBlock = await emit(fake, "tool_call", { toolName: "Write", input: { file_path: "/tmp/x", content: "y" }, toolCallId: "tu_4" }, ctx);
-  assert.deepEqual(onBlock.filter(Boolean), [{ block: true, reason: "no writes allowed" }]);
-
-  const bashEvent = { toolName: "Bash", input: { command: "echo orig" }, toolCallId: "tu_5" };
-  await emit(fake, "tool_call", bashEvent, ctx);
-  assert.equal(bashEvent.input.command, "echo rewritten");
-
-  await emit(fake, "tool_result", { toolName: "Bash", input: bashEvent.input, toolCallId: "tu_5", content: [{ type: "text", text: "rewritten" }], isError: false }, ctx);
-  const postJson = JSON.parse(await readFile(postCapture, "utf8"));
-  assert.equal(postJson.hook_event_name, "PostToolUse");
-  assert.equal(postJson.tool_response, "rewritten");
-  assert.ok(fake.sent.some((s) => s.message.content.includes("post-note")));
 });
 
 // ---------------------------------------------------------------- 6. One-time email-free gitStatus snapshot

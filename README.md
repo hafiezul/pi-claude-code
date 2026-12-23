@@ -222,9 +222,7 @@ fails, the turn still runs, with Claude Code's own tool list.
   (`PI_CLAUDE_CODE_GIT_STATUS=0` turns it off). When Claude first reads, edits
   or writes a file in a subfolder, that subfolder's `CLAUDE.md` / `.claude/`
   instructions and any matching path-scoped `rules/` (`paths:` frontmatter)
-  arrive as a `<system-reminder>`, as they do in Claude Code. Auto-memory
-  (`~/.claude/projects/<slug>/memory/MEMORY.md` and `# Memory` guidance) is
-  **off by default** and loads only when `PI_CLAUDE_CODE_AUTO_MEMORY=1`.
+  arrive as a `<system-reminder>`, as they do in Claude Code.
 - **Skills.** Pi's skills list stays. Claude loads a skill with the `Skill`
   tool (Pi's skills and `.claude/skills`), or reads its file with `Read`.
 - **`ultrathink`.** A prompt containing it runs at `xhigh` effort for that
@@ -233,13 +231,12 @@ fails, the turn still runs, with Claude Code's own tool list.
   any other tool: with `"codemode": { "mode": "only" }` Claude reaches them
   only from scripts (`tools.Read({ file_path })`, `tools.Bash({ command })`);
   with the default `on` mode Claude can call them directly or from scripts.
-  The 24 low-frequency tools (Claude Code's deferred set plus `ScheduleWakeup`,
+  The 20 low-frequency tools (Claude Code's deferred set plus `ScheduleWakeup`,
   `ListAgents`, `ReportFindings`, `Workflow`, `Agent` and the three for plans and
   questions) are deferred into a `claude_code` namespace while codemode or
   `tool_search` is active: Claude sees their names and reads a description when it
-  needs the tool. That leaves only the Core 6 plus `Skill` direct; otherwise all 27
-  usable tools are active (`DesignSync` stays
-  hidden since it cannot authenticate in local Pi). `Workflow` joins them when
+  needs the tool. That leaves only the Core 6 plus `Skill` direct; otherwise all 23
+  are active. `Workflow` joins them when
   Claude Code itself offers it: see [Workflows](#workflows). Where someone can answer
   (Pi's terminal, and hosts that show Pi's dialogs) `EnterPlanMode`,
   `ExitPlanMode` and `AskUserQuestion` are available too, as in Claude Code.
@@ -255,21 +252,20 @@ Pi's tools.
 | Shell | `Bash`, `Monitor` | `cd` persists between calls inside the project. `run_in_background` and `Monitor` (command or WebSocket) report back with `<task-notification>` messages. |
 | Search | `Glob`, `Grep` | Run on [ripgrep](https://github.com/BurntSushi/ripgrep), with a slower fallback for `Glob`. |
 | Web | `WebFetch`, `WebSearch` | No other extension needed. `WebSearch` uses Anthropic's server-side web search tool through Claude Code, on the subscription the session already uses. `WebFetch` sends an honest `pi-claude-code/0.1 (compatible; Pi coding agent)` User-Agent and summarizes pages with a model from the session's own provider. |
-| Tasks | `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `TaskStop` | Tasks are saved in the session. `TaskStop` also stops background shells, monitors, agents and workflows. |
+| Tasks | `TaskStop` | Stops background shells, monitors, agents and workflows. |
 | Scheduling | `CronCreate`, `CronList`, `CronDelete`, `ScheduleWakeup` | A resumed session gets its jobs back. One you ask to keep is taken over by the project's next Pi session (saved in Pi's agent folder, not in Claude Code's file, so both don't run it). A job fires only while Pi is idle, spread out [as in Claude Code](https://code.claude.com/docs/en/scheduled-tasks#jitter), and a `/command` it holds runs if Claude may start it. |
 | Worktrees | `EnterWorktree`, `ExitWorktree` | Worktrees go in `.claude/worktrees/`. |
 | Plan and ask | `EnterPlanMode`, `ExitPlanMode`, `AskUserQuestion` | Only where someone can answer. The plan goes in Claude Code's own `~/.claude/plans/`; until you approve it, Pi asks you before Claude changes any other file. |
 | Agents | `Agent`, `ListAgents`, `SendMessage`, `Workflow` | See [Subagents and background work](#subagents-and-background-work). `Agent` runs a Pi subagent (`pi --mode json -p`), with built-in `Explore`, `Plan`, `claude-code-guide`, `statusline-setup` and `web-fetch` types, `.claude/agents/*.md` frontmatter (`model`, `effort`, `tools`, `disallowedTools`, `isolation`, `background`) and `isolation: "worktree"`. |
 | Other | `Skill`, `ReportFindings`, `PushNotification` | |
-| Unavailable | `DesignSync` | Hidden by default (needs claude.ai/design sign-in and always errors). |
 
 Differences from Claude Code:
 
 - `Agent` with `isolation: "remote"` needs Anthropic's cloud and fails with an
   error.
-- On macOS and Linux, Claude Code leaves `Glob` and `Grep` out and newer models get
-  no `TaskCreate`, `TaskGet`, `TaskList` or `TaskUpdate` unless you ask for them.
-  Claude always has them here.
+- On macOS and Linux, Claude Code leaves `Glob` and `Grep` out; Claude always has them here.
+- The task list tools (`TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`), which Claude Code
+  gives only older models by default, aren't available here.
 - `ListAgents` and `SendMessage` reach this session's subagents and your other Pi
   sessions with this extension. Your Claude Code sessions aren't reached: Pi has no
   permission prompts, so they would hold its messages, and couldn't answer them. Set
@@ -281,7 +277,7 @@ Differences from Claude Code:
   user message with Claude Code's text; Claude Code sends a system message.
 - `PushNotification` shows a notice in Pi; it cannot reach your phone.
 - On this extension's provider, Claude Code leaves `Monitor`,
-  `PushNotification`, `DesignSync` and `Workflow` out of its request (its
+  `PushNotification` and `Workflow` out of its request (its
   workers turn off nonessential traffic), so the relay adds Pi's definitions
   of them.
 
@@ -426,19 +422,16 @@ Claude Code mode:
 | - | - |
 | `PI_CLAUDE_CODE_TOOLS` | `1` (default, all 27 usable tools), `core` (Core 6 + `Skill` only; keeps rules and slash commands while hiding overlapping agent/web/worktree/cron tools), or `0` (off; also defaults system prompt to Pi's unless overridden). |
 | `PI_CLAUDE_CODE_CLAUDE_MD=0` | Skip the extra instruction files and path-scoped rules. |
-| `PI_CLAUDE_CODE_AUTO_MEMORY=1` | Opt in to loading Claude Code's per-project `MEMORY.md` auto-memory index and `# Memory` instructions (off by default). |
 | `PI_CLAUDE_CODE_GIT_STATUS=0` | Skip the one-time session-start `# gitStatus` snapshot. |
 | `PI_CLAUDE_CODE_LEAN_OUTPUT=0` | Leave out the note that asks Claude 5.6 to keep tool output small. |
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | Claude Code's own variable for scripts: the size `/autocompact` sets, for every model and ahead of any saved one (at least `100k`). |
 | `PI_CLAUDE_CODE_CACHED_COMPACTION=0` | Let Pi write every compaction summary from its own copy of the conversation, not from the cached one. |
-| `PI_CLAUDE_CODE_HOOKS=1` | Opt in to running `PreToolUse` / `PostToolUse` command hooks from `~/.claude/settings.json`, `.claude/settings.json`, and `.claude/settings.local.json`. |
 | `PI_CLAUDE_CODE_FAST_MODE=1` | Start sessions with `/fast` enabled. |
 | `PI_CLAUDE_CODE_OUTPUT_STYLE` | Start sessions with this output style, whatever Claude Code's settings files say (e.g. `Concise`). |
 | `PI_CLAUDE_CODE_SYSTEM_PROMPT` | `claude` (default while Claude Code mode is on) or `pi` (default when `PI_CLAUDE_CODE_TOOLS=0`). |
 | `PI_CLAUDE_CODE_DEFER_TOOLS=0` | Keep all 27 usable tools active even with codemode or `tool_search`. |
 | `PI_CLAUDE_CODE_DEBUG=1` | Log sessions from the start, as `/debug` does from when you run it (`claude-code-debug/` in Pi's agent folder). |
 | `PI_CLAUDE_CODE_PROMPT_CACHE=0` | Disable the on-disk cache of Claude Code's tool definitions (`~/.cache/pi-claude-code/prompts`). |
-| `PI_CLAUDE_CODE_EFFORT_TOOL=1` | Add a `change_reasoning` tool so Claude can change its own effort (only on models with per-message effort). |
 
 Provider (unchanged from upstream):
 

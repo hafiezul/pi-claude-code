@@ -5,7 +5,7 @@ import { captureProcess, claudeEnvironment, getClaudeStatus, resolveClaudeExecut
 import { isClaudeModel, MODE_ENV } from "./claude-mode.ts";
 import { captureClaudeCodePrompt, claudeCodeModelId } from "./claude-prompt.ts";
 import {
-  CLAUDE_CODE_ACTIVE_TOOL_NAMES,
+  CLAUDE_CODE_TOOL_NAMES,
   CLAUDE_CODE_INTERACTIVE_TOOL_NAMES,
   CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS,
   CLAUDE_CODE_UNCAPTURED_TOOL_NAMES,
@@ -20,7 +20,7 @@ export const TESTED_CLAUDE_CODE_VERSION = "2.1.357";
 const REQUIRED_TOOLS = ["Read", "Edit", "Write", "Bash"] as const;
 
 /** The tools Claude Code declares in its own request, so a prompt capture should find all of them. */
-const CAPTURABLE_TOOLS = CLAUDE_CODE_ACTIVE_TOOL_NAMES.filter((name) => !CLAUDE_CODE_UNCAPTURED_TOOL_NAMES.has(name));
+const CAPTURABLE_TOOLS = CLAUDE_CODE_TOOL_NAMES.filter((name) => !CLAUDE_CODE_UNCAPTURED_TOOL_NAMES.has(name));
 
 const CORE_PROFILE_TOOL_COUNT = 6 + CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS.length;
 
@@ -181,9 +181,9 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
     const answered = CLAUDE_CODE_INTERACTIVE_TOOL_NAMES.some((name) => input.activeTools.includes(name));
     // Workflow follows the plan and Claude Code's own settings.
     const workflows = input.activeTools.includes("Workflow");
-    const allTools = CLAUDE_CODE_ACTIVE_TOOL_NAMES.length - (answered ? 0 : CLAUDE_CODE_INTERACTIVE_TOOL_NAMES.length) - (workflows ? 0 : 1);
+    const allTools = CLAUDE_CODE_TOOL_NAMES.length - (answered ? 0 : CLAUDE_CODE_INTERACTIVE_TOOL_NAMES.length) - (workflows ? 0 : 1);
     const expectedCount = toolsMode === "core" ? CORE_PROFILE_TOOL_COUNT : allTools;
-    const active = CLAUDE_CODE_ACTIVE_TOOL_NAMES.filter((name) => input.activeTools.includes(name));
+    const active = CLAUDE_CODE_TOOL_NAMES.filter((name) => input.activeTools.includes(name));
     const missing = REQUIRED_TOOLS.filter((name) => !input.activeTools.includes(name));
     const profileNote = toolsMode === "core" ? " (core profile)" : "";
     checks.push(

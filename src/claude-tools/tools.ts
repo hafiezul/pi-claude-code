@@ -2,7 +2,7 @@ import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-age
 import { Type } from "typebox";
 import { claudeAgentTool, claudeListAgentsTool, claudeSendMessageTool } from "./agents.ts";
 import { claudeBashTool, claudeEditTool, claudeReadTool, claudeWriteTool } from "./core.ts";
-import { claudeDesignSyncTool, claudePushNotificationTool, claudeReportFindingsTool } from "./misc.ts";
+import { claudePushNotificationTool, claudeReportFindingsTool } from "./misc.ts";
 import { claudeMonitorTool } from "./monitor.ts";
 import {
   CLAUDE_CODE_NAMESPACE,
@@ -18,11 +18,7 @@ import { claudeGlobTool, claudeGrepTool } from "./search.ts";
 import { claudeSkillTool } from "./skill.ts";
 import { bindToolRuntime } from "./state.ts";
 import {
-  claudeTaskCreateTool,
-  claudeTaskGetTool,
-  claudeTaskListTool,
   claudeTaskStopTool,
-  claudeTaskUpdateTool,
 } from "./tasks.ts";
 import { claudeWebFetchTool, claudeWebSearchTool } from "./web.ts";
 import { claudeWorkflowTool } from "./workflow.ts";
@@ -40,10 +36,6 @@ export const CLAUDE_CODE_TOOLS: readonly ToolDefinition<any, any, any>[] = [
   claudeWebFetchTool,
   claudeWebSearchTool,
   claudeSkillTool,
-  claudeTaskCreateTool,
-  claudeTaskGetTool,
-  claudeTaskListTool,
-  claudeTaskUpdateTool,
   claudeTaskStopTool,
   claudeMonitorTool,
   claudeCronCreateTool,
@@ -58,7 +50,6 @@ export const CLAUDE_CODE_TOOLS: readonly ToolDefinition<any, any, any>[] = [
   claudeWorkflowTool,
   claudePushNotificationTool,
   claudeReportFindingsTool,
-  claudeDesignSyncTool,
   claudeEnterPlanModeTool,
   claudeExitPlanModeTool,
   claudeAskUserQuestionTool,
@@ -107,7 +98,7 @@ export class ClaudeCodeToolRegistrar {
     const spec = CLAUDE_CODE_TOOL_REGISTRY[name];
     const captured = this.captured.get(name);
     const forcedDirect = this.directOverrides.has(name);
-    const hidden = spec.unavailable || (spec.interactive && !this.interactive) || (name === "Workflow" && !this.workflows);
+    const hidden = (spec.interactive && !this.interactive) || (name === "Workflow" && !this.workflows);
     const deferred = spec.deferred && !forcedDirect && this.deferredMode !== "direct" ? this.deferredMode : undefined;
     this.pi.registerTool({
       ...tool,

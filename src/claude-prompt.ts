@@ -16,7 +16,7 @@ import {
   workerSettings,
 } from "./claude-cli.ts";
 import {
-  CLAUDE_CODE_ACTIVE_TOOL_NAMES,
+  CLAUDE_CODE_TOOL_NAMES,
   CLAUDE_CODE_CORE_TOOL_NAMES,
   isKnownClaudeCodeToolName,
   type ClaudeCodeCoreToolName,
@@ -209,7 +209,7 @@ async function runRecorder<T>(input: RecorderInput & { maxTurns: number; parse?:
   try {
     const settingsPath = join(root, "settings.json");
     // Claude Code gets no answer that calls a tool it may run; the deny rules hold anyway.
-    const settings = { ...(input.settings ?? workerSettings({}, [...CLAUDE_CODE_ACTIVE_TOOL_NAMES])), ...offeredWorkflows(input.cwd ?? process.cwd()) };
+    const settings = { ...(input.settings ?? workerSettings({}, [...CLAUDE_CODE_TOOL_NAMES])), ...offeredWorkflows(input.cwd ?? process.cwd()) };
     await writeFile(settingsPath, JSON.stringify(settings), "utf8");
     const extraArgs = (await input.args?.(root)) ?? [];
 
@@ -261,7 +261,7 @@ async function runRecorder<T>(input: RecorderInput & { maxTurns: number; parse?:
       ...(input.model ? ["--model", input.model] : []),
       ...(input.effort ? ["--effort", input.effort] : []),
       "--tools",
-      CLAUDE_CODE_ACTIVE_TOOL_NAMES.join(","),
+      CLAUDE_CODE_TOOL_NAMES.join(","),
       ...extraArgs,
       "--settings",
       settingsPath,
@@ -443,7 +443,7 @@ async function toolsCacheFile(
       input.model,
       process.platform,
       env.SHELL ?? "",
-      CLAUDE_CODE_ACTIVE_TOOL_NAMES,
+      CLAUDE_CODE_TOOL_NAMES,
       toolTextSettings(env),
       claudeConfigDir(env),
       offeredWorkflows(input.cwd ?? process.cwd()),

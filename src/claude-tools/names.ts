@@ -22,10 +22,6 @@ export const CLAUDE_CODE_TOOL_NAMES = [
   "WebFetch",
   "WebSearch",
   "Skill",
-  "TaskCreate",
-  "TaskGet",
-  "TaskList",
-  "TaskUpdate",
   "TaskStop",
   "Monitor",
   "CronCreate",
@@ -40,7 +36,6 @@ export const CLAUDE_CODE_TOOL_NAMES = [
   "Workflow",
   "PushNotification",
   "ReportFindings",
-  "DesignSync",
   "EnterPlanMode",
   "ExitPlanMode",
   "AskUserQuestion",
@@ -49,26 +44,12 @@ export const CLAUDE_CODE_TOOL_NAMES = [
 export type ClaudeCodeToolName = (typeof CLAUDE_CODE_TOOL_NAMES)[number];
 
 /**
- * Tools that cannot work in local Pi sessions (DesignSync needs claude.ai/design
- * OAuth and always errors). Kept registered as hidden so historical sessions still
- * recognise the name, but never declared to the model by default.
- */
-export const CLAUDE_CODE_UNAVAILABLE_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "DesignSync",
-]);
-
-/**
  * Tools that ask the user something, so Claude Code only has them where someone can answer:
  * not in `claude -p`, and never in subagents. `/batch` plans with all three.
  */
 export const CLAUDE_CODE_INTERACTIVE_TOOL_NAMES = ["EnterPlanMode", "ExitPlanMode", "AskUserQuestion"] as const;
 
 const INTERACTIVE_SET = new Set<string>(CLAUDE_CODE_INTERACTIVE_TOOL_NAMES);
-
-/** Every usable Claude Code tool (excludes permanently unavailable tools like DesignSync). */
-export const CLAUDE_CODE_ACTIVE_TOOL_NAMES: readonly ClaudeCodeToolName[] = CLAUDE_CODE_TOOL_NAMES.filter(
-  (name) => !CLAUDE_CODE_UNAVAILABLE_TOOL_NAMES.has(name),
-);
 
 /**
  * Tools active under `PI_CLAUDE_CODE_TOOLS=core`: the 6 core file/shell/search
@@ -88,10 +69,6 @@ export const CLAUDE_CODE_DEFERRED_TOOL_NAMES = [
   "NotebookEdit",
   "WebFetch",
   "WebSearch",
-  "TaskCreate",
-  "TaskGet",
-  "TaskList",
-  "TaskUpdate",
   "TaskStop",
   "Monitor",
   "CronCreate",
@@ -118,15 +95,14 @@ export const CLAUDE_CODE_DEFERRED_TOOL_NAMES = [
 export const CLAUDE_CODE_DIRECT_EXTRA_TOOLS = ["Skill"] as const;
 
 /**
- * Tools Claude Code leaves out of its request on this extension's provider (Monitor,
- * PushNotification and DesignSync under CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
+ * Tools Claude Code leaves out of its request on this extension's provider (Monitor
+ * and PushNotification under CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
  * Workflow unless the plan or its settings turn it on; the interactive ones in `-p`), so Pi's definitions are sent. A capture
  * may still hold Claude Code's own text for them, which Pi's then carry.
  */
 export const CLAUDE_CODE_UNCAPTURED_TOOL_NAMES: ReadonlySet<string> = new Set([
   "Monitor",
   "PushNotification",
-  "DesignSync",
   "Workflow",
   ...CLAUDE_CODE_INTERACTIVE_TOOL_NAMES,
 ]);
@@ -135,7 +111,7 @@ export const CLAUDE_CODE_NAMESPACE: ToolNamespace = {
   name: "claude_code",
   aliases: ["claude-code", "claude"],
   description:
-    "Claude Code built-in tools: NotebookEdit, WebFetch, WebSearch, TaskCreate/Get/List/Update/Stop, " +
+    "Claude Code built-in tools: NotebookEdit, WebFetch, WebSearch, TaskStop, " +
     "Monitor, CronCreate/Delete/List, ScheduleWakeup, EnterWorktree, ExitWorktree, SendMessage, ListAgents, " +
     "PushNotification, ReportFindings, and Workflow where workflows are turned on; " +
     "Agent, which starts a subagent (only when the user asks for one); and where the user can answer, " +
@@ -155,8 +131,6 @@ export interface ClaudeCodeToolSpec {
   denyRule?: string;
   /** Whether this tool is deferred behind ToolSearch / codemode by default. */
   deferred: boolean;
-  /** Whether this tool cannot work in local Pi and stays hidden by default. */
-  unavailable?: boolean;
   /** Whether this tool needs someone to answer it. */
   interactive?: boolean;
 }
@@ -189,10 +163,6 @@ export const CLAUDE_CODE_TOOL_DESCRIPTIONS: Record<ClaudeCodeToolName, string> =
     "Searches the web and returns result blocks with titles and URLs. Supports allowed_domains and blocked_domains filtering.",
   Skill:
     "Invokes a skill by name, loading its instructions into the conversation with optional arguments.",
-  TaskCreate: "Creates a new task in the session task list.",
-  TaskGet: "Retrieves a task by ID from the session task list.",
-  TaskList: "Lists all tasks in the session task list with their status and blockers.",
-  TaskUpdate: "Updates a task's status, details, blockers, owner, or metadata in the session task list.",
   TaskStop: "Stops a running background task (background Bash command, Monitor, background Agent, or Workflow) by task_id.",
   Monitor:
     "Starts a background monitor streaming events from a shell command (one event per stdout line) or WebSocket URL.",
@@ -212,7 +182,6 @@ export const CLAUDE_CODE_TOOL_DESCRIPTIONS: Record<ClaudeCodeToolName, string> =
   EnterPlanMode: "Switches into plan mode, to explore the code and write a plan for the user's approval before changing anything.",
   ExitPlanMode: "Presents the plan written in plan mode to the user for approval, and leaves plan mode once approved.",
   AskUserQuestion: "Asks the user one to four multiple-choice questions; the user can always answer in their own words.",
-  DesignSync: "Reads and updates claude.ai/design design-system projects (requires Claude Design authorization).",
 };
 
 const DEFERRED_SET = new Set<string>(CLAUDE_CODE_DEFERRED_TOOL_NAMES);
@@ -250,7 +219,6 @@ export const CLAUDE_CODE_TOOL_REGISTRY: Record<ClaudeCodeToolName, ClaudeCodeToo
       ...(PI_REPLACEMENTS[name] ? { replacesPiTool: PI_REPLACEMENTS[name] } : {}),
       ...(SCOPED_DENY_RULES[name] ? { denyRule: SCOPED_DENY_RULES[name] } : {}),
       deferred: DEFERRED_SET.has(name),
-      ...(CLAUDE_CODE_UNAVAILABLE_TOOL_NAMES.has(name) ? { unavailable: true } : {}),
       ...(INTERACTIVE_SET.has(name) ? { interactive: true } : {}),
     },
   ]),

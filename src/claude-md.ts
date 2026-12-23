@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -14,8 +14,6 @@ const execFileAsync = promisify(execFile);
  * - `CLAUDE.md`, `.claude/CLAUDE.md`, unscoped `.claude/rules/` and
  *   `CLAUDE.local.md` in the working directory and the folders above it (not the
  *   filesystem root), top folder first, `CLAUDE.local.md` last in each folder;
- * - Claude Code's per-project auto-memory index (`~/.claude/projects/<slug>/memory/MEMORY.md`),
- *   capped at 200 lines / 25 KB as in Claude Code;
  * - `@path` imports, up to four hops, outside code spans and fenced blocks;
  * - `CLAUDE.md`, `.claude/CLAUDE.md`, unscoped `.claude/rules/` and `CLAUDE.local.md`
  *   in a subfolder once a file there is used;
@@ -29,8 +27,6 @@ export interface InstructionFile {
 }
 
 const MAX_IMPORT_HOPS = 4;
-const AUTO_MEMORY_MAX_LINES = 200;
-const AUTO_MEMORY_MAX_BYTES = 25_000;
 
 /** Claude Code's managed policy file for this platform. */
 export function managedPolicyPath(platform: NodeJS.Platform = process.platform): string {
@@ -285,76 +281,6 @@ async function addRules(collector: Collector, folder: string, importRoot: string
   }
 }
 
-/** Claude Code's project slug for auto-memory (`~/.claude/projects/<slug>/memory/`). */
-export function claudeProjectSlug(projectRoot: string): string {
-  return resolve(projectRoot).replace(/[^a-zA-Z0-9]/gu, "-");
-}
-
-/**
- * Resolve the project root Claude Code uses for auto-memory: in a git worktree
- * that is the main repository root (parent of `git rev-parse --git-common-dir`),
- * otherwise the canonical working directory.
- */
-async function autoMemoryProjectRoot(cwd: string): Promise<string> {
-  const fallback = await canonicalPath(cwd);
-  try {
-    const { stdout } = await execFileAsync("git", ["rev-parse", "--git-common-dir"], { cwd, timeout: 3_000 });
-    const common = stdout.trim();
-    if (common) {
-      const fullCommon = await canonicalPath(isAbsolute(common) ? common : resolve(cwd, common));
-      if (basename(fullCommon) === ".git") return dirname(fullCommon);
-    }
-  } catch {
-    // Not a git repository or git unavailable.
-  }
-  return fallback;
-}
-
-/** Claude Code's per-project auto-memory directory for `cwd`. */
-export async function projectMemoryDir(cwd: string, configDir: string = claudeConfigDir()): Promise<string> {
-  const root = await autoMemoryProjectRoot(cwd);
-  return join(configDir, "projects", claudeProjectSlug(root), "memory");
-}
-
-/**
- * Read Claude Code's auto-memory index (`MEMORY.md`) for `cwd`, capped at 200
- * lines / 25 KB as in Claude Code. Returns `undefined` if absent or empty.
- */
-export async function autoMemoryFile(
-  cwd: string,
-  configDir: string = claudeConfigDir(),
-): Promise<InstructionFile | undefined> {
-  const dir = await projectMemoryDir(cwd, configDir);
-  const path = join(dir, "MEMORY.md");
-  const raw = await readTextFile(path);
-  if (raw === undefined) return undefined;
-  const cleaned = stripBlockComments(raw).trim();
-  if (!cleaned) return undefined;
-
-  const lines = cleaned.split("\n");
-  const kept: string[] = [];
-  let bytes = 0;
-  let truncated = false;
-  for (const line of lines) {
-    if (kept.length >= AUTO_MEMORY_MAX_LINES) {
-      truncated = true;
-      break;
-    }
-    const size = Buffer.byteLength(line, "utf8") + 1;
-    if (kept.length > 0 && bytes + size > AUTO_MEMORY_MAX_BYTES) {
-      truncated = true;
-      break;
-    }
-    kept.push(line);
-    bytes += size;
-  }
-  let content = kept.join("\n");
-  if (truncated) {
-    content += `\n\n[MEMORY.md truncated after ${kept.length} lines (${bytes} bytes); read ${path} for the rest.]`;
-  }
-  return { path, content };
-}
-
 /** Folders from the topmost ancestor below the filesystem root down to `cwd`. */
 export function ancestorFolders(cwd: string): string[] {
   const folders: string[] = [];
@@ -372,8 +298,6 @@ export interface LaunchOptions {
   alreadyLoaded?: string[];
   configDir?: string;
   managedPolicy?: string;
-  /** Load Claude Code's per-project auto-memory index (MEMORY.md). Defaults to false (opt-in). */
-  autoMemory?: boolean;
 }
 
 /** Claude Code's launch-time instruction files, in Claude Code's order, minus those Pi already loaded. */
@@ -394,17 +318,6 @@ export async function launchInstructionFiles(options: LaunchOptions): Promise<In
     await addFile(collector, join(folder, ".claude", "CLAUDE.md"), importRoot);
     await addRules(collector, join(folder, ".claude", "rules"), importRoot);
     await addFile(collector, join(folder, "CLAUDE.local.md"), importRoot);
-  }
-
-  if (options.autoMemory === true) {
-    const memory = await autoMemoryFile(cwd, configDir);
-    if (memory) {
-      const key = await canonicalPath(memory.path);
-      if (!collector.seen.has(key)) {
-        collector.seen.add(key);
-        collector.files.push(memory);
-      }
-    }
   }
 
   return collector.files;
@@ -488,19 +401,6 @@ export async function pathScopedRuleFiles(
   }
 
   return collector.files;
-}
-
-/**
- * System-prompt guidance for Claude Code's per-project auto-memory folder.
- * Only injected when `PI_CLAUDE_CODE_AUTO_MEMORY=1`.
- */
-export function autoMemoryPromptSection(memoryDir: string): string {
-  return [
-    "# Memory",
-    "",
-    `You have a persistent file-based memory at \`${memoryDir}/\`. Write each memory as its own markdown file with frontmatter (\`name\`, \`description\`, \`type: user | feedback | project | reference\`), and add a one-line pointer in \`${memoryDir}/MEMORY.md\` (\`- [Title](file.md) — hook\`).`,
-    "Keep `MEMORY.md` strictly as a concise index (loaded at launch, capped at 200 lines). Never save ephemeral task state, code structure derivable from the repo, or unverified claims.",
-  ].join("\n");
 }
 
 const MAX_GIT_STATUS_LINES = 50;
