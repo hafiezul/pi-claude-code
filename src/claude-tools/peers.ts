@@ -5,7 +5,7 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { claudeSettingsFiles, readClaudeSettings } from "../claude-settings.ts";
 import { processAlive } from "../shared.ts";
 import { activePrimaryCwd, emitBackgroundMessage, getSessionState } from "./state.ts";
-import { isSubagent } from "./subagent-env.ts";
+import { onceModeIsOn } from "./subagent-env.ts";
 
 /**
  * Claude Code's cross-session messaging (https://code.claude.com/docs/en/cross-session-messaging)
@@ -198,6 +198,9 @@ export function sendToPeer(
 
 // ---------------------------------------------------------------- this session
 
+/** Checked every second, so it only looks for the file. */
+const hasMail = (id: string) => existsSync(join(getAgentDir(), FOLDER, `${id}.inbox`));
+
 function takeInbox(id: string): InboxItem[] {
   const path = folder();
   const inbox = path && join(path, `${id}.inbox`);
@@ -223,8 +226,10 @@ function takeInbox(id: string): InboxItem[] {
 
 export function registerPeers(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) => boolean): void {
   const deliver = (ctx: ExtensionContext, session: OwnSession) => {
-    const setting = inboundSetting(session.entry.cwd);
-    for (const item of takeInbox(session.entry.id)) {
+    // Messages wait while another provider's model is selected: that is normal Pi.
+    const items = hasMail(session.entry.id) && modeOn(ctx) ? takeInbox(session.entry.id) : [];
+    const setting = items.length ? inboundSetting(session.entry.cwd) : "accept";
+    for (const item of items) {
       if (item.type === "watch") {
         if (setting === "refuse") continue;
         session.watchers.set(item.from, Date.now());
@@ -278,8 +283,8 @@ export function registerPeers(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) 
     if (path) for (const kind of ["json", "inbox"]) rmSync(join(path, `${session.entry.id}.${kind}`), { force: true });
   };
 
-  pi.on("session_start", (_event, ctx) => {
-    if (isSubagent() || !modeOn(ctx) || !folder()) return;
+  onceModeIsOn(pi, modeOn, (ctx) => {
+    if (!folder()) return;
     leave();
     const cwd = activePrimaryCwd(ctx);
     const entry: SessionEntry = {

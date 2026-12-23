@@ -8,7 +8,7 @@ import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { envFlagEnabled } from "../env.ts";
 import { AUTONOMOUS_LOOP, AUTONOMOUS_LOOP_DYNAMIC, deliverScheduledPrompt } from "./scheduled-prompt.ts";
 import { emitWithNextPrompt, getBoundPi, getSessionState, sessionIdle, type CronJob } from "./state.ts";
-import { isSubagent } from "./subagent-env.ts";
+import { isSubagent, onceModeIsOn } from "./subagent-env.ts";
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -358,8 +358,7 @@ export function restoreJobs(ctx: Partial<ExtensionContext>, session: readonly Sa
 }
 
 export function registerScheduleRestore(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) => boolean): void {
-  pi.on("session_start", (_event, ctx) => {
-    if (isSubagent() || !modeOn(ctx)) return;
+  onceModeIsOn(pi, modeOn, (ctx) => {
     const saved = [...(ctx.sessionManager?.getBranch?.() ?? [])].reverse().find((entry) => entry.type === "custom" && entry.customType === CRON_ENTRY_TYPE) as
       | { data?: { jobs?: SavedJob[] } }
       | undefined;

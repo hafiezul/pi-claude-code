@@ -8,7 +8,7 @@ import { hasUltracodeKeyword, registerEffort } from "../src/claude-effort.ts";
 import { claudeListAgentsTool, claudeSendMessageTool, stallTimeoutMs } from "../src/claude-tools/agents.ts";
 import { bashTimeoutSeconds } from "../src/claude-tools/core.ts";
 import { registerPeers } from "../src/claude-tools/peers.ts";
-import { claudeCronCreateTool, claudeCronDeleteTool, claudeCronListTool, restoreJobs } from "../src/claude-tools/schedule.ts";
+import { claudeCronCreateTool, claudeCronDeleteTool, claudeCronListTool, CRON_ENTRY_TYPE, registerScheduleRestore, restoreJobs } from "../src/claude-tools/schedule.ts";
 import { bindToolRuntime, disposeSessionState, getSessionState } from "../src/claude-tools/state.ts";
 import { isAttended } from "../src/claude-tools/subagent-env.ts";
 import { savedWorkflowList, saveWorkflow, workflowCommandMessage, type WorkflowRun } from "../src/claude-tools/workflow.ts";
@@ -98,6 +98,44 @@ test("sessions on this machine see and message each other", async (t) => {
   await first.fire("session_shutdown", {}, quiet.ctx);
   await second.fire("session_shutdown", {}, beta.ctx);
   assert.deepEqual(await readdir(join(root, "agent", "claude-code-sessions")), []);
+});
+
+test("a session whose Claude model is picked after its start joins the others and gets its jobs back", async (t) => {
+  const root = await tempDir(t);
+  withEnv(t, "PI_CODING_AGENT_DIR", join(root, "agent"));
+  const told: string[] = [];
+  bindToolRuntime({ sendMessage: (message: any) => told.push(message.content), appendEntry() {} } as any);
+  const [late, other] = [context(t, "late", root), context(t, "other", root)];
+  late.ctx.sessionManager.getBranch = () => [
+    { type: "custom", customType: CRON_ENTRY_TYPE, data: { jobs: [{ id: "own00000", cron: "9 9 * * *", prompt: "resumed", recurring: true, createdAt: Date.now() }] } },
+  ];
+  let on = false;
+  const [first, second] = [extension(), extension()];
+  registerPeers(first.pi, () => on);
+  registerScheduleRestore(first.pi, () => on);
+  registerPeers(second.pi, () => true);
+  await first.fire("session_start", {}, late.ctx);
+  await second.fire("session_start", {}, other.ctx);
+  const list = async () => textOf(await claudeListAgentsTool.execute("l", {}, undefined, undefined, other.ctx));
+  assert.doesNotMatch(await list(), /Peer sessions/u);
+  assert.equal(getSessionState(late.ctx).cronJobs.size, 0);
+
+  on = true;
+  await first.fire("model_select", {}, late.ctx);
+  await first.fire("model_select", {}, late.ctx);
+  assert.match(await list(), /Peer sessions \(1\):\n  late /u);
+  assert.deepEqual([...getSessionState(late.ctx).cronJobs.values()].map((job) => job.prompt), ["resumed"]);
+
+  // Messages wait while another provider's model is selected.
+  on = false;
+  await claudeSendMessageTool.execute("s", { to: "late", summary: "hi", message: "hello" } as any, undefined, undefined, other.ctx);
+  await sleep(1_300);
+  assert.equal(told.length, 0);
+  on = true;
+  await sleep(1_300);
+  assert.equal(told.length, 1);
+  await first.fire("session_shutdown", {}, late.ctx);
+  await second.fire("session_shutdown", {}, other.ctx);
 });
 
 test("durable jobs outlive their session, once", async (t) => {
