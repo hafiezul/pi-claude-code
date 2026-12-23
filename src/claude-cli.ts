@@ -856,16 +856,24 @@ function setCacheBreakpoint(message: NativeRequestMessage, marker: CacheControl)
     return true;
   }
   if (!Array.isArray(message.content) || message.content.length === 0) return false;
-  const last = message.content.at(-1);
-  if (!last || typeof last !== "object") return false;
-  // One breakpoint per message: Claude Code may already have marked an earlier
-  // block (e.g. a trailing date-reminder system message), and a second marker
-  // here would exceed Anthropic's four-breakpoint limit.
-  for (const block of message.content) {
-    if (block && typeof block === "object") delete (block as Record<string, unknown>).cache_control;
-  }
-  (last as Record<string, unknown>).cache_control = { ...marker };
+  const last: unknown = message.content.at(-1);
+  if (!isRecord(last)) return false;
+  last.cache_control = { ...marker };
   return true;
+}
+
+/**
+ * Take a block's marker away. Not with `delete`: a single object that lost a property makes
+ * V8 serialize the whole request on its slow path, which takes five times as long. So does a
+ * single string that is still a slice of another one (see `ownText`).
+ */
+function clearCacheBreakpoint(block: unknown): void {
+  if (isRecord(block) && block.cache_control) block.cache_control = undefined;
+}
+
+/** The same text as a string of its own. A long slice only points into the string it came from. */
+function ownText(slice: string): string {
+  return JSON.parse(JSON.stringify(slice)) as string;
 }
 
 /** Anthropic rejects a request with more than this many `cache_control` blocks. */
@@ -881,7 +889,7 @@ function countCacheBreakpoints(entries: unknown): number {
  * touching tool inputs (a tool's own argument may be named `cache_control`).
  */
 function stripMessageCacheControl(message: NativeRequestMessage): void {
-  for (const block of messageBlocks(message, true)) delete block.cache_control;
+  messageBlocks(message, true).forEach(clearCacheBreakpoint);
 }
 
 /** A message's blocks, and with `nested` also those inside its tool results. */
@@ -1029,7 +1037,7 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
   // Older versions (2.1.325) left no note in the user's own message; the oldest images went first.
   let unmarkedRemovals = countUnmarkedRemovals(canonical, wire);
   const keepAddedNotes = (end: number) => {
-    for (const note of addedNotes.slice(cursor, end)) if (note) output.push({ type: "text", text: note });
+    for (const note of addedNotes.slice(cursor, end)) if (note) output.push({ type: "text", text: ownText(note) });
   };
   for (const block of canonical) {
     if (!isRecord(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
@@ -1162,11 +1170,11 @@ function splitSystemPrompt(
   const at = last.text.length - sessionPrompt.length;
   if (at === 0) return false;
   const before = [...(Array.isArray(payload.tools) ? payload.tools : []), ...payload.system.slice(0, -1)];
-  for (const entry of before.filter((block) => isRecord(block) && block.cache_control).slice(1)) delete entry.cache_control;
+  before.filter((block) => isRecord(block) && block.cache_control).slice(1).forEach(clearCacheBreakpoint);
   payload.system.splice(
     -1,
     1,
-    { ...last, text: last.text.slice(0, at), cache_control: { ...marker } },
+    { ...last, text: ownText(last.text.slice(0, at)), cache_control: { ...marker } },
     { ...last, text: sessionPrompt, cache_control: { ...marker } },
   );
   return true;
@@ -1174,13 +1182,9 @@ function splitSystemPrompt(
 
 function normalizeLeadingSystemCache(system: unknown, marker: CacheControl): void {
   if (!Array.isArray(system)) return;
-  for (const block of system) {
-    if (block && typeof block === "object") delete (block as Record<string, unknown>).cache_control;
-  }
-  const last = system.at(-1);
-  if (last && typeof last === "object") {
-    (last as Record<string, unknown>).cache_control = { ...marker };
-  }
+  system.forEach(clearCacheBreakpoint);
+  const last: unknown = system.at(-1);
+  if (isRecord(last)) last.cache_control = { ...marker };
 }
 
 /**
@@ -1419,7 +1423,7 @@ export function rewriteInitialRequest(
   if (split && wanted > remaining()) {
     // The session's own part gives way: an anchor in the messages covers it, and the session's
     // first request has usually written it already, for others in the same folder.
-    delete ((payload.system as unknown[]).at(-1) as ContentBlock).cache_control;
+    clearCacheBreakpoint((payload.system as unknown[]).at(-1));
   }
   if (placed || wanted > remaining()) setReplayCacheBreakpoints(messages!, remaining(), marker);
   if (effortPlan) payload.messages = insertEffortMessages(payload.messages!, effortPlan);
