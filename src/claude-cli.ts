@@ -78,6 +78,8 @@ export interface RunClaudeInput {
   upstreamUrl?: string;
   /** Native system messages Claude Code injected immediately after that user message. */
   initialSystemMessages?: unknown[];
+  /** For each replayed assistant turn, the date reminder first sent right before it. */
+  dateReminders?: Array<string | undefined>;
   /** Pi system/tool deltas to restore at their historical assistant boundaries. */
   nativeSystemInjections?: NativeSystemInjection[];
   /** Beta features appended to Claude Code's own request header by the turn relay. */
@@ -117,6 +119,8 @@ export interface RunClaudeOutput {
     requestId?: string;
   };
   initialSystemMessages?: unknown[];
+  /** The date reminder this request ended with, if the date had changed. */
+  dateReminder?: string;
   /** Latest plan-limit status Claude Code reported for this turn. */
   rateLimit?: RateLimitInfo;
 }
@@ -800,17 +804,48 @@ function contentText(content: unknown): string {
     .join("");
 }
 
-/** Drop the last paragraph of a message's text when `known` already says it. */
-function dropKnownEnding(message: NativeRequestMessage, known: string): void {
+/** Claude Code's date reminder, alone or as the last paragraph of another reminder. */
+const DATE_REMINDER = /(?:^|\n\n)(Today's date is \d{4}-\d{2}-\d{2}\.)\s*$/u;
+
+/** Take the date reminders out of the system messages from `start` on. Returns the newest one. */
+function takeDateReminders(messages: NativeRequestMessage[], start: number): string | undefined {
+  let newest: string | undefined;
   const strip = (text: string) => {
-    const at = text.lastIndexOf("\n\n");
-    const last = at < 0 ? "" : text.slice(at + 2).trim();
-    return last && known.includes(last) ? text.slice(0, at) : text;
+    const match = DATE_REMINDER.exec(text);
+    if (!match) return text;
+    newest = match[1]!;
+    return text.slice(0, match.index);
   };
-  if (typeof message.content === "string") message.content = strip(message.content);
-  for (const block of messageBlocks(message)) {
-    if (typeof block.text === "string") block.text = strip(block.text);
+  for (let index = start; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (message.role !== "system" || !contentText(message.content)) continue;
+    message.content =
+      typeof message.content === "string"
+        ? strip(message.content)
+        : (message.content as unknown[]).flatMap((block) => {
+            if (!isBlock(block) || typeof block.text !== "string") return [block];
+            const text = strip(block.text);
+            return text || text === block.text ? [{ ...block, text }] : [];
+          });
+    if ((message.content as string | unknown[]).length === 0) messages.splice(index--, 1);
   }
+  return newest;
+}
+
+/** Repeat each date reminder where it was first sent: right before the assistant turn that answered it. */
+function insertDateReminders(
+  messages: NativeRequestMessage[],
+  reminders: Array<string | undefined>,
+): NativeRequestMessage[] {
+  let ordinal = 0;
+  return messages.flatMap((message) => {
+    const reminder = message.role === "assistant" ? reminders[ordinal++] : undefined;
+    return reminder ? [dateMessage(reminder), message] : [message];
+  });
+}
+
+function dateMessage(text: string): NativeRequestMessage {
+  return { role: "system", content: [{ type: "text", text }] };
 }
 
 /** Mark a message's last block. False when it has no block that can carry a marker. */
@@ -1229,6 +1264,14 @@ export function withoutReplayedThinking(messages: NativeRequestMessage[]): void 
   }
 }
 
+/** The date reminders of a conversation whose date changed since its first request. */
+export interface DateReminders {
+  /** For each replayed assistant turn, the reminder first sent right before it. */
+  history: Array<string | undefined>;
+  /** Set by `rewriteInitialRequest`: the reminder it added at the end of this request. */
+  added?: string;
+}
+
 export function rewriteInitialRequest(
   body: Buffer,
   frames: NativeFrame[],
@@ -1239,6 +1282,7 @@ export function rewriteInitialRequest(
   keepThinking = false,
   cacheRetention?: CacheRetention,
   sessionPrompt?: string,
+  dates: DateReminders = { history: [] },
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
@@ -1269,6 +1313,8 @@ export function rewriteInitialRequest(
   }
   if (messages) restoreCanonicalUserContent(messages, frames);
   if (messages && !keepThinking) withoutReplayedThinking(messages);
+  const turns = messages?.filter((message) => message.role === "assistant").length;
+  const dateHistory = turns === dates.history.length ? dates.history : [];
 
   if (initialSystemMessages?.length && messages) {
     let systemEnd = 1;
@@ -1278,6 +1324,15 @@ export function rewriteInitialRequest(
     const initialText = initialSystemMessages
       .map((message) => contentText((message as NativeRequestMessage).content))
       .join("\n");
+    const initialEnd = 1 + initialSystemMessages.length;
+    // After the date changes, Claude Code states the new one at the end of every request a
+    // fresh process makes, alone or behind another reminder. State it once instead and
+    // keep it there: a reminder that moves would cost the prompt cache of the last exchange
+    // and the thinking signed behind it, on every turn.
+    const newest = takeDateReminders(messages, initialEnd);
+    const stated = dateHistory.findLast((reminder) => reminder !== undefined);
+    if (newest && (stated ? newest !== stated : !initialText.includes(newest))) dates.added = newest;
+
     while (messages.at(-1)?.role === "system") {
       const trailingText = contentText(messages.at(-1)?.content);
       if (!trailingText || !initialText.includes(trailingText)) break;
@@ -1288,25 +1343,18 @@ export function rewriteInitialRequest(
     // that it once appended at the tail, so later requests carry it mid-history at a
     // position a fresh process would not. Drop copies already in the initial snapshot
     // so warm and fresh processes send the same prefix.
-    const initialEnd = 1 + initialSystemMessages.length;
     messages = messages.filter((message, index) => {
       if (index < initialEnd || message.role !== "system") return true;
       if ((message as Record<string, unknown>).output_config) return true;
       const text = contentText(message.content);
       return !text || !initialText.includes(text);
     });
-    // The date can also end another reminder at the tail. Later requests repeat that one
-    // without it.
-    for (const message of messages.slice(initialEnd)) {
-      if (message.role === "system") dropKnownEnding(message, initialText);
-    }
-    payload.messages = messages;
   }
 
-  if (nativeSystemInjections) {
-    messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
-    payload.messages = messages;
-  }
+  if (nativeSystemInjections) messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
+  messages = insertDateReminders(messages!, dateHistory);
+  if (dates.added) messages.push(dateMessage(dates.added));
+  payload.messages = messages;
   const split = splitSystemPrompt(payload, sessionPrompt, marker);
   if (!split && nativeSystemInjections) normalizeLeadingSystemCache(payload.system, marker);
   // Without a snapshot or injections Claude Code's own markers stay where they are,
@@ -1723,6 +1771,7 @@ class ClaudeProcess {
       if (event.type === "message_stop") sawMessageStop = true;
       input.onEvent?.(event);
     };
+    const dates: DateReminders = { history: input.dateReminders ?? [] };
     this.relay.beginTurn(
       deliver,
       (body) =>
@@ -1736,6 +1785,7 @@ class ClaudeProcess {
           input.keepThinking,
           requestRetention(input.cacheRetention, input.env),
           input.sessionPrompt,
+          dates,
         ),
       input.betas,
     );
@@ -1856,6 +1906,7 @@ class ClaudeProcess {
         },
         initialSystemMessages:
           input.initialSystemMessages ?? deriveInitialSystemMessages(requestMessages(this.relay.originalRequestBody)),
+        dateReminder: dates.added,
         rateLimit,
       };
     } finally {

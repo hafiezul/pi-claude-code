@@ -62,6 +62,8 @@ interface ReplayCarrier {
   message: NativeMessage;
   projection: AssistantProjection;
   initialSystemMessages?: unknown[];
+  /** The date reminder this turn was the first to answer, when the date changed during the session. */
+  dateReminder?: string;
 }
 
 interface AssistantProjection {
@@ -219,6 +221,14 @@ function withoutAdvisorReferences(systemMessages: unknown[]): unknown[] {
     const content = message.content.filter((block) => block?.tool?.name !== "advisor");
     return content.length ? [{ ...message, content }] : [];
   });
+}
+
+/** For each replayed assistant turn, the date reminder that was first sent right before it. */
+export function getDateReminders(messages: Message[]): Array<string | undefined> {
+  return messages
+    .filter((message): message is AssistantMessage => message.role === "assistant")
+    .filter(hasAssistantContent)
+    .map((message) => replayCarrier(message)?.dateReminder);
 }
 
 /** How many assistant turns may pass before the snapshot is stored again. */
@@ -670,6 +680,7 @@ export function makeReplayDiagnostic(
   message: NativeMessage,
   output: AssistantMessage,
   initialSystemMessages?: unknown[],
+  dateReminder?: string,
 ) {
   return {
     type: NATIVE_REPLAY_DIAGNOSTIC,
@@ -680,6 +691,7 @@ export function makeReplayDiagnostic(
         message: clone(message),
         projection: clone(assistantProjection(output)),
         ...(initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
+        ...(dateReminder ? { dateReminder } : {}),
       },
     },
   };

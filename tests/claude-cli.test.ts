@@ -157,6 +157,33 @@ test("stabilizes Claude Code's native replay reminders and cache breakpoint", ()
   assert.deepEqual((rewritten.at(-1)?.content as Block[]).at(-1)?.cache_control, { type: "ephemeral", ttl: "1h" });
 });
 
+test("keeps the prefix stable when the date reminder sits mid-history", () => {
+  const environment = { role: "system", content: "environment reminder\nToday's date is 2026-11-08." };
+  const date = { role: "system", content: "Today's date is 2026-11-08." };
+  const inspect = { role: "user", content: [text("inspect")] };
+  const call = { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] };
+  const result = { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "result" }] };
+  const reply = { role: "assistant", content: [text("done")] };
+  const thanks = { role: "user", content: [text("thanks")] };
+  const ok = { role: "assistant", content: [text("ok")] };
+  const next = { role: "user", content: [text("next")] };
+
+  // Claude Code appended the date after the tool result, and the process kept it there.
+  const first = rewrite(
+    [inspect, environment, call, result, date, reply, thanks],
+    framesFor([inspect, call, result, reply, thanks]),
+    [environment],
+  );
+  // A later fresh replay of the same history has no date at that position.
+  const second = rewrite(
+    [inspect, environment, call, result, reply, thanks, ok, next],
+    framesFor([inspect, call, result, reply, thanks, ok, next]),
+    [environment],
+  );
+
+  assert.deepEqual(withoutMarkers(second.slice(0, first.length)), withoutMarkers(first));
+});
+
 test("strips reminders when the first user message carries none (issue #27)", () => {
   const canonical = [
     { role: "user", content: [text("inspect")] },
@@ -1086,10 +1113,56 @@ test("sends a reminder that came with the date as later requests repeat it", () 
   for (const nudged of [`${nudge}\n\n${date}`, [text(`${nudge}\n\n${date}`)]]) {
     assert.deepEqual(send(nudged), later.slice(0, 5));
   }
-  // Another day is news, and so is anything else that ends a reminder.
-  for (const ending of ["Today's date is 2026-12-23.", "Something else."]) {
-    assert.deepEqual(send([text(`${nudge}\n\n${ending}`)])[4], { role: "system", content: [text(`${nudge}\n\n${ending}`)] });
-  }
+  // Another day is news. It gets a message of its own, which later requests can repeat.
+  const tomorrow = "Today's date is 2026-12-23.";
+  assert.deepEqual(send([text(`${nudge}\n\n${tomorrow}`)]).slice(4), [
+    { role: "system", content: [text(nudge)] },
+    { role: "system", content: [text(tomorrow)] },
+  ]);
+  // Anything else that ends a reminder stays.
+  const other = text(`${nudge}\n\nSomething else.`);
+  assert.deepEqual(send([other])[4], { role: "system", content: [other] });
+});
+
+test("states a new date once, so that warm and fresh processes only add to the last request", () => {
+  const date = (day: number) => `Today's date is 2026-11-${day}.`;
+  const initial = [{ role: "system", content: `# Environment\n\n${date(25)}` }];
+  const system = (value: string): WireMessage => ({ role: "system", content: value });
+  // Each request's date as Claude Code states it, and whether a warm process repeats it
+  // where it stated it before or a fresh one states it at the end.
+  const days: Array<{ day: number; warm?: boolean }> = [
+    { day: 25 }, { day: 26 }, { day: 26 }, { day: 26, warm: true }, { day: 26 }, { day: 27 }, { day: 27, warm: true }, { day: 27 },
+  ];
+  const cache = new PromptCache();
+  const canonical: WireMessage[] = [];
+  const history: Array<string | undefined> = [];
+  let warmWire: WireMessage[] = [];
+  let previous: WireMessage[] = [];
+  days.forEach(({ day, warm }, turn) => {
+    const added: WireMessage[] = [{ role: "user", content: [text(`question ${turn} `.repeat(500))] }];
+    if (turn > 0) added.unshift({ role: "assistant", content: [text(`answer ${turn - 1}`)] });
+    canonical.push(...added);
+    warmWire = warm ? [...warmWire, ...added] : [canonical[0]!, system(`# Environment\n\n${date(day)}`), ...canonical.slice(1), system(date(day))];
+
+    const dates = { history: [...history], added: undefined as string | undefined };
+    const body = Buffer.from(JSON.stringify({ messages: warmWire }));
+    const sent = JSON.parse(
+      rewriteInitialRequest(body, framesFor(canonical), initial, undefined, undefined, undefined, true, undefined, undefined, dates).toString("utf8"),
+    ) as { messages: WireMessage[] };
+    assert.equal(dates.added, turn === 1 ? date(26) : turn === 5 ? date(27) : undefined, `turn ${turn}`);
+    history.push(dates.added);
+
+    // Nothing sent before changes: that would lose the cache and the thinking signed behind it.
+    assert.deepEqual(withoutMarkers(sent.messages.slice(0, previous.length)), previous, `turn ${turn}`);
+    previous = withoutMarkers(sent.messages) as WireMessage[];
+    const usage = cache.request(sent, turn * 60_000);
+    assert.equal(usage.uncached, 0);
+    if (turn > 0) assert.ok(usage.write5m + usage.write1h < 5_000, `turn ${turn} wrote ${usage.write5m + usage.write1h} tokens`);
+  });
+  assert.deepEqual(
+    previous.filter((message) => message.role === "system").map((message) => message.content),
+    [initial[0]!.content, [text(date(26))], [text(date(27))]],
+  );
 });
 
 test("reads as much from the cache as sessions have in common, and never pays twice in one", () => {

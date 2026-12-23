@@ -26,6 +26,7 @@ import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsa
 import { layoutSystemPrompt } from "./system-prompt.ts";
 import {
   buildExtraBody,
+  getDateReminders,
   getInitialSystemMessages,
   hasRecentInitialSystemMessages,
   makeReplayDiagnostic,
@@ -247,6 +248,7 @@ class EventTranslator {
     message: NativeMessage,
     usage: NativeUsage,
     initialSystemMessages?: unknown[],
+    dateReminder?: string,
   ): void {
     const authoritative = nativeContent(message.content, this.piNames);
     if (!this.sawContentEvent) {
@@ -263,7 +265,7 @@ class EventTranslator {
     this.output.errorMessage = mapped.errorMessage;
     this.output.diagnostics = [
       ...(this.output.diagnostics ?? []),
-      makeReplayDiagnostic(message, this.output, initialSystemMessages) as never,
+      makeReplayDiagnostic(message, this.output, initialSystemMessages, dateReminder) as never,
     ];
   }
 
@@ -510,6 +512,7 @@ export function streamClaudeCode(
         timeoutMs: options?.timeoutMs,
         env: options?.env,
         initialSystemMessages,
+        dateReminders: getDateReminders(transcript.messages),
         nativeSystemInjections: nativeTranscript?.systemInjections,
         betas: betas.length ? betas : undefined,
         effortPlan,
@@ -527,6 +530,7 @@ export function streamClaudeCode(
         response.message,
         response.usage,
         hasRecentInitialSystemMessages(context.messages) ? undefined : response.initialSystemMessages,
+        response.dateReminder,
       );
       output.providerThinkingLevel = options?.reasoning;
       output.diagnostics = [
