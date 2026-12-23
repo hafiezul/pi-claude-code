@@ -1,7 +1,7 @@
 import { createProvider, type AuthContext, type Provider, type ProviderEnv } from "@earendil-works/pi-ai";
 import { compactingEarlier } from "./auto-compact.ts";
 import { PROMPT_CACHE } from "./cache-retention.ts";
-import { discoverClaudeModels, getClaudeStatus, LOGIN_HINT, POWERSHELL_ENV } from "./claude-cli.ts";
+import { discoverClaudeModels, getClaudeStatus, lastClaudeStatus, LOGIN_HINT, POWERSHELL_ENV } from "./claude-cli.ts";
 import { claudeCodeEnv, rememberProviderEnv } from "./env.ts";
 import { API_ID, CLAUDE_CODE_MODELS, modelFromDiscovery, PROVIDER_ID } from "./model-catalog.ts";
 import { streamClaudeCode } from "./stream.ts";
@@ -47,7 +47,7 @@ export function createClaudeCodeProvider(): Provider<typeof API_ID> {
         // through this ambient method; credentials remain owned by Claude Code.
         async check({ ctx, signal }) {
           rememberProviderEnv(await providerEnvironment(ctx));
-          const status = await getClaudeStatus(claudeCodeEnv(), signal);
+          const status = await lastClaudeStatus(claudeCodeEnv(), signal);
           // Only report the provider as configured when Claude Code is
           // installed and logged in, so Pi hides its models otherwise.
           if (!status.available || !status.loggedIn) return undefined;

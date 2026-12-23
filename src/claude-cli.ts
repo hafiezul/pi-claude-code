@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, existsSync, mkdtempSync, rmSync } from "node:fs";
-import { access, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { delimiter, extname, isAbsolute, join, resolve } from "node:path";
+import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -298,18 +298,71 @@ export async function getClaudeStatus(
   // Pi checks the login when it starts, so the first request needn't check again.
   if (status.loggedIn && status.command) {
     readyStatusCache.set(key, { command: status.command, account: status.account, expires: Date.now() + READY_STATUS_TTL_MS });
-    // A long-lived token (`claude setup-token`) reports no plan either, but draws on one.
-    rememberBilling({ apiKey: !status.plan && !!status.authMethod?.startsWith("api_key") });
+    rememberLoginBilling(status);
   } else {
     readyStatusCache.delete(key);
   }
   return status;
 }
 
+/** Where the last login seen with these settings is noted: only whether it is a plan, and which. */
+function lastLoginFile(env: Record<string, string>, command: string): string {
+  const base = envValue(env, "XDG_CACHE_HOME")?.trim() || join(homedir(), ".cache");
+  return join(base, "pi-claude-code", `login-${digest([readyStatusKey(env), command])}.json`);
+}
+
+/**
+ * The login as Pi's own checks need it, to show or hide the models. Pi waits for those
+ * before it shows its editor, also when another provider is in use, so they get the last
+ * login right away while Claude Code is asked again. Requests wait for that answer
+ * (`readyClaudeCommand`, `claudeAccount`), and so does a first start or one after a logout.
+ */
+export async function lastClaudeStatus(
+  envInput: Record<string, string | undefined>,
+  signal?: AbortSignal,
+): Promise<ClaudeStatus> {
+  signal?.throwIfAborted();
+  const env = claudeEnvironment(envInput);
+  // Started first, so that a request right after this joins it.
+  const check = getClaudeStatus(env);
+  check.catch(() => undefined);
+  const command = await resolveClaudeExecutable(env);
+  if (command) {
+    try {
+      const { plan, authMethod } = JSON.parse(await readFile(lastLoginFile(env, command), "utf8")) as Partial<ClaudeStatus>;
+      const status = { available: true, loggedIn: true, subscription: !!plan, command, plan, authMethod };
+      rememberLoginBilling(status);
+      return status;
+    } catch {
+      // Not seen before.
+    }
+  }
+  return getClaudeStatus(env, signal);
+}
+
+async function noteLogin(env: Record<string, string>, command: string, status: ClaudeStatus): Promise<void> {
+  const file = lastLoginFile(env, command);
+  if (!status.loggedIn) return rm(file, { force: true });
+  const login = JSON.stringify({ plan: status.plan, authMethod: status.authMethod });
+  if ((await readFile(file, "utf8").catch(() => undefined)) === login) return;
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  await writeFile(file, login, { mode: 0o600 });
+}
+
+/** A long-lived token (`claude setup-token`) reports no plan either, but draws on one. */
+function rememberLoginBilling(status: ClaudeStatus): void {
+  rememberBilling({ apiKey: !status.plan && !!status.authMethod?.startsWith("api_key") });
+}
+
 async function checkClaudeStatus(env: Record<string, string>): Promise<ClaudeStatus> {
   const command = await resolveClaudeExecutable(env);
   if (!command) return { available: false, loggedIn: false, subscription: false, detail: INSTALL_HINT };
+  const status = await askClaudeStatus(env, command);
+  await noteLogin(env, command, status).catch(() => undefined);
+  return status;
+}
 
+async function askClaudeStatus(env: Record<string, string>, command: string): Promise<ClaudeStatus> {
   let result: { code: number; stdout: string; stderr: string };
   try {
     result = await captureProcess(command, ["auth", "status"], env);
