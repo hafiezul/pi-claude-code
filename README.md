@@ -186,6 +186,12 @@ fails, the turn still runs, with Claude Code's own tool list.
   deny every call. See [Tools](#tools) for the full list.
 - **System prompt.** Claude Code's own system prompt and environment note come
   first, followed by Pi's.
+- **Smaller tool output.** Opus 5.6 and Sonnet 5.6 can read more than a task
+  needs, and all of it is processed again with every later request. On these models
+  a short note asks Claude to print only what it needs
+  (`PI_CLAUDE_CODE_LEAN_OUTPUT=0` leaves it out). In a small test (see
+  [Architecture](ARCHITECTURE.md#smaller-tool-output)) Opus 5.6 processed about
+  a third fewer tokens on short tasks with the same results; long sessions gain less.
 - **Instruction files, rules & git snapshot.** On top of Pi's `CLAUDE.md` files:
   Claude Code's managed policy, `~/.claude/CLAUDE.md`, `~/.claude/rules/`,
   `.claude/CLAUDE.md`, `.claude/rules/`, and `CLAUDE.local.md` (with `@path`
@@ -204,15 +210,16 @@ fails, the turn still runs, with Claude Code's own tool list.
   any other tool: with `"codemode": { "mode": "only" }` Claude reaches them
   only from scripts (`tools.Read({ file_path })`, `tools.Bash({ command })`);
   with the default `on` mode Claude can call them directly or from scripts.
-  The 20 low-frequency tools (Claude Code's deferred set plus `ScheduleWakeup`,
-  `ListAgents`, `ReportFindings`, and `Workflow`) are deferred into a
-  `claude_code` namespace while codemode or `tool_search` is active
-  (`api("claude_code")` lists them), leaving only the Core 6 plus `Skill` and
-  `Agent` direct; otherwise all 27 usable tools are active (`DesignSync` stays
+  The 24 low-frequency tools (Claude Code's deferred set plus `ScheduleWakeup`,
+  `ListAgents`, `ReportFindings`, `Workflow`, `Agent` and the three for plans and
+  questions) are deferred into a `claude_code` namespace while codemode or
+  `tool_search` is active: Claude sees their names and reads a description when it
+  needs the tool. That leaves only the Core 6 plus `Skill` direct; otherwise all 27
+  usable tools are active (`DesignSync` stays
   hidden since it cannot authenticate in local Pi). `Workflow` joins them when
   Claude Code itself offers it: see [Workflows](#workflows). Where someone can answer
   (Pi's terminal, and hosts that show Pi's dialogs) `EnterPlanMode`,
-  `ExitPlanMode` and `AskUserQuestion` are active too, as in Claude Code.
+  `ExitPlanMode` and `AskUserQuestion` are available too, as in Claude Code.
 
 A tool allowlist that leaves `read` or `bash` out (`pi --tools read`) keeps
 Pi's tools.
@@ -397,6 +404,7 @@ Claude Code mode:
 | `PI_CLAUDE_CODE_CLAUDE_MD=0` | Skip the extra instruction files and path-scoped rules. |
 | `PI_CLAUDE_CODE_AUTO_MEMORY=1` | Opt in to loading Claude Code's per-project `MEMORY.md` auto-memory index and `# Memory` instructions (off by default). |
 | `PI_CLAUDE_CODE_GIT_STATUS=0` | Skip the one-time session-start `# gitStatus` snapshot. |
+| `PI_CLAUDE_CODE_LEAN_OUTPUT=0` | Leave out the note that asks Claude 5.6 to keep tool output small. |
 | `PI_CLAUDE_CODE_HOOKS=1` | Opt in to running `PreToolUse` / `PostToolUse` command hooks from `~/.claude/settings.json`, `.claude/settings.json`, and `.claude/settings.local.json`. |
 | `PI_CLAUDE_CODE_FAST_MODE=1` | Start sessions with `/fast` enabled. |
 | `PI_CLAUDE_CODE_OUTPUT_STYLE` | Start sessions with this output style, whatever Claude Code's settings files say (e.g. `Concise`). |

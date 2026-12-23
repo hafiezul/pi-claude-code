@@ -670,13 +670,15 @@ test("keeps Claude Code mode active when --exclude-tools blocks a subset (e.g. r
   assert.ok(!fake.active.includes("Agent"));
 });
 
-test("defers ScheduleWakeup, ReportFindings, ListAgents and Workflow, keeping only Skill and Agent as direct extras", () => {
-  assert.deepEqual([...CLAUDE_CODE_DIRECT_EXTRA_TOOLS], ["Skill", "Agent"]);
-  for (const name of ["ScheduleWakeup", "ReportFindings", "ListAgents", "Workflow"] as const) {
+test("defers rarely used tools, keeping only Skill as a direct extra", () => {
+  assert.deepEqual([...CLAUDE_CODE_DIRECT_EXTRA_TOOLS], ["Skill"]);
+  for (const name of ["ScheduleWakeup", "ReportFindings", "ListAgents", "Workflow", "Agent", ...CLAUDE_CODE_INTERACTIVE_TOOL_NAMES] as const) {
     assert.ok((CLAUDE_CODE_DEFERRED_TOOL_NAMES as readonly string[]).includes(name), `expected ${name} deferred`);
   }
   const swapped = planActiveTools(["codemode", "read", "bash", "edit", "write"], { on: false, removed: [] }, true);
-  assert.deepEqual(swapped.sort(), ["Agent", "Bash", "Edit", "Glob", "Grep", "Read", "Skill", "Write", "codemode"]);
+  assert.deepEqual(swapped.sort(), ["Bash", "Edit", "Glob", "Grep", "Read", "Skill", "Write", "codemode"]);
+  const answered = planActiveTools(["codemode", "read", "bash", "edit", "write"], { on: false, removed: [] }, true, { interactive: true });
+  assert.deepEqual(answered.sort(), swapped, "also where someone can answer");
 
   // Direct-tool overrides (e.g. ReportFindings in a /code-review subagent) activate only that tool.
   const withReview = planActiveTools(["codemode", "read", "bash", "edit", "write"], { on: false, removed: [] }, true, {

@@ -11,7 +11,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { closeClaudeProcesses, runClaudeRequest } from "../src/claude-cli.ts";
 import { HOOKS_ENV, loadClaudeSettingsHooks, matchesHookMatcher, runClaudeToolHooks } from "../src/claude-hooks.ts";
 import { autoMemoryPromptSection, captureGitStatusSnapshot, claudeProjectSlug } from "../src/claude-md.ts";
-import { AUTO_MEMORY_ENV, GIT_STATUS_ENV } from "../src/claude-mode.ts";
+import { AUTO_MEMORY_ENV, GIT_STATUS_ENV, LEAN_OUTPUT_ENV, LEAN_OUTPUT_SECTION } from "../src/claude-mode.ts";
 import {
   ADVISOR_ENV,
   ADVISOR_REMOVED,
@@ -401,6 +401,34 @@ test("/advisor and PI_CLAUDE_CODE_ADVISOR say the advisor was removed, and add n
   const options = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
   await emit(fake, "before_agent_start", { systemPromptOptions: options }, own);
   assert.equal("claude_advisor" in options.sections, false);
+});
+
+test("only Claude 5.6 on this provider is told to keep tool output small, unless turned off", async (t) => {
+  withEnv(t, { PI_CLAUDE_CODE_TOOLS: undefined, [GIT_STATUS_ENV]: "0", [LEAN_OUTPUT_ENV]: undefined });
+  const fake = makeFakePi();
+  claudeCodeExtension(fake.pi);
+  const section = async (id: string, provider = PROVIDER_ID) => {
+    const ctx = {
+      cwd: process.cwd(),
+      model: { provider, api: "test", id },
+      sessionManager: { getSessionId: () => `lean-${provider}-${id}`, getBranch: () => [] },
+      hasUI: false,
+      ui: { notify: () => undefined },
+    };
+    t.after(() => {
+      disposeSessionState(ctx as any);
+      clearSessionOptions(ctx as any);
+    });
+    const options = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
+    await emit(fake, "before_agent_start", { systemPromptOptions: options }, ctx);
+    return options.sections.claude_output_size;
+  };
+  assert.equal(await section("claude-opus-5-6"), LEAN_OUTPUT_SECTION);
+  assert.equal(await section("claude-sonnet-5-6"), LEAN_OUTPUT_SECTION);
+  assert.equal(await section("claude-opus-5-5"), undefined);
+  assert.equal(await section("claude-opus-5-6", "example-gateway"), undefined);
+  process.env[LEAN_OUTPUT_ENV] = "0";
+  assert.equal(await section("claude-opus-5-6"), undefined);
 });
 
 // ---------------------------------------------------------------- 4. True context-forking (SessionManager.open verified!)

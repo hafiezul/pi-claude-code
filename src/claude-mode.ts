@@ -69,6 +69,7 @@ import { PROVIDER_ID, resolvedModelId, supportsEffortMessages } from "./model-ca
  * - PI_CLAUDE_CODE_TOOLS=0 turns the whole mode off;
  * - PI_CLAUDE_CODE_CLAUDE_MD=0 skips the extra instruction files;
  * - PI_CLAUDE_CODE_DEFER_TOOLS=0 activates deferred Claude Code tools directly even when codemode/tool_search is active;
+ * - PI_CLAUDE_CODE_LEAN_OUTPUT=0 leaves out the note that keeps tool output small;
  * - PI_CLAUDE_CODE_EFFORT_TOOL=1 adds a change_reasoning tool (off by default).
  * The system prompt setting, PI_CLAUDE_CODE_SYSTEM_PROMPT, is read in claude-cli.ts.
  */
@@ -79,7 +80,25 @@ export const AUTO_MEMORY_ENV = "PI_CLAUDE_CODE_AUTO_MEMORY";
 export const GIT_STATUS_ENV = "PI_CLAUDE_CODE_GIT_STATUS";
 export const DEFER_TOOLS_ENV = "PI_CLAUDE_CODE_DEFER_TOOLS";
 export const EFFORT_TOOL_ENV = "PI_CLAUDE_CODE_EFFORT_TOOL";
+export const LEAN_OUTPUT_ENV = "PI_CLAUDE_CODE_LEAN_OUTPUT";
 export const EFFORT_TOOL_NAME = "change_reasoning";
+
+/**
+ * Claude 5.6 reads more than the models before it, and at times more than the task needs
+ * (https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-opus-5-6#keep-research-focused).
+ * Anthropic's own text for that is meant for work other than coding, so this one also says
+ * what must still be read.
+ */
+export const LEAN_OUTPUT_SECTION = `<tool_output_size>
+Everything a tool prints stays in the conversation and is processed again with every later request, so print what you need and no more:
+- Find the place first (Grep, or grep -n), then print that function or section, not the whole file. Read a whole file only when you need all of it.
+- Filter inside the command or script: the failing tests rather than the full log, the fields you want rather than the whole object.
+- Aim for less than 5,000 tokens per call. Long output is cut in the middle, and what was cut has to be read again, so don't print many files in one script.
+- Don't print again what you have already seen and nothing has changed.
+This is about output, not care: still read all the code that a change or a claim depends on, and widen the search when the first look doesn't settle it.
+</tool_output_size>`;
+
+const readsBroadly = (modelId: string): boolean => /claude-(?:opus|sonnet)-5[-.]6(?!\d)/u.test(modelId);
 
 /** Pi's tools hidden without a 1:1 counterpart (Claude Code lists directories with Bash/Glob). */
 const HIDDEN_PI_TOOLS = ["ls"];
@@ -175,8 +194,13 @@ export function planActiveTools(
             "Glob",
             "Grep",
             ...CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
-            ...(defer ? [] : CLAUDE_CODE_DEFERRED_TOOL_NAMES.filter((name) => name !== "Workflow" || options.workflows)),
-            ...(options.interactive ? CLAUDE_CODE_INTERACTIVE_TOOL_NAMES : []),
+            ...(defer
+              ? []
+              : CLAUDE_CODE_DEFERRED_TOOL_NAMES.filter(
+                  (name) =>
+                    (name !== "Workflow" || options.workflows) &&
+                    (options.interactive || !(CLAUDE_CODE_INTERACTIVE_TOOL_NAMES as readonly string[]).includes(name)),
+                )),
           ]
       : [];
     const forcedDirect = (options.directTools ?? []).filter(isKnownClaudeCodeToolName);
@@ -502,6 +526,9 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     const primaryCwd = activePrimaryCwd(ctx);
     const workflows = getSessionState(ctx).workflowsOn ? await savedWorkflowList(primaryCwd).catch(() => undefined) : undefined;
     if (workflows) options.sections.claude_workflows = workflows;
+    if (ctx.model && readsBroadly(resolvedModelId(ctx.model)) && settingOn(LEAN_OUTPUT_ENV, true)) {
+      options.sections.claude_output_size = LEAN_OUTPUT_SECTION;
+    }
     const sessionOpts = getSessionOptions(ctx);
 
     // Output style (/output-style)

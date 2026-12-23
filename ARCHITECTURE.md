@@ -242,7 +242,7 @@ stray call to one of these tools there is blocked.
   re-registers each with Claude Code's captured description and schema
   (`$schema` removed), so direct calls, codemode `on` and codemode `only`
   script declarations all show Claude Code's text. `setDeferredMode` sets the
-  20 deferred tools' exposure: `deferred` in the `claude_code` namespace while
+  24 deferred tools' exposure: `deferred` in the `claude_code` namespace while
   codemode or `tool_search` is active, `direct` otherwise, `hidden` when the
   mode is off or under `PI_CLAUDE_CODE_TOOLS=core`, with per-tool direct
   overrides (`PI_CLAUDE_CODE_DIRECT_TOOLS`, e.g. `ReportFindings` inside
@@ -430,6 +430,45 @@ When the current tools include them, the provider:
 
 The model's call comes back to Pi exactly like a call to one of Pi's MCP tools,
 and nothing is renamed in the relay.
+
+### Smaller tool output
+
+Opus 5.6 and Sonnet 5.6 can read more than a task needs. Anthropic documents it for
+[Opus 5.6](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-opus-5-6#keep-research-focused).
+On these two, `claude-mode.ts` adds `LEAN_OUTPUT_SECTION` to the shared, cached part of
+the system prompt. Besides printing less, it asks for small calls: codemode cuts long
+output in the middle, and Claude then reads the missing part again. The limits themselves
+stay as they are. Cutting output that Claude asked for only makes it ask again.
+
+Measured with real requests (Opus 5.6, three tasks in this repository: fix four seeded
+bugs, find six in a commit, answer ten questions about the code). Sums of the task
+averages, without → with the note:
+
+| Effort | Runs per task, each | Tokens processed | Output tokens | Cost at API prices |
+| - | - | - | - | - |
+| `high` | 3 | 806k → 537k (-33%) | 12.6k → 11.2k | $1.71 → $1.26 |
+| `xhigh` | 2 | 1,578k → 977k (-38%) | 30.8k → 24.0k | $2.75 → $1.87 |
+| `medium` | 3, with the note only | 395k | 8.0k | $0.98 |
+
+Then two harder tasks at `high`, also with `Agent` and the plan and question tools
+deferred, which takes the system prompt of an interactive session from 35.2k to 22.9k
+characters: find 14 subtle bugs in a commit, and a session of five prompts (fix, feature,
+questions, rename, audit). Averages per run:
+
+| Task | Before (2 runs) | Note (2 runs) | Note and deferred tools (4 runs) |
+| - | - | - | - |
+| Review: tokens processed | 330k | 200k | 176k (-47%) |
+| Review: cost at API prices | $0.77 | $0.55 | $0.47 |
+| Session: tokens processed | 1,519k | 1,499k | 1,241k (-18%) |
+| Session: cost at API prices | $1.39 | $1.33 | $1.15 |
+
+Two other wordings gave no clear gain over this one (4 runs each): asking for fewer,
+batched steps (159k and 1,258k), and a limit of 2,000 tokens per call instead of 5,000
+(166k and 1,130k). Runs of the same variant differ by 20% to 70%, so differences this
+small need many more of them.
+
+Every run solved its task, so none of this can show a small loss of quality. Sessions of
+hundreds of turns, other kinds of work and Sonnet 5.6 were not measured.
 
 ### Session toggles, hooks, instructions & subagents
 
