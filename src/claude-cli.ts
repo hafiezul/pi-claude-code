@@ -1593,7 +1593,7 @@ async function removeProcessFolder(root: string): Promise<void> {
   if (processFolders.size === 0) process.off("exit", removeProcessFolders);
 }
 
-const STREAM_EVENT_PREFIX = '{"type":"stream_event"';
+/** Counts as activity for the stream timeout: Claude Code prints nothing while a response streams. */
 const RELAYED_STREAM_EVENT: NativeOutputEvent = { type: "relayed_stream_event" };
 
 /** Declares Pi's tools to Claude Code without being able to run them. */
@@ -1676,7 +1676,6 @@ class ClaudeProcess {
         "--output-format",
         "stream-json",
         "--verbose",
-        "--include-partial-messages",
         "--tools",
         claudeTools.join(","),
         replacesSystemPrompt(env) ? "--system-prompt-file" : "--append-system-prompt-file",
@@ -1707,17 +1706,10 @@ class ClaudeProcess {
       });
       const queue = new AsyncQueue<NativeOutputEvent>();
       const reader = createInterface({ input: child.stdout!, crlfDelay: Infinity });
-      const turnRelay = relay;
       const readTask = (async () => {
         try {
           for await (const line of reader) {
             if (!line.trim()) continue;
-            // The relay already streamed this event from the response itself. It still
-            // counts as activity for the stream timeout, but isn't worth parsing twice.
-            if (turnRelay.used && line.startsWith(STREAM_EVENT_PREFIX)) {
-              queue.push(RELAYED_STREAM_EVENT);
-              continue;
-            }
             try {
               queue.push(JSON.parse(line) as NativeOutputEvent);
             } catch (error) {
@@ -1830,7 +1822,10 @@ class ClaudeProcess {
     const dates: DateReminders = { history: input.dateReminders ?? [] };
     const reminders: Reminders = { history: input.reminders ?? [] };
     this.relay.beginTurn(
-      deliver,
+      (event) => {
+        if ((event.type as string) !== "ping") this.queue.push(RELAYED_STREAM_EVENT);
+        deliver(event);
+      },
       (body) =>
         rewriteInitialRequest(
           body,
