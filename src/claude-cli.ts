@@ -1942,10 +1942,9 @@ function imagesNearLimits(frames: NativeFrame[]): boolean {
 }
 
 /**
- * Which system prompt Claude gets: `claude` (default when Claude Code tools are on)
- * keeps Claude Code's own and adds Pi's after it; `pi` replaces Claude Code's with
- * Pi's. When `PI_CLAUDE_CODE_TOOLS=0` and this variable is unset, Pi's prompt is used
- * so Claude Code's orphaned prompt isn't sent alongside Pi's tools.
+ * Which system prompt Claude gets: `pi` replaces Claude Code's with Pi's (the default);
+ * `claude` keeps Claude Code's own and adds Pi's after it (the default with
+ * `PI_CLAUDE_CODE_TOOLS=full` or `core`).
  */
 export const SYSTEM_PROMPT_ENV = "PI_CLAUDE_CODE_SYSTEM_PROMPT";
 
@@ -1953,7 +1952,8 @@ export const SYSTEM_PROMPT_ENV = "PI_CLAUDE_CODE_SYSTEM_PROMPT";
 export function replacesSystemPrompt(env: Record<string, string | undefined>): boolean {
   const explicit = envValue(env, SYSTEM_PROMPT_ENV)?.trim().toLowerCase();
   if (explicit) return explicit === "pi";
-  return claudeCodeToolsMode(env) === "off";
+  const mode = claudeCodeToolsMode(env);
+  return mode === "lean" || mode === "off";
 }
 
 const PI_RUNS_TOOLS = "Pi runs this tool; Claude Code must not.";

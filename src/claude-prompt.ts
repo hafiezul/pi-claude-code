@@ -146,6 +146,8 @@ export interface CaptureInput {
   env?: Record<string, string | undefined>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Claude Code's tools to declare; all of them when left out. */
+  tools?: readonly ClaudeCodeToolName[];
 }
 
 /** What the recorder answers a request with, as the model's whole answer. */
@@ -261,7 +263,7 @@ async function runRecorder<T>(input: RecorderInput & { maxTurns: number; parse?:
       ...(input.model ? ["--model", input.model] : []),
       ...(input.effort ? ["--effort", input.effort] : []),
       "--tools",
-      CLAUDE_CODE_TOOL_NAMES.join(","),
+      (input.tools ?? CLAUDE_CODE_TOOL_NAMES).join(","),
       ...extraArgs,
       "--settings",
       settingsPath,
@@ -427,7 +429,7 @@ function toolTextSettings(env: Record<string, string | undefined>): Array<[strin
  * date: those only appear in Claude Code's prompt, never in its tool definitions.
  */
 async function toolsCacheFile(
-  input: { model: string; cwd?: string; cacheDir?: string; signal?: AbortSignal },
+  input: { model: string; cwd?: string; cacheDir?: string; signal?: AbortSignal; tools?: readonly ClaudeCodeToolName[] },
   env: Record<string, string | undefined>,
 ): Promise<{ dir: string; name: string } | undefined> {
   if (!promptCacheEnabled(env)) return undefined;
@@ -443,7 +445,7 @@ async function toolsCacheFile(
       input.model,
       process.platform,
       env.SHELL ?? "",
-      CLAUDE_CODE_TOOL_NAMES,
+      input.tools ?? CLAUDE_CODE_TOOL_NAMES,
       toolTextSettings(env),
       claudeConfigDir(env),
       offeredWorkflows(input.cwd ?? process.cwd()),
@@ -517,6 +519,29 @@ async function writeCachedTools(dir: string, name: string, tools: CapturedClaude
 
 const memoryToolsCache = new Map<string, { tools: CapturedClaudeCodeTools; mtimeMs: number }>();
 
+const SEARCH_TOOLS: readonly ClaudeCodeToolName[] = ["Glob", "Grep"];
+const TOOLS_WITHOUT_SEARCH = CLAUDE_CODE_TOOL_NAMES.filter((name) => !SEARCH_TOOLS.includes(name));
+/** About shell functions that only Claude Code's own Bash has; Pi runs the user's `find`, `grep` and `rg`. */
+const BUILT_IN_SEARCH_NOTE = /^- `find`, `grep` and the built-in `rg` .*\n/mu;
+
+/**
+ * The definitions for the lean profile. Claude Code words Bash by the other tools: with `Glob`
+ * and `Grep` declared it says not to search with `find` and `grep`. Those two aren't sent at
+ * first here, so everything else comes from a capture without them.
+ */
+async function leanClaudeCodeTools(input: Parameters<typeof claudeCodeTools>[0]): Promise<CapturedClaudeCodeTools> {
+  const [tools, all] = await Promise.all([
+    claudeCodeTools({ ...input, lean: false, tools: TOOLS_WITHOUT_SEARCH }),
+    claudeCodeTools({ ...input, lean: false }),
+  ]);
+  return {
+    ...tools,
+    Bash: { ...tools.Bash, description: tools.Bash.description.replace(BUILT_IN_SEARCH_NOTE, "") },
+    ...(all.Glob ? { Glob: all.Glob } : {}),
+    ...(all.Grep ? { Grep: all.Grep } : {}),
+  };
+}
+
 /**
  * Claude Code's tool definitions for a model, from the in-memory cache, on-disk cache,
  * or else from a capture, so new sessions and in-process subagents need no extra Claude
@@ -527,8 +552,11 @@ export async function claudeCodeTools(
     model: string;
     /** Override the cache directory (for tests). */
     cacheDir?: string;
+    /** For the lean profile, which sends neither `Glob` nor `Grep` at first. */
+    lean?: boolean;
   },
 ): Promise<CapturedClaudeCodeTools> {
+  if (input.lean) return leanClaudeCodeTools(input);
   const target = await toolsCacheFile(input, { ...process.env, ...input.env });
   const cachePath = target ? join(target.dir, target.name) : undefined;
   if (cachePath) {

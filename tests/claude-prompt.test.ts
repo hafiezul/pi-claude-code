@@ -141,6 +141,35 @@ test("captures the prompt from a local Claude Code run without sending it anywhe
   assert.deepEqual(run.args.slice(0, 5), ["-p", "--model", "claude-haiku-5-5", "--tools", CLAUDE_CODE_TOOL_NAMES.join(",")]);
 });
 
+test("the lean profile takes Bash's text from a capture without Glob and Grep", async (t) => {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-lean-capture-")));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const executable = join(cwd, "claude.mjs");
+  // Words Bash by the declared tools, as Claude Code 2.1.358 does.
+  await writeFile(
+    executable,
+    [
+      "#!/usr/bin/env node",
+      'import { readFileSync } from "node:fs";',
+      'const args = process.argv.slice(2), after = (name) => args[args.indexOf(name) + 1];',
+      'if (args[0] === "auth") { console.log(JSON.stringify({ loggedIn: true })); process.exit(0); }',
+      'const names = after("--tools").split(","), search = names.includes("Grep");',
+      'const bash = search ? "Runs.\\n- Avoid grep." : "Runs.\\n- `find`, `grep` and the built-in `rg` each skip folders.\\n- More.";',
+      'const tools = names.map((name) => ({ name, description: name === "Bash" ? bash : "CC " + name + (search ? "" : " alone"), input_schema: { type: "object" } }));',
+      'const system = [{ type: "text", text: "You are Claude Code. " + readFileSync(after("--append-system-prompt-file"), "utf8") }];',
+      'await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", { method: "POST", body: JSON.stringify({ system, tools, messages: [] }) });',
+    ].join("\n"),
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+  const input = { model: "claude-opus-5-6", cwd, env: { PI_CLAUDE_CODE_COMMAND: executable }, cacheDir: join(cwd, "cache") };
+  const [lean, full] = await Promise.all([claudeCodeTools({ ...input, lean: true }), claudeCodeTools(input)]);
+  assert.equal(lean.Bash.description, "Runs.\n- More.", "without the line about shell functions Pi doesn't have");
+  assert.equal(lean.Read.description, "CC Read alone");
+  assert.equal(lean.Grep?.description, "CC Grep", "still there for tool_search");
+  assert.equal(full.Bash.description, "Runs.\n- Avoid grep.");
+});
+
 test("caches captured tool definitions for every folder and invalidates on binary change, opt-out, age or corruption", async (t) => {
   const fake = await fakeClaude(t, "capture");
   const cacheDir = join(fake.cwd, "cache");

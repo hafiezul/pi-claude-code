@@ -395,7 +395,18 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
   await commands.get("code-review").handler("low", ctx);
   assert.equal(reviews.length, 1);
   assert.equal(posted.at(-1)?.message.display, true);
-  fakePiInstance.pi.getActiveTools = () => ["Read", "Skill"];
+  posted.length = 0;
+  reviews.length = 0;
+
+  // Where it is only deferred, as by default, it is loaded for the review's turn.
+  let active = ["Read"];
+  fakePiInstance.pi.getActiveTools = () => active;
+  (fakePiInstance.pi as any).setActiveTools = (names: string[]) => (active = names);
+  (fakePiInstance.pi as any).getAllTools = () => [{ name: "Skill", exposure: "deferred" }];
+  await commands.get("code-review").handler("low", ctx);
+  assert.deepEqual(active, ["Read", "Skill"]);
+  assert.equal(reviews.length, 0, "the Skill tool runs it");
+  takeCommandTurn("typed-commands", [user("<command-name>/code-review</command-name>\n<command-args>low</command-args>")] as never);
   posted.length = 0;
 
   // Off the provider's own turn path the review is posted as a notice. (In the extension, other

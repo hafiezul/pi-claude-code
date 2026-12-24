@@ -6,6 +6,7 @@ import type { CapturedClaudeCodeTools } from "./claude-prompt.ts";
 import {
   CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS,
   CLAUDE_CODE_DEFERRED_TOOL_NAMES,
+  LEAN_DEFERRED_SECTION,
   CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
   CLAUDE_CODE_INTERACTIVE_TOOL_NAMES,
   CLAUDE_CODE_TOOL_NAMES,
@@ -47,7 +48,7 @@ const ADVISOR_REMOVED =
  * mid-conversation keep the prompt cache (stream.ts).
  *
  * Settings (environment variables):
- * - PI_CLAUDE_CODE_TOOLS=0 turns the whole mode off;
+ * - PI_CLAUDE_CODE_TOOLS=full sends Glob, Grep, Skill and Claude Code's own prompt too; =0 turns the whole mode off;
  * - PI_CLAUDE_CODE_CLAUDE_MD=0 skips the extra instruction files;
  * - PI_CLAUDE_CODE_DEFER_TOOLS=0 activates deferred Claude Code tools directly even when codemode/tool_search is active;
  * - PI_CLAUDE_CODE_LEAN_OUTPUT=0 leaves out the note that keeps tool output small;
@@ -74,6 +75,9 @@ Everything a tool prints stays in the conversation and is processed again with e
 - Don't print again what you have already seen and nothing has changed.
 This is about output, not care: still read all the code that a change or a claim depends on, and widen the search when the first look doesn't settle it.
 </tool_output_size>`;
+
+/** The same without `Grep`, which the lean profile doesn't declare. */
+export const LEAN_PROFILE_OUTPUT_SECTION = LEAN_OUTPUT_SECTION.replace("(Grep, or grep -n)", "(rg -n, or grep -n)");
 
 const readsBroadly = (modelId: string): boolean => /claude-(?:opus|sonnet)-5[-.]6(?!\d)/u.test(modelId);
 
@@ -110,12 +114,14 @@ export interface PlanActiveToolsOptions {
    */
   deferTools?: boolean;
   /**
-   * Tool profile: `full` (default) exposes all usable Claude Code tools (with
+   * Tool profile: `lean` exposes `Read`, `Edit`, `Write` and `Bash` and defers
+   * all others when codemode/tool_search is active; `full` (default here)
+   * exposes all usable Claude Code tools (with
    * infrequent tools deferred when codemode/tool_search is active); `core`
    * exposes only the Core 6 (`Read`, `Edit`, `Write`, `Bash`, `Glob`, `Grep`)
    * plus `Skill`.
    */
-  profile?: "full" | "core";
+  profile?: "lean" | "full" | "core";
   /**
    * Explicit Claude Code tool allowlist for a subagent spawned with a `tools:`
    * frontmatter list (e.g. `["Glob", "Grep", "Read"]`).
@@ -179,9 +185,7 @@ export function planActiveTools(
       ? coreOnly
         ? ["Glob", "Grep", ...CLAUDE_CODE_CORE_PROFILE_EXTRA_TOOLS]
         : [
-            "Glob",
-            "Grep",
-            ...CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
+            ...(options.profile === "lean" && defer ? [] : ["Glob", "Grep", ...CLAUDE_CODE_DIRECT_EXTRA_TOOLS]),
             ...(autoActivateToolSearch ? ["tool_search"] : []),
             ...(defer
               ? []
@@ -292,10 +296,11 @@ function codemodeHidesTools(pi: ExtensionAPI, active: string[]): boolean {
 export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent?: boolean } = {}): void {
   const toolsMode = claudeCodeToolsMode(process.env, MODE_ENV);
   const modeEnabled = toolsMode !== "off";
-  const profile: "full" | "core" = toolsMode === "core" ? "core" : "full";
+  const profile = toolsMode === "off" ? "full" : toolsMode;
+  const lean = profile === "lean";
   // Registered even with the mode off: a session that used them must still be able
   // to switch back to Pi's tools, which needs the names to be known tools.
-  const registrar = registerClaudeCodeTools(pi, { bindGlobal: !modeOptions.subagent });
+  const registrar = registerClaudeCodeTools(pi, { bindGlobal: !modeOptions.subagent, lean });
 
   const state: ModeState = { on: false, removed: [] };
   let loadedFolders = new Set<string>();
@@ -316,7 +321,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
     wantedDefinitions = id;
     let captured = definitions.get(id);
     if (!captured) {
-      captured = claudeCodeTools({ model: id, cwd });
+      captured = claudeCodeTools({ model: id, cwd, lean });
       definitions.set(id, captured);
       // A failed attempt is retried on the next turn, for example after `claude auth login`.
       captured.catch(() => {
@@ -367,7 +372,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
       typeof pi.getAllTools === "function" && pi.getAllTools().some((tool) => tool.name === "tool_search");
     const canAutoToolSearch =
       want &&
-      profile === "full" &&
+      profile !== "core" &&
       deferSetting &&
       hasToolSearchRegistered &&
       !active.includes("codemode") &&
@@ -394,7 +399,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
     // parent's prompt cache; execution is blocked in `tool_call` below.
     const interactive = forkSnapshot
       ? want && forkSnapshot.interactive
-      : want && profile === "full" && ctx.hasUI === true && !isSubagent(ctx);
+      : want && profile !== "core" && ctx.hasUI === true && !isSubagent(ctx);
     registrar.setInteractive(interactive);
     if (forkSnapshot?.workflowsOn !== undefined) {
       registrar.setWorkflows(want && forkSnapshot.workflowsOn);
@@ -559,6 +564,11 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
     const session = getSessionState(ctx);
     // Keep Pi's loaded skills available for the Skill tool.
     session.skills = [...options.skills];
+    // Codemode lists the namespace itself.
+    const activeTools = pi.getActiveTools();
+    if (lean && activeTools.includes("tool_search") && !activeTools.includes("codemode")) {
+      options.sections.claude_deferred_tools = LEAN_DEFERRED_SECTION;
+    }
     const subagent = getSubagentConfig(ctx);
     const forkSnapshot = subagent?.fork ? subagent.forkSnapshot : undefined;
     const primaryCwd = activePrimaryCwd(ctx);
@@ -641,7 +651,9 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
     if (workflows) options.sections.claude_workflows = workflows;
     const outputSize =
       ctx.model && readsBroadly(resolvedModelId(ctx.model)) && settingOn(LEAN_OUTPUT_ENV, true)
-        ? LEAN_OUTPUT_SECTION
+        ? lean
+          ? LEAN_PROFILE_OUTPUT_SECTION
+          : LEAN_OUTPUT_SECTION
         : undefined;
     if (outputSize) options.sections.claude_output_size = outputSize;
     if (stylePrompt) options.sections.claude_output_style = stylePrompt;
@@ -657,7 +669,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
         ...(stylePrompt !== undefined ? { outputStyle: stylePrompt } : {}),
         ...(outputSize !== undefined ? { outputSize } : {}),
         ...(options.sections.skills !== undefined ? { skillsSection: options.sections.skills } : {}),
-        interactive: profile === "full" && ctx.hasUI === true,
+        interactive: profile !== "core" && ctx.hasUI === true,
         ...(session.workflowsOn !== undefined ? { workflowsOn: session.workflowsOn } : {}),
         declaredTools: [...pi.getActiveTools()],
       };
