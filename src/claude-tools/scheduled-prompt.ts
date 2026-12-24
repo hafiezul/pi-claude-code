@@ -97,7 +97,7 @@ async function expand(ctx: Partial<ExtensionContext>, prompt: string): Promise<s
   if (name === "code-review") {
     // A cloud review is the user's to start.
     if (/(?:^|\s)ultra(?:\s|$)/iu.test(args ?? "")) return prompt;
-    const pi = getBoundPi();
+    const pi = getBoundPi(ctx);
     if (pi && startReviewTurn(pi, ctx, args ?? "")) return undefined;
   }
   return captureClaudeCodeCommand({ ...commandCaptureInput({ model: ctx.model, cwd: activePrimaryCwd(ctx) }), name, ...(args ? { args } : {}) });
@@ -113,5 +113,5 @@ export async function deliverScheduledPrompt(ctx: Partial<ExtensionContext>, cus
     const detail = error instanceof Error ? error.message : String(error);
     content = `${prompt}\n\n[${detail.slice(0, 600)}]`;
   }
-  if (content !== undefined) emitBackgroundMessage(customType, `${content}${note}`);
+  if (content !== undefined) emitBackgroundMessage(customType, `${content}${note}`, { ctx });
 }

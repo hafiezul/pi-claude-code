@@ -1,7 +1,7 @@
 import { writeSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getBoundPi, getSessionState, onBackgroundEvent, type BgTask, type ClaudeSessionState } from "./state.ts";
-import { isForegroundSubagent, isSubagent } from "./subagent-env.ts";
+import { isForegroundSubagent, isSubagent, SUBAGENT_INBOX_ENV } from "./subagent-env.ts";
 import { remindOfStructuredOutput } from "./structured-output.ts";
 import { deliverInbox } from "./subagent-inbox.ts";
 
@@ -35,10 +35,10 @@ function describe(task: BgTask): string {
 }
 
 /** Running work that holds this run open. */
-function heldBy(state: ClaudeSessionState): BgTask[] {
+function heldBy(state: ClaudeSessionState, ctx?: Partial<ExtensionContext>): BgTask[] {
   const running = [...state.bgTasks.values()].filter((task) => task.status === "running" || task.noticeDue);
   // A subagent its parent waits for ends with its answer, and its commands with it.
-  return isForegroundSubagent() ? running.filter((task) => task.type === "agent" || task.type === "workflow") : running;
+  return isForegroundSubagent(ctx) ? running.filter((task) => task.type === "agent" || task.type === "workflow") : running;
 }
 
 export type WaitOutcome = "event" | "done" | "ceiling";
@@ -54,7 +54,8 @@ export async function waitForBackgroundWork(
   options: { ceilingMs?: number; onWaiting?: (tasks: BgTask[]) => void } = {},
 ): Promise<WaitOutcome> {
   const state = getSessionState(ctx);
-  const nested = isSubagent();
+  const nested = isSubagent(ctx);
+  const pollInbox = nested && !state.subagent && Boolean(process.env[SUBAGENT_INBOX_ENV]);
   const ceiling = options.ceilingMs ?? printWaitCeilingMs();
   const startedAt = Date.now();
   let noticed = false;
@@ -63,16 +64,18 @@ export async function waitForBackgroundWork(
     return await new Promise<WaitOutcome>((resolve) => {
       // The timer also keeps the process alive: scheduled wakeups don't.
       const timer = setInterval(() => check(), POLL_MS);
-      const unsubscribe = onBackgroundEvent(() => end("event"));
+      const unsubscribeSession = onBackgroundEvent(() => end("event"), ctx);
+      const unsubscribeDefault = state.subagent ? undefined : onBackgroundEvent(() => end("event"));
       const end = (outcome: WaitOutcome) => {
         clearInterval(timer);
-        unsubscribe();
+        unsubscribeSession();
+        unsubscribeDefault?.();
         resolve(outcome);
       };
       const check = () => {
-        // A message for this subagent wakes it, through the event above.
-        if (nested && deliverInbox()) return;
-        const tasks = heldBy(state);
+        // Subprocess fallback: a message left in the inbox file wakes it via the event above.
+        if (pollInbox && deliverInbox()) return;
+        const tasks = heldBy(state, ctx);
         const wakeup = !!state.wakeup;
         if (!tasks.length && !wakeup) return end("done");
         const waited = Date.now() - startedAt;
@@ -124,27 +127,29 @@ export function registerBackgroundWait(pi: ExtensionAPI, modeOn: () => boolean):
     // A result that arrived while Claude was still answering already starts the next turn.
     if (event.context.pendingMessages.length) return undefined;
     const state = getSessionState(ctx);
-    const held = heldBy(state);
+    const held = heldBy(state, ctx);
     if (!held.length && !state.wakeup) {
-      remindOfStructuredOutput();
+      remindOfStructuredOutput(ctx);
       return undefined;
     }
     // As Claude Code: a background subagent waits for its own subagents before it reports, but
     // reports at once when only its commands and watches run on, and again if they wake it.
-    if (isSubagent() && !held.some((task) => task.type === "agent" || task.type === "workflow")) {
-      getBoundPi()?.appendEntry(SUBAGENT_INTERIM_ENTRY, {});
+    const nested = isSubagent(ctx);
+    if (nested && !held.some((task) => task.type === "agent" || task.type === "workflow")) {
+      if (state.subagent?.onInterim) state.subagent.onInterim();
+      else getBoundPi(ctx)?.appendEntry(SUBAGENT_INTERIM_ENTRY, {});
     }
     const outcome = await waitForBackgroundWork(ctx, {
       onWaiting: (tasks) => {
-        if (isSubagent() || !process.stderr.isTTY || (ctx.mode === "json" && process.stdout.isTTY)) return;
+        if (nested || !process.stderr.isTTY || (ctx.mode === "json" && process.stdout.isTTY)) return;
         const names = [...tasks.map(describe), ...(state.wakeup ? ["a scheduled wakeup"] : [])];
         process.stderr.write(`Waiting for background work to finish: ${names.join(", ")}\n`);
       },
     });
     state.wokenByEvent = outcome === "event";
-    if (outcome === "done") remindOfStructuredOutput();
+    if (outcome === "done") remindOfStructuredOutput(ctx);
     if (outcome !== "ceiling") return undefined;
-    const left = heldBy(state);
+    const left = heldBy(state, ctx);
     process.stderr.write(
       `Background tasks still running ${Math.round(printWaitCeilingMs() / 1000)}s after the last turn (${left.map(describe).join(", ")}); stopping them. ` +
         `Set ${PRINT_WAIT_CEILING_ENV}=0 to wait indefinitely.\n`,

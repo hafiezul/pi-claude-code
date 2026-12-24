@@ -13,7 +13,7 @@ import { usesApiKeyLogin } from "./cache-retention.ts";
 import { claudeConfigDir } from "./claude-md.ts";
 import { captureClaudeCodeRequest } from "./claude-prompt.ts";
 import { claudeSettingsFiles, readClaudeSettings, saveClaudeSettings } from "./claude-settings.ts";
-import { activePrimaryCwd, DEFAULT_SESSION_KEY, sessionKey as currentSessionKey } from "./claude-tools/state.ts";
+import { activePrimaryCwd, DEFAULT_SESSION_KEY, getSubagentConfig, sessionKey as currentSessionKey } from "./claude-tools/state.ts";
 import { claudeCodeEnv, envFlagEnabled } from "./env.ts";
 import { PROVIDER_ID, resolvedModelId, supportsFastMode } from "./model-catalog.ts";
 import { answer, contentText } from "./shared.ts";
@@ -138,8 +138,10 @@ export function updateSessionOptions(
 /** Hydrate persisted options from the active session branch (on session_start / session_tree). */
 export function hydrateSessionOptions(ctx: Partial<ExtensionContext>): ClaudeSessionOptions {
   const key = sessionKey(ctx);
-  activeSessionKey = key;
+  const subagent = getSubagentConfig(ctx);
+  if (!subagent) activeSessionKey = key;
   const base = defaultOptions(ctx.cwd);
+  if (subagent?.outputStyle) base.outputStyle = subagent.outputStyle;
   try {
     const branch = ctx.sessionManager?.getBranch?.();
     if (Array.isArray(branch)) {
@@ -148,9 +150,11 @@ export function hydrateSessionOptions(ctx: Partial<ExtensionContext>): ClaudeSes
         if (entry?.type === "custom" && entry.customType === SESSION_OPTIONS_ENTRY_TYPE && entry.data) {
           const hydrated: ClaudeSessionOptions = {
             fastMode: typeof entry.data.fastMode === "boolean" ? entry.data.fastMode : base.fastMode,
-            outputStyle: typeof entry.data.outputStyle === "string" && entry.data.outputStyle.trim()
-              ? entry.data.outputStyle.trim()
-              : base.outputStyle,
+            outputStyle: subagent?.outputStyle
+              ? subagent.outputStyle
+              : typeof entry.data.outputStyle === "string" && entry.data.outputStyle.trim()
+                ? entry.data.outputStyle.trim()
+                : base.outputStyle,
           };
           optionsBySession.set(key, hydrated);
           return hydrated;

@@ -528,7 +528,7 @@ export function startReviewTurn(pi: ExtensionAPI, ctx: Partial<ExtensionContext>
     { customType: CODE_REVIEW_MESSAGE, content: prompt, display: false, details: { args: typed.trim() } },
     ctx.isIdle?.() === false ? { deliverAs: "followUp", triggerTurn: true } : { triggerTurn: true },
   );
-  announceBackgroundEvent();
+  announceBackgroundEvent(ctx);
   return true;
 }
 

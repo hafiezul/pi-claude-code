@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { registerAutoCompact } from "./auto-compact.ts";
 import { registerCachedCompaction } from "./cached-compaction.ts";
 import { isClaudeModel, registerClaudeCodeMode } from "./claude-mode.ts";
@@ -6,28 +6,39 @@ import { registerDebugLog } from "./debug-log.ts";
 import { isKnownClaudeCodeToolName } from "./claude-tools/names.ts";
 import { isSubagent } from "./claude-tools/subagent-env.ts";
 import { claudeCodeEnv } from "./env.ts";
-import { createClaudeCodeProvider, lazyStreamClaudeCode } from "./provider.ts";
+import { createClaudeCodeProvider, getSharedClaudeCodeProvider, lazyStreamClaudeCode } from "./provider.ts";
+
+export interface ClaudeCodeExtensionOptions {
+  /** Skip interactive slash commands, daemons, and global runtime binding for in-process subagents. */
+  subagent?: boolean;
+  /** Skip provider registration when the caller's shared ModelRuntime already registered it. */
+  registerProvider?: boolean;
+}
 
 /**
- * The extension only serves its own `claude-code` provider (the user's Claude Code
- * subscription). It loads behind a thin startup shell and dynamically imports heavy
- * feature modules (transport, tools, commands, workflows, goals, peers, self-check)
- * only when invoked or when a `claude-code` model is active, keeping boot time and
- * idle RAM minimal for non-`claude-code` sessions and `pi -p` subagents.
+ * Build a Claude Code extension factory. In-process subagents pass `{ subagent: true, registerProvider: false }`
+ * to avoid registering interactive slash commands, daemons, or clobbering the parent's provider/global runtime.
  */
-export default function claudeCodeExtension(pi: ExtensionAPI): void {
-  const provider = createClaudeCodeProvider();
-  pi.registerProvider(provider);
-  registerAutoCompact(pi, provider);
+export function createClaudeCodeExtension(options: ClaudeCodeExtensionOptions = {}): ExtensionFactory {
+  return (pi: ExtensionAPI) => registerClaudeCodeExtension(pi, options);
+}
+
+function registerClaudeCodeExtension(pi: ExtensionAPI, options: ClaudeCodeExtensionOptions): void {
+  const subagent = options.subagent ?? isSubagent();
+  if (options.registerProvider !== false) {
+    const provider = subagent ? getSharedClaudeCodeProvider() : createClaudeCodeProvider();
+    pi.registerProvider(provider);
+    if (!subagent) registerAutoCompact(pi, provider);
+  }
   registerDebugLog(pi);
   registerCachedCompaction(pi);
-  registerClaudeCodeMode(pi);
+  registerClaudeCodeMode(pi, { subagent });
 
   const modeOn = (ctx: { model?: Parameters<typeof isClaudeModel>[0] }) =>
     isClaudeModel(ctx.model) && pi.getActiveTools().some(isKnownClaudeCodeToolName);
 
-  // Skip interactive slash commands and cross-session daemons inside `pi -p` subagents.
-  if (!isSubagent()) {
+  // Skip interactive slash commands and cross-session daemons inside subagents.
+  if (!subagent) {
     const commandHandlers = new Map<string, (args: string, ctx: Parameters<Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]>[1]) => Promise<void> | void>();
     const capturingPi: ExtensionAPI = new Proxy(pi, {
       get(target, prop, receiver) {
@@ -110,32 +121,43 @@ export default function claudeCodeExtension(pi: ExtensionAPI): void {
     };
     pi.on("session_start", (_event, ctx) => maybeWire(ctx));
     pi.on("model_select", (_event, ctx) => maybeWire(ctx));
-  }
 
-  pi.registerCommand("claude-code-status", {
-    description: "Check that Claude Code and this extension are set up and working",
-    handler: async (_args, ctx) => {
-      try {
-        const { formatSelfCheck, runSelfCheck } = await import("./self-check.ts");
-        const checks = await runSelfCheck({
-          env: claudeCodeEnv(),
-          cwd: ctx.cwd,
-          model: ctx.model,
-          activeTools: pi.getActiveTools(),
-          signal: ctx.signal,
-        });
-        const { text, level } = formatSelfCheck(checks);
-        ctx.ui.notify(text, level);
-      } catch (error) {
-        if (ctx.signal?.aborted) {
-          ctx.ui.notify("pi-claude-code self-check: cancelled", "info");
-          return;
+    pi.registerCommand("claude-code-status", {
+      description: "Check that Claude Code and this extension are set up and working",
+      handler: async (_args, ctx) => {
+        try {
+          const { formatSelfCheck, runSelfCheck } = await import("./self-check.ts");
+          const checks = await runSelfCheck({
+            env: claudeCodeEnv(),
+            cwd: ctx.cwd,
+            model: ctx.model,
+            activeTools: pi.getActiveTools(),
+            signal: ctx.signal,
+          });
+          const { text, level } = formatSelfCheck(checks);
+          ctx.ui.notify(text, level);
+        } catch (error) {
+          if (ctx.signal?.aborted) {
+            ctx.ui.notify("pi-claude-code self-check: cancelled", "info");
+            return;
+          }
+          const detail = error instanceof Error ? error.message : String(error);
+          ctx.ui.notify(`pi-claude-code self-check: couldn't finish: ${detail}`, "error");
         }
-        const detail = error instanceof Error ? error.message : String(error);
-        ctx.ui.notify(`pi-claude-code self-check: couldn't finish: ${detail}`, "error");
-      }
-    },
-  });
+      },
+    });
+  }
 }
 
-export { createClaudeCodeProvider, lazyStreamClaudeCode as streamClaudeCode };
+/**
+ * The extension only serves its own `claude-code` provider (the user's Claude Code
+ * subscription). It loads behind a thin startup shell and dynamically imports heavy
+ * feature modules (transport, tools, commands, workflows, goals, peers, self-check)
+ * only when invoked or when a `claude-code` model is active, keeping boot time and
+ * idle RAM minimal for non-`claude-code` sessions and subagents.
+ */
+export default function claudeCodeExtension(pi: ExtensionAPI): void {
+  registerClaudeCodeExtension(pi, {});
+}
+
+export { createClaudeCodeProvider, getSharedClaudeCodeProvider, lazyStreamClaudeCode as streamClaudeCode };

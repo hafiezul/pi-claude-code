@@ -515,9 +515,12 @@ async function writeCachedTools(dir: string, name: string, tools: CapturedClaude
   }
 }
 
+const memoryToolsCache = new Map<string, { tools: CapturedClaudeCodeTools; mtimeMs: number }>();
+
 /**
- * Claude Code's tool definitions for a model, from the on-disk cache or else from a capture,
- * so new sessions and subagents, also in new folders, need no extra Claude Code run.
+ * Claude Code's tool definitions for a model, from the in-memory cache, on-disk cache,
+ * or else from a capture, so new sessions and in-process subagents need no extra Claude
+ * Code run or repeated disk JSON parsing.
  */
 export async function claudeCodeTools(
   input: CaptureInput & {
@@ -527,9 +530,24 @@ export async function claudeCodeTools(
   },
 ): Promise<CapturedClaudeCodeTools> {
   const target = await toolsCacheFile(input, { ...process.env, ...input.env });
-  const cached = target && (await readCachedTools(join(target.dir, target.name)));
-  if (cached) return cached;
+  const cachePath = target ? join(target.dir, target.name) : undefined;
+  if (cachePath) {
+    const fileInfo = await stat(cachePath).catch(() => undefined);
+    if (fileInfo && Date.now() - fileInfo.mtimeMs <= TOOLS_MAX_AGE_MS) {
+      const inMem = memoryToolsCache.get(cachePath);
+      if (inMem && inMem.mtimeMs === fileInfo.mtimeMs) return inMem.tools;
+      const cached = await readCachedTools(cachePath);
+      if (cached) {
+        memoryToolsCache.set(cachePath, { tools: cached, mtimeMs: fileInfo.mtimeMs });
+        return cached;
+      }
+    }
+  }
   const { tools } = await captureClaudeCodePrompt(input);
-  if (target) await writeCachedTools(target.dir, target.name, tools);
+  if (target && cachePath) {
+    await writeCachedTools(target.dir, target.name, tools);
+    const fileInfo = await stat(cachePath).catch(() => undefined);
+    if (fileInfo) memoryToolsCache.set(cachePath, { tools, mtimeMs: fileInfo.mtimeMs });
+  }
   return tools;
 }

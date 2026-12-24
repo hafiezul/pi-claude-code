@@ -17,7 +17,8 @@ import {
 } from "@earendil-works/pi-ai";
 import { describeUsageCreditsRejection } from "./billing.ts";
 import { hasCapturedDefinition, isClaudeCodeTool } from "./claude-tools/names.ts";
-import { resolveCacheRetention } from "./cache-retention.ts";
+import { getSessionCwd, getSubagentConfig } from "./claude-tools/state.ts";
+import { MAIN_CACHE_TTL_ENV, resolveCacheRetention } from "./cache-retention.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
 import { takeCommandTurn } from "./command-reply.ts";
 import { settingOn } from "./env.ts";
@@ -478,11 +479,17 @@ export function streamClaudeCode(
         ...(fastMode ? [FAST_MODE_BETA] : []),
       ];
       const translator = new EventTranslator(model, output, stream, preparedTools.piNames);
+      const subagentConfig = options?.sessionId ? getSubagentConfig(options.sessionId) : undefined;
+      const sessionCwd = getSessionCwd(options?.sessionId) ?? process.cwd();
+      const requestEnv =
+        subagentConfig && !options?.env?.[MAIN_CACHE_TTL_ENV]
+          ? { ...options?.env, [MAIN_CACHE_TTL_ENV]: subagentConfig.cacheTtl }
+          : options?.env;
 
       stream.push({ type: "start", partial: output });
       const response = await runClaudeRequest({
         model: modelRoute(model),
-        cwd: process.cwd(),
+        cwd: sessionCwd,
         frames,
         systemPrompt: systemPrompt.text,
         sessionPrompt: systemPrompt.sessionPart,
@@ -492,7 +499,7 @@ export function streamClaudeCode(
         claudeToolDefinitions,
         signal: options?.signal,
         timeoutMs: options?.timeoutMs,
-        env: options?.env,
+        env: requestEnv,
         initialSystemMessages,
         dateReminders: getDateReminders(transcript.messages),
         reminders: getReminders(transcript.messages),
@@ -502,6 +509,7 @@ export function streamClaudeCode(
         fastMode,
         keepThinking,
         cacheRetention,
+        ...(subagentConfig ? { subagent: true } : {}),
         // A warm process continues the session's conversation. Without caching, or for a
         // request that must not continue it (Pi's cache warming replays the last request
         // with `maxTokens: 1`), use a one-shot process and leave the warm one alone.

@@ -7,9 +7,10 @@ import { Worker } from "node:worker_threads";
 import { defineTool, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { commandMessage, parseSkillLaunch, untilRunEnds, withLoader } from "../claude-commands.ts";
-import { claudeConfigDir } from "../claude-md.ts";
+import { captureGitStatusSnapshot, claudeConfigDir } from "../claude-md.ts";
+import { GIT_STATUS_ENV } from "../claude-mode.ts";
 import { captureClaudeCodeRequest } from "../claude-prompt.ts";
-import { envFlagEnabled } from "../env.ts";
+import { envFlagEnabled, settingOn } from "../env.ts";
 import { workflowSettings } from "../claude-settings.ts";
 import {
   cleanupUnchangedAgentWorktree,
@@ -29,6 +30,7 @@ import {
 import { resolveToolPath } from "./core.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { activePrimaryCwd, emitTaskNotification, ensureTaskDir, ensureTaskOutputPath, generateTaskId, getSessionState } from "./state.ts";
+import { subagentDepth } from "./subagent-env.ts";
 import {
   parseWorkflowScript,
   WORKFLOW_PRELUDE,
@@ -435,6 +437,10 @@ function startEngine(engine: Engine, signal: AbortSignal): { outcome: Promise<Ou
   const slots = new Slots(workflowConcurrency());
   /** Agents that share a prompt prefix: the first one's answer means the others can read its cache. */
   const prefixes = new Map<string, Promise<void>>();
+  /** One frozen gitStatus snapshot shared across all non-worktree siblings in this workflow run. */
+  const sharedGitStatus: Promise<string | undefined> = settingOn(GIT_STATUS_ENV, true)
+    ? captureGitStatusSnapshot(cwd).catch(() => undefined)
+    : Promise.resolve(undefined);
   let reuse = saved !== undefined;
   let spent = turnOutputTokens(ctx);
   const definitions = new Map<string, Promise<AgentDefinition>>();
@@ -533,7 +539,10 @@ function startEngine(engine: Engine, signal: AbortSignal): { outcome: Promise<Ou
         stallMs,
         prompt,
         ...(ctx.mode ? { mode: ctx.mode } : {}),
+        parentDepth: subagentDepth(ctx),
+        ...(sameModel && ctx.model ? { modelObject: ctx.model } : {}),
         cwd: worktree?.path ?? cwd,
+        ...(worktree ? {} : { gitStatusSnapshot: sharedGitStatus }),
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
         systemPrompt,
@@ -868,7 +877,7 @@ export const claudeWorkflowTool = defineTool({
           toolUses: totals.toolUses,
           durationMs: Date.now() - startedAt,
         },
-      });
+      }, { ctx });
     });
 
     return { content: [{ type: "text", text: launchText(run, folder) }], details: { taskId, runId: id, scriptPath, outputFile } };

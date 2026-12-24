@@ -62,6 +62,12 @@ export interface RunClaudeInput {
   manifest: ToolManifestEntry[];
   extraBody: Record<string, unknown>;
   /**
+   * True when this request belongs to an in-process subagent session. Subagents use a
+   * dedicated warm worker pool so concurrent subagents keep their own warm workers
+   * across tool rounds without evicting the parent session's warm worker.
+   */
+  subagent?: boolean;
+  /**
    * Claude Code's own tools (such as Read and Bash) whose definitions Claude Code
    * sends itself. The launch settings stop Claude Code from running them, so the
    * model's calls come back to Pi like any other tool call.
@@ -1903,6 +1909,7 @@ export function rewriteInitialRequest(
 
 const CLAUDE_PROCESS_MAX_IDLE_MS = 10 * 60 * 1_000;
 const MAX_CACHED_CLAUDE_PROCESSES = 2;
+const MAX_CACHED_SUBAGENT_PROCESSES = 16;
 
 interface ClaudeLaunchPlan {
   env: Record<string, string>;
@@ -2448,10 +2455,18 @@ interface AcquiredProcess {
   retained: boolean;
   continuation: boolean;
   sessionId?: string;
+  subagent?: boolean;
 }
 
 const processCache = new Map<string, ClaudeProcess>();
+const subagentProcessCache = new Map<string, ClaudeProcess>();
 let managerTail: Promise<void> = Promise.resolve();
+
+function poolFor(subagent?: boolean): { cache: Map<string, ClaudeProcess>; limit: number } {
+  return subagent
+    ? { cache: subagentProcessCache, limit: MAX_CACHED_SUBAGENT_PROCESSES }
+    : { cache: processCache, limit: MAX_CACHED_CLAUDE_PROCESSES };
+}
 
 async function withManagerLock<T>(operation: () => Promise<T> | T): Promise<T> {
   const previous = managerTail;
@@ -2474,16 +2489,17 @@ function closeInBackground(worker: ClaudeProcess): void {
   void closed.finally(() => closing.delete(closed));
 }
 
-function armExpiry(sessionId: string, worker: ClaudeProcess): void {
+function armExpiry(sessionId: string, worker: ClaudeProcess, subagent?: boolean): void {
   worker.armExpiryTimer(() => {
-    void expireProcess(sessionId, worker);
+    void expireProcess(sessionId, worker, subagent);
   });
 }
 
-async function expireProcess(sessionId: string, worker: ClaudeProcess): Promise<void> {
+async function expireProcess(sessionId: string, worker: ClaudeProcess, subagent?: boolean): Promise<void> {
+  const { cache } = poolFor(subagent);
   const expired = await withManagerLock(() => {
-    if (processCache.get(sessionId) !== worker || worker.busy) return false;
-    processCache.delete(sessionId);
+    if (cache.get(sessionId) !== worker || worker.busy) return false;
+    cache.delete(sessionId);
     return true;
   });
   if (expired) await worker.close();
@@ -2491,10 +2507,11 @@ async function expireProcess(sessionId: string, worker: ClaudeProcess): Promise<
 
 /** Drop a worker from the warm cache (if it is still there) and close it. */
 async function discardProcess(acquired: AcquiredProcess): Promise<void> {
-  const { sessionId, worker } = acquired;
-  if (sessionId && processCache.get(sessionId) === worker) {
+  const { sessionId, worker, subagent } = acquired;
+  const { cache } = poolFor(subagent);
+  if (sessionId && cache.get(sessionId) === worker) {
     await withManagerLock(() => {
-      if (processCache.get(sessionId) === worker) processCache.delete(sessionId);
+      if (cache.get(sessionId) === worker) cache.delete(sessionId);
     });
   }
   await worker.close();
@@ -2503,7 +2520,9 @@ async function discardProcess(acquired: AcquiredProcess): Promise<void> {
 async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Promise<AcquiredProcess> {
   return withManagerLock(async () => {
     const sessionId = input.sessionId;
-    const cached = sessionId ? processCache.get(sessionId) : undefined;
+    const subagent = input.subagent === true;
+    const { cache, limit } = poolFor(subagent);
+    const cached = sessionId ? cache.get(sessionId) : undefined;
     if (cached && !cached.busy) {
       cached.clearExpiryTimer();
       if (
@@ -2513,9 +2532,9 @@ async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Pr
         cached.canContinue(input)
       ) {
         cached.busy = true;
-        return { worker: cached, retained: true, continuation: true, sessionId };
+        return { worker: cached, retained: true, continuation: true, sessionId, subagent };
       }
-      processCache.delete(sessionId!);
+      cache.delete(sessionId!);
       closeInBackground(cached);
     }
 
@@ -2523,21 +2542,21 @@ async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Pr
     // one-shot process, as does a request without Pi's stable session ID.
     const retain = !!sessionId && !cached?.busy;
     if (retain) {
-      while (processCache.size >= MAX_CACHED_CLAUDE_PROCESSES) {
-        const victim = [...processCache.entries()]
+      while (cache.size >= limit) {
+        const victim = [...cache.entries()]
           .filter(([, worker]) => !worker.busy)
           .sort((left, right) => left[1].lastUsed - right[1].lastUsed)[0];
         if (!victim) break;
-        processCache.delete(victim[0]);
+        cache.delete(victim[0]);
         closeInBackground(victim[1]);
       }
     }
 
     const worker = await ClaudeProcess.create(input, plan);
     worker.busy = true;
-    const retained = retain && processCache.size < MAX_CACHED_CLAUDE_PROCESSES;
-    if (retained) processCache.set(sessionId!, worker);
-    return { worker, retained, continuation: false, sessionId };
+    const retained = retain && cache.size < limit;
+    if (retained) cache.set(sessionId!, worker);
+    return { worker, retained, continuation: false, sessionId, subagent };
   });
 }
 
@@ -2545,12 +2564,19 @@ async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Pr
 export async function closeClaudeProcesses(sessionId?: string): Promise<void> {
   const workers = await withManagerLock(() => {
     if (sessionId) {
-      const worker = processCache.get(sessionId);
-      processCache.delete(sessionId);
-      return worker ? [worker] : [];
+      const matched: ClaudeProcess[] = [];
+      for (const cache of [processCache, subagentProcessCache]) {
+        const worker = cache.get(sessionId);
+        if (worker) {
+          cache.delete(sessionId);
+          matched.push(worker);
+        }
+      }
+      return matched;
     }
-    const all = [...processCache.values()];
+    const all = [...processCache.values(), ...subagentProcessCache.values()];
     processCache.clear();
+    subagentProcessCache.clear();
     return all;
   });
   await Promise.allSettled([...workers.map((worker) => worker.close()), ...closing]);
@@ -2558,7 +2584,7 @@ export async function closeClaudeProcesses(sessionId?: string): Promise<void> {
 
 /** Test/debug visibility without exposing child processes themselves. */
 export function cachedClaudeProcessCount(): number {
-  return [...processCache.values()].filter((worker) => worker.isAlive()).length;
+  return [...processCache.values(), ...subagentProcessCache.values()].filter((worker) => worker.isAlive()).length;
 }
 
 registerSessionResourceCleanup((sessionId) => {
@@ -2571,10 +2597,11 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
   const acquired = await acquireProcess(input, plan);
   try {
     const output = await acquired.worker.run(input, acquired.continuation);
-    const { sessionId, worker } = acquired;
-    if (acquired.retained && processCache.get(sessionId!) === worker && worker.commit(input, output)) {
+    const { sessionId, worker, subagent } = acquired;
+    const { cache } = poolFor(subagent);
+    if (acquired.retained && cache.get(sessionId!) === worker && worker.commit(input, output)) {
       worker.busy = false;
-      armExpiry(sessionId!, worker);
+      armExpiry(sessionId!, worker, subagent);
     } else {
       await discardProcess(acquired);
     }

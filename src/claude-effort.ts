@@ -55,7 +55,7 @@ export function registerEffort(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext)
         state.ultracode = more !== "off";
         const text = `Ultracode ${state.ultracode ? "on (this session only): dynamic workflows on every task" : "off"}. Effort stays ${pi.getThinkingLevel()}.`;
         const typed = `<command-name>/effort</command-name>\n            <command-message>effort</command-message>\n            <command-args>${args.trim()}</command-args>`;
-        emitWithNextPrompt("claude-code-command", `${LOCAL_COMMAND_CAVEAT}\n\n${typed}\n\n<local-command-stdout>${text}</local-command-stdout>`);
+        emitWithNextPrompt("claude-code-command", `${LOCAL_COMMAND_CAVEAT}\n\n${typed}\n\n<local-command-stdout>${text}</local-command-stdout>`, ctx);
         return answer(ctx, text);
       }
       if (!Object.hasOwn(LEVELS, word)) return answer(ctx, `Unknown option: ${word}. Options: ${options}`, "warning");
@@ -67,7 +67,7 @@ export function registerEffort(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext)
 
   pi.on("before_agent_start", async (event, ctx) => {
     const state = getSessionState(ctx);
-    if (!modeOn(ctx) || isSubagent() || !state.workflowsOn) return undefined;
+    if (!modeOn(ctx) || isSubagent(ctx) || !state.workflowsOn) return undefined;
     const settings = workflowSettings(activePrimaryCwd(ctx));
     state.ultracode ??= settings.ultracode === true;
     const changed = state.ultracode !== (state.ultracodeTold ?? false);

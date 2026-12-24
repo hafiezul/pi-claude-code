@@ -93,7 +93,7 @@ export const claudeMonitorTool = defineTool({
         taskId,
         summary: `Monitor event: "${params.description}"`,
         event: chunk,
-      });
+      }, { ctx });
     };
 
     const queueEvent = (line: string) => {
@@ -123,7 +123,7 @@ export const claudeMonitorTool = defineTool({
           taskId,
           summary: `Monitor event: "${params.description}"`,
           event: lastLines ? `${lastLines}\n${expiryEvent}` : expiryEvent,
-        });
+        }, { ctx });
         return;
       }
       emitTaskNotification({
@@ -133,7 +133,7 @@ export const claudeMonitorTool = defineTool({
         status: status === "failed" ? "failed" : "completed",
         summary,
         ...(lastLines ? { event: lastLines } : {}),
-      });
+      }, { ctx });
     };
 
     const deadlineTimer = setTimeout(() => {

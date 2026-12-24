@@ -44,9 +44,9 @@ const USER_CHOICE_MESSAGE = "claude-code-user-choice";
  * The user turned a tool call down. Without a reason Claude stops, as in Claude Code, which
  * also repeats the choice in the user's own part of the conversation.
  */
-function rejection(feedback?: string) {
-  if (feedback) emitSteerMessage(USER_CHOICE_MESSAGE, `[Tool call refused by user] ${feedback}`);
-  else emitWithNextPrompt(USER_CHOICE_MESSAGE, "[Request interrupted by user for tool use]");
+function rejection(ctx: Partial<ExtensionContext>, feedback?: string) {
+  if (feedback) emitSteerMessage(USER_CHOICE_MESSAGE, `[Tool call refused by user] ${feedback}`, ctx);
+  else emitWithNextPrompt(USER_CHOICE_MESSAGE, "[Request interrupted by user for tool use]", ctx);
   const text = feedback ? `${REJECTED} To tell you how to proceed, the user said:\n${feedback}` : STOP_AND_WAIT;
   return { ...textResult(text), isError: true, ...(feedback ? {} : { terminate: true }) };
 }
@@ -127,6 +127,7 @@ function leavePlanMode(ctx: Partial<ExtensionContext>, plan: PlanModeState): voi
       "## Exited Plan Mode\n\nYou have exited plan mode. You can now make edits, run tools, and take actions. " +
         `The plan file is located at ${plan.file} if you need to reference it.`,
     ),
+    ctx,
   );
 }
 
@@ -143,7 +144,7 @@ export const claudeEnterPlanModeTool = defineTool({
     const before = state.planMode;
     state.planMode = { active: true, file: before?.file ?? file };
     setPlanStatus(ctx, true);
-    emitSteerMessage(PLAN_MODE_MESSAGE, reminder(before ? returningToPlan(text, file, before.file) : text));
+    emitSteerMessage(PLAN_MODE_MESSAGE, reminder(before ? returningToPlan(text, file, before.file) : text), ctx);
     return textResult(
       "Entered plan mode. You should now focus on exploring the codebase and designing an implementation approach.\n\n" +
         "Remember: DO NOT write or edit any files yet. This is a read-only exploration and planning phase.",
@@ -180,13 +181,13 @@ export const claudeExitPlanModeTool = defineTool({
       const plan = await readFile(planMode.file, "utf8").catch(() => "");
       if (!plan.trim()) {
         const choice = await ctx.ui.select("Exit plan mode?\n\nClaude wants to exit plan mode without a plan.", [YES, NO], { signal });
-        if (choice !== YES) return rejection();
+        if (choice !== YES) return rejection(ctx);
         leavePlanMode(ctx, planMode);
         return textResult("User has approved exiting plan mode. You can now proceed.");
       }
       const title = `Ready to code? Here is Claude's plan:\n\n${planPreview(plan)}\n\nWould you like to proceed? (${planMode.file})`;
       const choice = await ctx.ui.select(title, [YES, EDIT_PLAN, CHANGE_PLAN], { signal });
-      if (choice === undefined) return rejection();
+      if (choice === undefined) return rejection(ctx);
       if (choice === EDIT_PLAN) {
         const edited = await ctx.ui.editor("Claude's plan", plan);
         if (edited !== undefined && edited !== plan) await writeFile(planMode.file, edited, "utf8");
@@ -195,9 +196,9 @@ export const claudeExitPlanModeTool = defineTool({
       if (choice === CHANGE_PLAN) {
         const feedback = (await ctx.ui.input(CHANGE_PLAN, undefined, { signal }))?.trim();
         if (!feedback) continue;
-        return rejection(feedback);
+        return rejection(ctx, feedback);
       }
-      emitSteerMessage(USER_CHOICE_MESSAGE, `[Plan written by Claude and approved by user]\n${plan.trim()}`);
+      emitSteerMessage(USER_CHOICE_MESSAGE, `[Plan written by Claude and approved by user]\n${plan.trim()}`, ctx);
       leavePlanMode(ctx, planMode);
       return textResult(
         "User has approved your plan. You can now start coding. Start with updating your todo list if applicable\n\n" +
@@ -324,13 +325,13 @@ export const claudeAskUserQuestionTool = defineTool({
     const answers: Answer[] = [];
     for (const question of questions) {
       const answer = await ask(ctx, question, signal);
-      if (!answer) return rejection();
+      if (!answer) return rejection(ctx);
       answers.push(answer);
     }
     if (questions.length > 1) {
       const review = questions.map((question, index) => `${question.header}: ${answers[index]!.text}`).join("\n");
       const submit = "Submit answers";
-      if ((await ctx.ui.select(`Your answers:\n\n${review}`, [submit, "Cancel"], { signal })) !== submit) return rejection();
+      if ((await ctx.ui.select(`Your answers:\n\n${review}`, [submit, "Cancel"], { signal })) !== submit) return rejection(ctx);
     }
     const given = questions.map((question, index) => `"${question.question}"="${answers[index]!.text}"`).join(", ");
     return textResult(
