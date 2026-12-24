@@ -357,18 +357,27 @@ export function restoreJobs(ctx: Partial<ExtensionContext>, session: readonly Sa
   return missed;
 }
 
-export function registerScheduleRestore(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) => boolean): void {
-  onceModeIsOn(pi, modeOn, (ctx) => {
-    const saved = [...(ctx.sessionManager?.getBranch?.() ?? [])].reverse().find((entry) => entry.type === "custom" && entry.customType === CRON_ENTRY_TYPE) as
-      | { data?: { jobs?: SavedJob[] } }
-      | undefined;
-    for (const job of restoreJobs(ctx, saved?.data?.jobs ?? [])) {
-      const text = `A task scheduled for ${formatRunDate(nextCronDate(job.cron, new Date(job.createdAt)).getTime())} was missed while no session was open: ${job.prompt}`;
-      if (ctx.hasUI) ctx.ui.notify(text, "warning");
-      // Claude hears of it with the user's next message; it starts nothing by itself.
-      emitWithNextPrompt("claude-code-cron-missed", `<system-reminder>\n${text}\nAsk the user whether to do it now.\n</system-reminder>`);
-    }
-  });
+export function registerScheduleRestore(
+  pi: ExtensionAPI,
+  modeOn: (ctx: ExtensionContext) => boolean,
+  initialCtx?: ExtensionContext,
+): void {
+  onceModeIsOn(
+    pi,
+    modeOn,
+    (ctx) => {
+      const saved = [...(ctx.sessionManager?.getBranch?.() ?? [])].reverse().find((entry) => entry.type === "custom" && entry.customType === CRON_ENTRY_TYPE) as
+        | { data?: { jobs?: SavedJob[] } }
+        | undefined;
+      for (const job of restoreJobs(ctx, saved?.data?.jobs ?? [])) {
+        const text = `A task scheduled for ${formatRunDate(nextCronDate(job.cron, new Date(job.createdAt)).getTime())} was missed while no session was open: ${job.prompt}`;
+        if (ctx.hasUI) ctx.ui.notify(text, "warning");
+        // Claude hears of it with the user's next message; it starts nothing by itself.
+        emitWithNextPrompt("claude-code-cron-missed", `<system-reminder>\n${text}\nAsk the user whether to do it now.\n</system-reminder>`);
+      }
+    },
+    initialCtx,
+  );
 }
 
 export const claudeCronCreateTool = defineTool({

@@ -169,11 +169,27 @@ export async function captureGoal(input: CaptureInput, condition: string): Promi
 
 type AnyMessage = { role: string; content?: unknown; toolName?: string; isError?: boolean; stopReason?: string; errorMessage?: string; usage?: { output?: number } };
 
+const OLD_TOOL_RESULT_MAX_CHARS = 2_000;
+
 /** The conversation as text, since a request without tools can't repeat tool calls. The start and the latest part stay. */
 export function goalTranscript(messages: readonly AnyMessage[], maxChars: number): string {
-  const parts = messages.flatMap((message) => {
+  // Keep the latest assistant/tool turn's results in full; trim older tool outputs so judge cost doesn't balloon.
+  let lastAssistant = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "assistant") {
+      lastAssistant = i;
+      break;
+    }
+  }
+  const parts = messages.flatMap((message, index) => {
     if (message.role === "system") return [];
-    if (message.role === "toolResult") return [`[${message.isError ? "failed result" : "result"} of ${message.toolName ?? "tool"}]\n${textOf(message.content)}`];
+    if (message.role === "toolResult") {
+      let body = textOf(message.content);
+      if (index < lastAssistant && body.length > OLD_TOOL_RESULT_MAX_CHARS) {
+        body = `${body.slice(0, OLD_TOOL_RESULT_MAX_CHARS)}\n[... ${body.length - OLD_TOOL_RESULT_MAX_CHARS} chars truncated]`;
+      }
+      return [`[${message.isError ? "failed result" : "result"} of ${message.toolName ?? "tool"}]\n${body}`];
+    }
     if (message.role !== "assistant") return [`[user]\n${textOf(message.content)}`];
     const blocks = Array.isArray(message.content) ? (message.content as Array<Record<string, unknown>>) : [];
     return blocks.flatMap((block) =>
@@ -209,17 +225,33 @@ async function judgeGoal(goal: Goal, messages: readonly AnyMessage[], ctx: Exten
   const question = goal.judge.question.replace(/(Turns worked since the goal was set: )\d+/u, `$1${goal.turns + 1}`);
   // About three characters a token, with room for the answer.
   const transcript = goalTranscript(messages, Math.max(60_000, Math.floor((model.contextWindow ?? 200_000) * 2.5)));
+  const judgeReasoning =
+    ctx.thinkingLevel && ctx.thinkingLevel !== "off"
+      ? ctx.thinkingLevel === "minimal" || ctx.thinkingLevel === "low"
+        ? ctx.thinkingLevel
+        : "medium"
+      : undefined;
   let failure: unknown;
   for (let attempt = 1; attempt <= CHECK_ATTEMPTS; attempt++) {
     ctx.signal?.throwIfAborted();
     const response = await ctx.modelRegistry.complete(
       model,
-      { systemPrompt: goal.judge.system, messages: [{ role: "user", content: `<conversation_transcript>\n${transcript}\n</conversation_transcript>\n\n${question}`, timestamp: Date.now() }] },
+      {
+        systemPrompt: goal.judge.system,
+        messages: [
+          {
+            role: "user",
+            content: `<conversation_transcript>\n${transcript}\n</conversation_transcript>\n\n${question}`,
+            timestamp: Date.now(),
+          },
+        ],
+      },
       {
         ...(ctx.signal ? { signal: ctx.signal } : {}),
         // The judge has instructions of its own, which take the place of Claude Code's.
         env: { [SYSTEM_PROMPT_ENV]: "pi" },
-        ...(ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? { reasoning: ctx.thinkingLevel } : {}),
+        cacheRetention: "short",
+        ...(judgeReasoning ? { reasoning: judgeReasoning } : {}),
       },
     );
     goal.tokens += response.usage?.output ?? 0;
@@ -266,7 +298,11 @@ function notify(ctx: ExtensionContext, text: string, level: "info" | "warning" =
   }
 }
 
-export function registerGoal(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) => boolean): void {
+export function registerGoal(
+  pi: ExtensionAPI,
+  modeOn: (ctx: ExtensionContext) => boolean,
+  initialCtx?: ExtensionContext,
+): void {
   const save = (goal: Goal | undefined) => {
     try {
       pi.appendEntry(GOAL_ENTRY_TYPE, { condition: goal && !goal.outcome ? goal.condition : null });
@@ -440,6 +476,7 @@ export function registerGoal(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) =
     if (typeof condition === "string" && condition) begin(ctx, condition);
   };
   pi.on("session_start", (_event, ctx) => restore(ctx));
+  if (initialCtx) restore(initialCtx);
   pi.on("session_shutdown", () => {
     // The session's state may be gone already.
     if (latest) stopTimers(latest);

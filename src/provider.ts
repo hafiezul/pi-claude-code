@@ -1,10 +1,71 @@
-import { createProvider, type AuthContext, type Provider, type ProviderEnv } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  createProvider,
+  type AssistantMessageEventStream,
+  type AuthContext,
+  type Model,
+  type Provider,
+  type ProviderEnv,
+  type SimpleStreamOptions,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import { compactingEarlier } from "./auto-compact.ts";
 import { PROMPT_CACHE } from "./cache-retention.ts";
-import { discoverClaudeModels, getClaudeStatus, lastClaudeStatus, LOGIN_HINT, POWERSHELL_ENV } from "./claude-cli.ts";
 import { claudeCodeEnv, rememberProviderEnv } from "./env.ts";
 import { API_ID, CLAUDE_CODE_MODELS, modelFromDiscovery, PROVIDER_ID } from "./model-catalog.ts";
-import { streamClaudeCode } from "./stream.ts";
+
+const POWERSHELL_ENV = "PI_CLAUDE_CODE_POWERSHELL";
+
+let loadedStream: ((model: Model<any>, context: TranscriptContext, options?: SimpleStreamOptions) => AssistantMessageEventStream) | undefined;
+
+/**
+ * Lazy wrapper around `streamClaudeCode` so loading the extension does not eagerly
+ * parse `stream.ts`, `claude-cli.ts`, `turn-relay.ts`, and `transcript.ts` (~4.4K LOC)
+ * on sessions that never invoke a `claude-code` model.
+ */
+export function lazyStreamClaudeCode(
+  model: Model<any>,
+  context: TranscriptContext,
+  options?: SimpleStreamOptions,
+): AssistantMessageEventStream {
+  if (loadedStream) return loadedStream(model, context, options);
+  const out = createAssistantMessageEventStream();
+  void import("./stream.ts").then(
+    async ({ streamClaudeCode }) => {
+      loadedStream = streamClaudeCode;
+      const inner = streamClaudeCode(model, context, options);
+      for await (const event of inner) out.push(event);
+      out.end();
+    },
+    (error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      out.push({
+        type: "error",
+        reason: "error",
+        error: {
+          role: "assistant",
+          content: [],
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 0,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: "error",
+          errorMessage: message,
+          timestamp: Date.now(),
+        },
+      });
+      out.end();
+    },
+  );
+  return out;
+}
 
 const PROVIDER_ENV_NAMES = [
   "PI_CLAUDE_CODE_COMMAND",
@@ -47,6 +108,7 @@ export function createClaudeCodeProvider(): Provider<typeof API_ID> {
         // through this ambient method; credentials remain owned by Claude Code.
         async check({ ctx, signal }) {
           rememberProviderEnv(await providerEnvironment(ctx));
+          const { lastClaudeStatus } = await import("./claude-cli.ts");
           const status = await lastClaudeStatus(claudeCodeEnv(), signal);
           // Only report the provider as configured when Claude Code is
           // installed and logged in, so Pi hides its models otherwise.
@@ -80,6 +142,7 @@ export function createClaudeCodeProvider(): Provider<typeof API_ID> {
           );
         },
         async refresh(_credential, signal) {
+          const { getClaudeStatus, LOGIN_HINT } = await import("./claude-cli.ts");
           const status = await getClaudeStatus(claudeCodeEnv(), signal);
           if (!status.subscription) throw new Error(status.detail ?? LOGIN_HINT);
           return externalOAuthMarker();
@@ -91,6 +154,7 @@ export function createClaudeCodeProvider(): Provider<typeof API_ID> {
     },
     models: CLAUDE_CODE_MODELS,
     async fetchModels({ signal }) {
+      const { discoverClaudeModels } = await import("./claude-cli.ts");
       const models = (await discoverClaudeModels(claudeCodeEnv(), signal)).map((info) => modelFromDiscovery(info));
       discoveredIds = new Set(models.map((model) => model.id));
       return models;
@@ -100,8 +164,8 @@ export function createClaudeCodeProvider(): Provider<typeof API_ID> {
       return ids ? models.filter((model) => ids.has(model.id)) : models;
     },
     api: {
-      stream: streamClaudeCode,
-      streamSimple: streamClaudeCode,
+      stream: lazyStreamClaudeCode,
+      streamSimple: lazyStreamClaudeCode,
     },
   });
   return {

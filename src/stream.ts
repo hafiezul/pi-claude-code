@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   calculateCost,
   collapseSystemMessages,
@@ -64,6 +65,7 @@ interface IndexedThinking extends ThinkingContent {
 interface IndexedToolCall extends ToolCall {
   nativeIndex: number;
   partialJson: string;
+  parsedJson?: boolean;
 }
 
 type IndexedBlock = IndexedText | IndexedThinking | IndexedToolCall;
@@ -152,19 +154,23 @@ function updateUsage(output: AssistantMessage, model: Model<any>, usage: Partial
   calculateCost(model, output.usage);
 }
 
-function comparableContent(content: AssistantMessage["content"]): unknown[] {
-  return content.map((block) => {
-    if (block.type === "text") return { type: "text", text: block.text };
-    if (block.type === "thinking") {
-      return {
-        type: "thinking",
-        thinking: block.thinking,
-        thinkingSignature: block.thinkingSignature,
-        redacted: block.redacted,
-      };
+function contentMatches(left: AssistantMessage["content"], right: AssistantMessage["content"]): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    const a = left[i]!;
+    const b = right[i]!;
+    if (a.type !== b.type) return false;
+    if (a.type === "text" && b.type === "text") {
+      if (a.text !== b.text) return false;
+    } else if (a.type === "thinking" && b.type === "thinking") {
+      if (a.thinking !== b.thinking || a.thinkingSignature !== b.thinkingSignature || a.redacted !== b.redacted) return false;
+    } else if (a.type === "toolCall" && b.type === "toolCall") {
+      if (a.id !== b.id || a.name !== b.name || !isDeepStrictEqual(a.arguments, b.arguments)) return false;
+    } else {
+      return false;
     }
-    return { type: "toolCall", id: block.id, name: block.name, arguments: block.arguments };
-  });
+  }
+  return true;
 }
 
 // Claude can name a tool that Pi never declared. Pi's agent loop answers that
@@ -252,7 +258,7 @@ class EventTranslator {
     reminders?: unknown[],
   ): void {
     const authoritative = nativeContent(message.content, this.piNames);
-    if (JSON.stringify(comparableContent(this.output.content)) !== JSON.stringify(comparableContent(authoritative))) {
+    if (!contentMatches(this.output.content, authoritative)) {
       throw new Error("Claude Code final response differs from its incremental stream");
     }
 
@@ -320,10 +326,12 @@ class EventTranslator {
       block.thinkingSignature = (block.thinkingSignature ?? "") + delta.signature;
     } else if (delta.type === "input_json_delta" && block.type === "toolCall") {
       block.partialJson += delta.partial_json;
+      block.parsedJson = false;
       // Parsing on every delta rescans everything so far: over a second of CPU for a
       // 200 KB Write. Until the object closes there is nothing to parse.
       if (this.argumentsProgress(contentIndex).closes(delta.partial_json)) {
         block.arguments = parseArguments(block.partialJson, block.arguments);
+        block.parsedJson = true;
       }
       this.stream.push({ type: "toolcall_delta", contentIndex, delta: delta.partial_json, partial: this.output });
     }
@@ -346,8 +354,9 @@ class EventTranslator {
     } else if (block.type === "thinking") {
       this.stream.push({ type: "thinking_end", contentIndex, content: block.thinking, partial: this.output });
     } else {
-      block.arguments = parseArguments(block.partialJson, block.arguments);
+      if (!block.parsedJson) block.arguments = parseArguments(block.partialJson, block.arguments);
       delete (block as Partial<IndexedToolCall>).partialJson;
+      delete (block as Partial<IndexedToolCall>).parsedJson;
       this.stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: this.output });
     }
   }

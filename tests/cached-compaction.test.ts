@@ -84,8 +84,8 @@ test("asks for the summary at the end of the last request, unchanged up to there
   const instructions = (messages.at(-1)!.content as Array<{ text: string }>)[0]!.text;
   assert.match(instructions, /don't call any tool/u);
   assert.match(instructions, /Additional focus: the tests$/u);
-  // Same settings, on a process of its own, and cancelled by Pi's signal.
-  assert.deepEqual(used, { ...options, signal, maxRetries: 0, disableContinuation: true });
+  // Reads the live prefix on a one-shot process, with 5m write TTL for the summary tail and lowered effort.
+  assert.deepEqual(used, { ...options, reasoning: "medium", cacheRetention: "short", signal, maxRetries: 0, disableContinuation: true });
 
   assert.equal(result.summary, "## Goal\nFix the bug\n\n<read-files>\n/src/a.ts\n</read-files>");
   assert.deepEqual(result.details, { readFiles: ["/src/a.ts"], modifiedFiles: [] });

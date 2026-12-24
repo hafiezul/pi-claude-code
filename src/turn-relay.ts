@@ -33,21 +33,54 @@ export class AnthropicCapture {
   }
 
   private consumeFrames(): void {
+    const pending = this.pending;
+    if (!pending) return;
+    const hasCr = pending.includes("\r");
+    let pos = 0;
     for (;;) {
-      const match = /\r?\n\r?\n/u.exec(this.pending);
-      if (!match) return;
-      const frame = this.pending.slice(0, match.index);
-      this.pending = this.pending.slice(match.index + match[0].length);
-      const data = frame
-        .split(/\r?\n/u)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trimStart())
-        .join("\n");
+      let sepIndex = -1;
+      let sepLen = 2;
+      if (!hasCr) {
+        sepIndex = pending.indexOf("\n\n", pos);
+      } else {
+        const lf = pending.indexOf("\n\n", pos);
+        const crlf = pending.indexOf("\r\n\r\n", pos);
+        if (lf >= 0 && (crlf < 0 || lf < crlf)) {
+          sepIndex = lf;
+          sepLen = 2;
+        } else if (crlf >= 0) {
+          sepIndex = crlf;
+          sepLen = 4;
+        }
+      }
+      if (sepIndex < 0) break;
+
+      // Extract `data:` line(s) without allocating intermediate split/filter/map arrays.
+      let data = "";
+      let lineStart = pos;
+      while (lineStart < sepIndex) {
+        let lineEnd = pending.indexOf("\n", lineStart);
+        if (lineEnd < 0 || lineEnd > sepIndex) lineEnd = sepIndex;
+        let trimEnd = lineEnd;
+        if (hasCr && trimEnd > lineStart && pending.charCodeAt(trimEnd - 1) === 13) trimEnd -= 1;
+        if (trimEnd - lineStart >= 5 && pending.startsWith("data:", lineStart)) {
+          let valStart = lineStart + 5;
+          while (valStart < trimEnd && (pending.charCodeAt(valStart) === 32 || pending.charCodeAt(valStart) === 9)) {
+            valStart += 1;
+          }
+          const piece = pending.slice(valStart, trimEnd);
+          data = data ? `${data}\n${piece}` : piece;
+        }
+        lineStart = lineEnd + 1;
+      }
+
+      pos = sepIndex + sepLen;
       if (!data || data === "[DONE]") continue;
       const event = JSON.parse(data) as AnthropicStreamEvent;
       this.apply(event);
       this.onEvent?.(event);
     }
+    if (pos > 0) this.pending = pos >= pending.length ? "" : pending.slice(pos);
   }
 
   private apply(event: AnthropicStreamEvent): void {
@@ -156,6 +189,8 @@ export class TurnRelay {
   private baseUrl?: string;
   private transformRequest?: (body: Buffer) => Buffer;
   private requestBetas: string[] = [];
+  private turnTimeoutMs: number;
+  private keepOriginalBody = true;
 
   constructor(
     upstream = "https://api.anthropic.com",
@@ -164,6 +199,7 @@ export class TurnRelay {
     transformRequest?: (body: Buffer) => Buffer,
     requestBetas: string[] = [],
   ) {
+    this.turnTimeoutMs = timeoutMs;
     this.upstream = new URL(upstream);
     const loopback = ["127.0.0.1", "::1", "localhost"].includes(this.upstream.hostname);
     if (
@@ -189,6 +225,8 @@ export class TurnRelay {
     onEvent?: (event: AnthropicStreamEvent) => void,
     transformRequest?: (body: Buffer) => Buffer,
     requestBetas: string[] = [],
+    timeoutMs?: number,
+    keepOriginalBody = true,
   ): void {
     if (this.closed) throw new Error("Claude Code turn relay is closed");
     if (this.active.size > 0) throw new Error("Claude Code turn relay still has an active request");
@@ -204,6 +242,8 @@ export class TurnRelay {
     this.originalRequestBody = undefined;
     this.transformRequest = transformRequest;
     this.requestBetas = requestBetas;
+    this.turnTimeoutMs = timeoutMs ?? this.timeoutMs;
+    this.keepOriginalBody = keepOriginalBody;
     this.cancelled = false;
   }
 
@@ -292,7 +332,7 @@ export class TurnRelay {
     try {
       let body = await this.readBody(request);
       if (this.cancelled) return;
-      this.originalRequestBody = body;
+      if (this.keepOriginalBody) this.originalRequestBody = body;
       if (this.transformRequest) body = this.transformRequest(body);
 
       const headers: http.OutgoingHttpHeaders = {};
@@ -323,7 +363,7 @@ export class TurnRelay {
         method: "POST",
         path: `${pathPrefix}/v1/messages${requestUrl.search}`,
         headers,
-        timeout: this.timeoutMs,
+        timeout: this.turnTimeoutMs,
         // Bun, which standalone Pi runs on, silently sends a request again when a kept connection
         // drops, even in the middle of the answer. Only a connection of its own is never retried.
         ...(process.versions.bun ? { agent: false } : {}),

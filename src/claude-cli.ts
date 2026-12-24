@@ -10,7 +10,7 @@ import { isDeepStrictEqual } from "node:util";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
-import { denyRulesForTools } from "./claude-tools/names.ts";
+import { CLAUDE_CODE_TOOL_NAMES, denyRulesForTools } from "./claude-tools/names.ts";
 import { contentText, isBlankText, isRecord } from "./shared.ts";
 import { claudeCodeToolsMode, envFlagEnabled } from "./env.ts";
 import { relayCacheControl, rememberBilling, requestRetention, type CacheControl, type CacheRetention } from "./cache-retention.ts";
@@ -329,8 +329,8 @@ export async function lastClaudeStatus(
   const command = await resolveClaudeExecutable(env);
   if (command) {
     try {
-      const { plan, authMethod } = JSON.parse(await readFile(lastLoginFile(env, command), "utf8")) as Partial<ClaudeStatus>;
-      const status = { available: true, loggedIn: true, subscription: !!plan, command, plan, authMethod };
+      const { plan, authMethod, account } = JSON.parse(await readFile(lastLoginFile(env, command), "utf8")) as Partial<ClaudeStatus>;
+      const status = { available: true, loggedIn: true, subscription: !!plan, command, plan, authMethod, account };
       rememberLoginBilling(status);
       return status;
     } catch {
@@ -343,7 +343,7 @@ export async function lastClaudeStatus(
 async function noteLogin(env: Record<string, string>, command: string, status: ClaudeStatus): Promise<void> {
   const file = lastLoginFile(env, command);
   if (!status.loggedIn) return rm(file, { force: true });
-  const login = JSON.stringify({ plan: status.plan, authMethod: status.authMethod });
+  const login = JSON.stringify({ plan: status.plan, authMethod: status.authMethod, ...(status.account ? { account: status.account } : {}) });
   if ((await readFile(file, "utf8").catch(() => undefined)) === login) return;
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
   await writeFile(file, login, { mode: 0o600 });
@@ -448,6 +448,17 @@ export async function claudeAccount(
   const env = claudeEnvironment(envInput);
   const cached = readyStatusCache.get(readyStatusKey(env));
   if (cached && cached.expires > Date.now()) return cached.account;
+  // Read the non-PII account hash noted in login-*.json if available so prompt-cache
+  // key computation doesn't block on spawning a 355 ms `claude auth status` process.
+  const command = await resolveClaudeExecutable(env);
+  if (command) {
+    try {
+      const saved = JSON.parse(await readFile(lastLoginFile(env, command), "utf8")) as Partial<ClaudeStatus>;
+      if (typeof saved.account === "string" && saved.account) return saved.account;
+    } catch {
+      // Not cached on disk yet.
+    }
+  }
   return (await getClaudeStatus(env, signal)).account;
 }
 
@@ -542,7 +553,10 @@ export async function discoverClaudeModels(
       const envelope = event.response as Record<string, unknown> | undefined;
       if (envelope?.request_id !== requestId || envelope.subtype !== "success") continue;
       const response = envelope.response as Record<string, unknown> | undefined;
-      if (Array.isArray(response?.models)) models = response.models.filter(isDiscoveredModel);
+      if (Array.isArray(response?.models)) {
+        models = response.models.filter(isDiscoveredModel);
+        if (models.length > 0) return models;
+      }
     }
     const exitCode = await childExit(child);
     signal?.throwIfAborted();
@@ -1032,10 +1046,11 @@ function replayBreakpoints(messages: NativeRequestMessage[]) {
     return block ? [{ index, position: (message.content as unknown[]).indexOf(block), marker: block.cache_control }] : [];
   });
   const firstAssistant = messages.findIndex((message) => message.role === "assistant");
-  const end = firstAssistant < 0 ? messages.length : firstAssistant;
   const anchorIndex = replayed
     ? userIndexes.at(-2)!
-    : existing.findLast((entry) => entry.index < end && entry.index !== tail)?.index;
+    : firstAssistant < 0
+      ? undefined
+      : existing.findLast((entry) => entry.index < firstAssistant && entry.index !== tail)?.index;
   return { replayed, tail, existing, anchorIndex };
 }
 
@@ -1389,6 +1404,302 @@ function placeReminders(messages: NativeRequestMessage[], start: number, reminde
   });
 }
 
+/** Cached byte-immutable prefix of a warm worker's conversation before `anchorIndex`. */
+export interface RewritePrefixCache {
+  cacheKey: string;
+  rawPrefix: Buffer;
+  rewrittenPrefix: Buffer;
+  prefixUserCount: number;
+  prefixAssistantCount: number;
+  prefixFrameCount: number;
+  initialText: string;
+  tailMessages: number;
+}
+
+/** Find the byte offset of `[` for a top-level JSON array property (e.g. `"messages":[`), or -1. */
+function locateTopLevelArrayOpen(buf: Buffer, key: string): number {
+  const len = buf.length;
+  let i = 0;
+  while (i < len && buf[i]! <= 32) i++;
+  if (i >= len || buf[i] !== 0x7b) return -1; // '{'
+  i++;
+  const keyBuf = Buffer.from(`"${key}"`);
+  while (i < len) {
+    while (i < len && (buf[i]! <= 32 || buf[i] === 0x2c)) i++;
+    if (i >= len || buf[i] === 0x7d) return -1; // '}'
+    if (buf[i] !== 0x22) return -1; // '"'
+    const keyStart = i;
+    i++;
+    while (i < len) {
+      const b = buf[i]!;
+      if (b === 0x5c) i += 2;
+      else if (b === 0x22) {
+        i++;
+        break;
+      } else i++;
+    }
+    const keyEnd = i;
+    while (i < len && buf[i]! <= 32) i++;
+    if (i >= len || buf[i] !== 0x3a) return -1; // ':'
+    i++;
+    while (i < len && buf[i]! <= 32) i++;
+    if (keyEnd - keyStart === keyBuf.length && buf.subarray(keyStart, keyEnd).equals(keyBuf)) {
+      return i < len && buf[i] === 0x5b ? i : -1; // '['
+    }
+    // Skip this top-level value.
+    i = skipJsonValue(buf, i);
+    if (i < 0) return -1;
+  }
+  return -1;
+}
+
+function skipJsonValue(buf: Buffer, start: number): number {
+  const len = buf.length;
+  let i = start;
+  while (i < len && buf[i]! <= 32) i++;
+  if (i >= len) return -1;
+  const first = buf[i]!;
+  if (first === 0x22) {
+    i++;
+    while (i < len) {
+      const b = buf[i]!;
+      if (b === 0x5c) i += 2;
+      else if (b === 0x22) return i + 1;
+      else i++;
+    }
+    return -1;
+  }
+  if (first === 0x7b || first === 0x5b) {
+    let depth = 0;
+    let inString = false;
+    while (i < len) {
+      const b = buf[i]!;
+      if (inString) {
+        if (b === 0x5c) i += 2;
+        else {
+          if (b === 0x22) inString = false;
+          i++;
+        }
+      } else {
+        if (b === 0x22) inString = true;
+        else if (b === 0x7b || b === 0x5b) depth++;
+        else if (b === 0x7d || b === 0x5d) {
+          depth--;
+          if (depth === 0) return i + 1;
+        }
+        i++;
+      }
+    }
+    return -1;
+  }
+  while (i < len && buf[i] !== 0x2c && buf[i] !== 0x7d && buf[i] !== 0x5d && buf[i]! > 32) i++;
+  return i;
+}
+
+/** Find the byte offset of the `,` after `count` elements inside a JSON array starting at `openBracket` (`[`). */
+function findArraySplitComma(buf: Buffer, openBracket: number, count: number): number {
+  let i = openBracket + 1;
+  const len = buf.length;
+  for (let item = 0; item < count; item++) {
+    i = skipJsonValue(buf, i);
+    if (i < 0) return -1;
+    while (i < len && buf[i]! <= 32) i++;
+    if (item === count - 1) return i < len && buf[i] === 0x2c ? i : -1;
+    if (i >= len || buf[i] !== 0x2c) return -1;
+    i++;
+  }
+  return -1;
+}
+
+function applyRelayExtraBody(
+  payload: Record<string, unknown>,
+  relayExtraBody: Record<string, unknown> | undefined,
+): void {
+  if (!relayExtraBody) return;
+  for (const [key, value] of Object.entries(relayExtraBody)) {
+    if (value !== undefined) payload[key] = structuredClone(value);
+  }
+}
+
+function prefixCacheKey(
+  keepThinking: boolean,
+  marker: CacheControl,
+  initialSystemMessages: unknown[] | undefined,
+  datePrefix: Array<string | undefined>,
+  reminderPrefix: Array<unknown[] | undefined>,
+  effortPrefix: Array<string | undefined> | undefined,
+  injectionPrefixCount: number,
+  prefixAssistantCount: number,
+  prefixUserCount: number,
+  prefixFrameCount: number,
+  nativeInjections: NativeSystemInjection[] | undefined,
+): string {
+  const prefixInjections = nativeInjections?.filter(
+    (item) => item.beforeAssistant !== null && item.beforeAssistant < prefixAssistantCount,
+  );
+  return digest([
+    keepThinking,
+    marker,
+    initialSystemMessages ?? null,
+    datePrefix,
+    reminderPrefix,
+    effortPrefix ?? null,
+    injectionPrefixCount,
+    prefixUserCount,
+    prefixFrameCount,
+    prefixInjections ?? null,
+  ]);
+}
+
+function tryRewriteWithPrefixCache(
+  body: Buffer,
+  frames: NativeFrame[],
+  initialSystemMessages: unknown[] | undefined,
+  nativeSystemInjections: NativeSystemInjection[] | undefined,
+  effortPlan: EffortMessagePlan | undefined,
+  claudeToolDefinitions: readonly ClaudeToolDefinition[] | undefined,
+  keepThinking: boolean,
+  cacheRetention: CacheRetention | undefined,
+  sessionPrompt: string | undefined,
+  dates: DateReminders,
+  reminders: Reminders,
+  relayExtraBody: Record<string, unknown> | undefined,
+  cache: RewritePrefixCache,
+): Buffer | undefined {
+  // Periodically refresh the frozen boundary so the tail never grows unboundedly.
+  if (cache.tailMessages > 16 || !initialSystemMessages?.length) return undefined;
+  const openBracket = locateTopLevelArrayOpen(body, "messages");
+  if (openBracket < 0) return undefined;
+  const prefixStart = openBracket + 1;
+  const commaAt = prefixStart + cache.rawPrefix.length;
+  if (body.length <= commaAt || body[commaAt] !== 0x2c) return undefined;
+  if (!body.subarray(prefixStart, commaAt).equals(cache.rawPrefix)) return undefined;
+
+  // Build tiny tail JSON containing only the wrapper + messages from `anchorIndex` onward.
+  const tailBody = Buffer.concat([body.subarray(0, prefixStart), body.subarray(commaAt + 1)]);
+  const payload = JSON.parse(tailBody.toString("utf8")) as Record<string, unknown> & {
+    messages?: NativeRequestMessage[];
+    system?: unknown;
+    tools?: unknown;
+  };
+  applyRelayExtraBody(payload, relayExtraBody);
+  const marker = relayCacheControl(cacheRetention, payload);
+  if (claudeToolDefinitions?.length) {
+    const tools = addMissingClaudeTools(payload.tools, claudeToolDefinitions);
+    if (tools) payload.tools = tools;
+  }
+
+  let messages = payload.messages;
+  if (!Array.isArray(messages) || messages.length === 0) return undefined;
+  const tailFrames = frames.slice(cache.prefixFrameCount);
+  const tailCanonicalUsers = tailFrames.filter((f) => f.type === "user").length;
+  const tailNativeUsers = messages.filter((m) => m.role === "user").length;
+  if (tailNativeUsers !== tailCanonicalUsers || cache.prefixUserCount + tailNativeUsers < 3) return undefined;
+
+  const tailAssistants = messages.filter((m) => m.role === "assistant").length;
+  const totalAssistants = cache.prefixAssistantCount + tailAssistants;
+  const fullDateHistory = totalAssistants === dates.history.length ? dates.history : [];
+  const fullReminderHistory = totalAssistants === reminders.history.length ? reminders.history : [];
+  const fullEffortHistory = effortPlan && totalAssistants === effortPlan.history.length ? effortPlan.history : undefined;
+
+  const prefixInjectionCount =
+    nativeSystemInjections?.filter((i) => i.beforeAssistant !== null && i.beforeAssistant < cache.prefixAssistantCount).length ?? 0;
+  const expectedKey = prefixCacheKey(
+    keepThinking,
+    marker,
+    initialSystemMessages,
+    fullDateHistory.slice(0, cache.prefixAssistantCount),
+    fullReminderHistory.slice(0, cache.prefixAssistantCount),
+    fullEffortHistory?.slice(0, cache.prefixAssistantCount),
+    prefixInjectionCount,
+    cache.prefixAssistantCount,
+    cache.prefixUserCount,
+    cache.prefixFrameCount,
+    nativeSystemInjections,
+  );
+  if (expectedKey !== cache.cacheKey) return undefined;
+
+  restoreCanonicalUserContent(messages, tailFrames);
+  restoreToolCalls(messages, tailFrames);
+  if (!keepThinking) withoutReplayedThinking(messages);
+
+  const newest = takeDateReminders(messages, 0);
+  const stated = fullDateHistory.findLast((r) => r !== undefined);
+  if (newest && (stated ? newest !== stated : !cache.initialText.includes(newest))) dates.added = newest;
+
+  while (messages.at(-1)?.role === "system") {
+    const trailingText = contentText(messages.at(-1)?.content, "");
+    if (!trailingText || !cache.initialText.includes(trailingText)) break;
+    messages.pop();
+  }
+  messages = messages.filter((message) => {
+    if (message.role !== "system") return true;
+    if ((message as Record<string, unknown>).output_config) return true;
+    const text = contentText(message.content, "");
+    return !text || !cache.initialText.includes(text);
+  });
+
+  const tailReminders: Reminders = { history: fullReminderHistory.slice(cache.prefixAssistantCount) };
+  messages = placeReminders(messages, 0, tailReminders);
+  reminders.added = tailReminders.added;
+
+  if (nativeSystemInjections) {
+    const shifted = nativeSystemInjections
+      .filter((item) => item.beforeAssistant === null || item.beforeAssistant >= cache.prefixAssistantCount)
+      .map((item) =>
+        item.beforeAssistant === null
+          ? item
+          : { ...item, beforeAssistant: item.beforeAssistant - cache.prefixAssistantCount },
+      );
+    messages = injectNativeSystemMessages(messages, shifted);
+  }
+  messages = insertDateReminders(messages, fullDateHistory.slice(cache.prefixAssistantCount));
+  if (dates.added) messages.push(dateMessage(dates.added));
+  payload.messages = messages;
+
+  const split = splitSystemPrompt(payload, sessionPrompt, marker);
+  if (!split && nativeSystemInjections) normalizeLeadingSystemCache(payload.system, marker);
+
+  // In the full list `replayed === true` (since prefixUserCount + tailNativeUsers >= 3),
+  // so tail gets 1 marker on `tail` and 1 marker on `tailUserIndexes.at(-2)` (the anchor).
+  const tailUserIndexes = messages.map((m, i) => (m.role === "user" ? i : -1)).filter((i) => i >= 0);
+  if (tailUserIndexes.length < 2) return undefined;
+  let tailIdx = messages.length - 1;
+  while (tailIdx >= 0 && !hasMarkableContent(messages[tailIdx]!)) tailIdx -= 1;
+  const anchorIdx = tailUserIndexes.at(-2)!;
+
+  const remaining = () => MAX_CACHE_BREAKPOINTS - countCacheBreakpoints(payload.tools) - countCacheBreakpoints(payload.system);
+  const wanted = anchorIdx !== tailIdx ? 2 : 1;
+  if (split && wanted > remaining()) clearCacheBreakpoint((payload.system as unknown[]).at(-1));
+
+  for (const message of messages) {
+    if (message.role === "system") message.content = withoutCacheControl(message.content);
+    else stripMessageCacheControl(message);
+  }
+  let budget = remaining();
+  if (budget > 0 && tailIdx >= 0 && setCacheBreakpoint(messages[tailIdx]!, marker)) budget -= 1;
+  if (budget > 0 && anchorIdx !== tailIdx && setCacheBreakpoint(messages[anchorIdx]!, marker)) budget -= 1;
+
+  if (effortPlan) {
+    payload.messages = insertEffortMessages(payload.messages!, {
+      active: effortPlan.active,
+      history: fullEffortHistory ? fullEffortHistory.slice(cache.prefixAssistantCount) : [],
+    });
+  }
+  normalizeCacheMarkers(payload, marker);
+
+  const tailSerialized = Buffer.from(JSON.stringify(payload));
+  const outOpen = locateTopLevelArrayOpen(tailSerialized, "messages");
+  if (outOpen < 0) return undefined;
+  cache.tailMessages = messages.length;
+  return Buffer.concat([
+    tailSerialized.subarray(0, outOpen + 1),
+    cache.rewrittenPrefix,
+    Buffer.from(","),
+    tailSerialized.subarray(outOpen + 1),
+  ]);
+}
+
 export function rewriteInitialRequest(
   body: Buffer,
   frames: NativeFrame[],
@@ -1401,12 +1712,39 @@ export function rewriteInitialRequest(
   sessionPrompt?: string,
   dates: DateReminders = { history: [] },
   reminders: Reminders = { history: [] },
+  options?: {
+    relayExtraBody?: Record<string, unknown>;
+    prefixCache?: { current?: RewritePrefixCache };
+    derivedInitialSystem?: { value?: unknown[] };
+  },
 ): Buffer {
-  const payload = JSON.parse(body.toString("utf8")) as {
+  const relayExtraBody = options?.relayExtraBody;
+  if (options?.prefixCache?.current) {
+    const fast = tryRewriteWithPrefixCache(
+      body,
+      frames,
+      initialSystemMessages,
+      nativeSystemInjections,
+      effortPlan,
+      claudeToolDefinitions,
+      keepThinking,
+      cacheRetention,
+      sessionPrompt,
+      dates,
+      reminders,
+      relayExtraBody,
+      options.prefixCache.current,
+    );
+    if (fast) return fast;
+    options.prefixCache.current = undefined;
+  }
+
+  const payload = JSON.parse(body.toString("utf8")) as Record<string, unknown> & {
     messages?: NativeRequestMessage[];
     system?: unknown;
     tools?: unknown;
   };
+  applyRelayExtraBody(payload, relayExtraBody);
   // Claude Code's cache markers stay on the wire for every retention, "none" included.
   const marker = relayCacheControl(cacheRetention, payload);
   if (claudeToolDefinitions?.length) {
@@ -1423,12 +1761,22 @@ export function rewriteInitialRequest(
   if (first?.role !== "user" || !Array.isArray(first.content)) {
     throw new Error("Claude Code request is missing its initial user message");
   }
+  // Capture derived initial system messages before mutation so callers don't re-parse the body.
+  if (!initialSystemMessages && options?.derivedInitialSystem) {
+    options.derivedInitialSystem.value = deriveInitialSystemMessages(messages);
+  }
   // Replayed history without a snapshot: it came from another provider, or compaction kept
   // no turn that holds one. This turn stores the snapshot derived here, so use it already;
   // otherwise the next request would place these messages differently and miss the cache.
   if (messages?.some((message) => message.role === "assistant")) {
-    initialSystemMessages ??= deriveInitialSystemMessages(messages);
+    initialSystemMessages ??= options?.derivedInitialSystem?.value ?? deriveInitialSystemMessages(messages);
   }
+  // Snapshot raw user positions before mutation for optional frozen-prefix caching.
+  const rawUserIndices =
+    options?.prefixCache && initialSystemMessages?.length && messages
+      ? messages.map((m, i) => (m.role === "user" ? i : -1)).filter((i) => i >= 0)
+      : undefined;
+
   if (messages) {
     restoreCanonicalUserContent(messages, frames);
     restoreToolCalls(messages, frames);
@@ -1436,13 +1784,14 @@ export function rewriteInitialRequest(
   if (messages && !keepThinking) withoutReplayedThinking(messages);
   const turns = messages?.filter((message) => message.role === "assistant").length;
   const dateHistory = turns === dates.history.length ? dates.history : [];
+  let initialText = "";
 
   if (initialSystemMessages?.length && messages) {
     let systemEnd = 1;
     while (messages[systemEnd]?.role === "system") systemEnd += 1;
     messages.splice(1, systemEnd - 1, ...(structuredClone(initialSystemMessages) as NativeRequestMessage[]));
 
-    const initialText = initialSystemMessages
+    initialText = initialSystemMessages
       .map((message) => contentText((message as NativeRequestMessage).content, ""))
       .join("\n");
     const initialEnd = 1 + initialSystemMessages.length;
@@ -1483,7 +1832,8 @@ export function rewriteInitialRequest(
   // unless they would exceed the limit.
   const placed = !!initialSystemMessages?.length || !!nativeSystemInjections;
   const remaining = () => MAX_CACHE_BREAKPOINTS - countCacheBreakpoints(payload.tools) - countCacheBreakpoints(payload.system);
-  const wanted = placed ? (replayBreakpoints(messages!).anchorIndex === undefined ? 1 : 2) : countMessageBreakpoints(messages!);
+  const bp = placed ? replayBreakpoints(messages!) : undefined;
+  const wanted = placed ? (bp!.anchorIndex === undefined ? 1 : 2) : countMessageBreakpoints(messages!);
   if (split && wanted > remaining()) {
     // The session's own part gives way: an anchor in the messages covers it, and the session's
     // first request has usually written it already, for others in the same folder.
@@ -1492,6 +1842,61 @@ export function rewriteInitialRequest(
   if (placed || wanted > remaining()) setReplayCacheBreakpoints(messages!, remaining(), marker);
   if (effortPlan) payload.messages = insertEffortMessages(payload.messages!, effortPlan);
   normalizeCacheMarkers(payload, marker);
+
+  // Populate frozen-prefix cache on replayed turns so subsequent warm turns skip parsing/rewriting history.
+  if (options?.prefixCache && initialSystemMessages?.length && rawUserIndices && rawUserIndices.length >= 3 && bp?.replayed) {
+    const rawSplitIndex = rawUserIndices.at(-2)!;
+    const outUserIndices = payload.messages!.map((m, i) => (m.role === "user" ? i : -1)).filter((i) => i >= 0);
+    const outSplitIndex = outUserIndices.at(-2);
+    if (rawSplitIndex >= 2 && outSplitIndex !== undefined && outSplitIndex >= 2) {
+      const openBracket = locateTopLevelArrayOpen(body, "messages");
+      const commaAt = openBracket >= 0 ? findArraySplitComma(body, openBracket, rawSplitIndex) : -1;
+      if (commaAt > openBracket + 1) {
+        const prefixUserCount = rawUserIndices.length - 2;
+        const prefixAssistantCount = payload.messages!.slice(0, outSplitIndex).filter((m) => m.role === "assistant").length;
+        // Find the matching index in `frames` immediately before the `prefixUserCount`-th user frame.
+        let seenUsers = 0;
+        let prefixFrameCount = 0;
+        for (let i = 0; i < frames.length; i++) {
+          if (frames[i]!.type === "user") {
+            if (seenUsers === prefixUserCount) {
+              prefixFrameCount = i;
+              break;
+            }
+            seenUsers++;
+          }
+        }
+        const totalAssistants = payload.messages!.filter((m) => m.role === "assistant").length;
+        const fullReminderHistory = totalAssistants === reminders.history.length ? reminders.history : [];
+        const fullEffortHistory = effortPlan && totalAssistants === effortPlan.history.length ? effortPlan.history : undefined;
+        const prefixInjectionCount =
+          nativeSystemInjections?.filter((i) => i.beforeAssistant !== null && i.beforeAssistant < prefixAssistantCount).length ?? 0;
+        const rewrittenPrefixJson = JSON.stringify(payload.messages!.slice(0, outSplitIndex));
+        options.prefixCache.current = {
+          cacheKey: prefixCacheKey(
+            keepThinking,
+            marker,
+            initialSystemMessages,
+            dateHistory.slice(0, prefixAssistantCount),
+            fullReminderHistory.slice(0, prefixAssistantCount),
+            fullEffortHistory?.slice(0, prefixAssistantCount),
+            prefixInjectionCount,
+            prefixAssistantCount,
+            prefixUserCount,
+            prefixFrameCount,
+            nativeSystemInjections,
+          ),
+          rawPrefix: Buffer.from(body.subarray(openBracket + 1, commaAt)),
+          rewrittenPrefix: Buffer.from(rewrittenPrefixJson.slice(1, -1)),
+          prefixUserCount,
+          prefixAssistantCount,
+          prefixFrameCount,
+          initialText,
+          tailMessages: payload.messages!.length - outSplitIndex,
+        };
+      }
+    }
+  }
 
   return Buffer.from(JSON.stringify(payload));
 }
@@ -1586,7 +1991,14 @@ export function workerSettings(
 
 function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
   const timeoutMs = input.timeoutMs ?? 180_000;
+  const ownTools = !!input.extraBody.tools;
   const env = processEnvironment(input.env, input.extraBody);
+  const claudeTools = input.claudeTools ?? [];
+  // For `ownTools` sessions, `extraBody` changes (such as `tool_search` activating
+  // deferred tools or changing `max_tokens`) are overlaid per-turn in TurnRelay so the
+  // warm process stays alive instead of cold-restarting. Keep `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
+  // out of the fingerprint on `ownTools` workers since `max_tokens` is overlaid on continuations.
+  const fingerprintEnv = ownTools ? { ...env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: undefined } : env;
   return {
     env,
     timeoutMs,
@@ -1595,15 +2007,14 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
       cwd: resolve(input.cwd ?? process.cwd()),
       // Only a process started today tells Claude the new date.
       date: new Date().toDateString(),
-      env,
-      extraBody: input.extraBody,
-      manifest: input.manifest,
-      claudeTools: input.claudeTools ?? [],
-      keepThinking: input.keepThinking === true,
+      env: fingerprintEnv,
+      ownTools,
+      ...(ownTools
+        ? { hasClaudeTools: claudeTools.length > 0, hasSkill: claudeTools.includes("Skill") }
+        : { extraBody: input.extraBody, manifest: input.manifest, claudeTools }),
       fastMode: input.fastMode === true,
       model: input.model,
       systemPrompt: input.systemPrompt,
-      timeoutMs,
       upstreamUrl: input.upstreamUrl ?? "https://api.anthropic.com",
     }),
   };
@@ -1659,6 +2070,8 @@ class ClaudeProcess {
 
   /** What the process holds. Pi's memory has these texts anyway, and comparing them is cheaper than hashing them. */
   private history?: unknown[];
+  /** Byte-immutable prefix cache for warm-turn O(1) relay rewrites. */
+  private readonly prefixCache: { current?: RewritePrefixCache } = {};
   private expiryTimer?: NodeJS.Timeout;
   private closed = false;
   private stderr = "";
@@ -1671,7 +2084,7 @@ class ClaudeProcess {
     private readonly queue: AsyncQueue<NativeOutputEvent>,
     private readonly readTask: Promise<void>,
     private readonly exitOutcome: Promise<{ code?: number; error?: Error }>,
-    private readonly timeoutMs: number,
+    private readonly defaultTimeoutMs: number,
   ) {
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => (this.stderr = (this.stderr + chunk).slice(-65_536)));
@@ -1691,6 +2104,7 @@ class ClaudeProcess {
     // A Claude Code without any tool tells the model that it has none, so with only Pi's
     // tools it gets one, which is denied and leaves the request like all of its own.
     const claudeTools = input.claudeTools?.length ? input.claudeTools : ownTools && input.manifest.length ? ["Read"] : [];
+    const denyTools = ownTools && claudeTools.length ? [...CLAUDE_CODE_TOOL_NAMES] : claudeTools;
     let child: ChildProcess | undefined;
     let relay: TurnRelay | undefined;
 
@@ -1699,7 +2113,7 @@ class ClaudeProcess {
         writeFile(
           settingsPath,
           JSON.stringify(
-            workerSettings(input.extraBody, claudeTools, {
+            workerSettings(input.extraBody, denyTools, {
               fastMode: input.fastMode,
             }),
           ),
@@ -1804,12 +2218,12 @@ class ClaudeProcess {
    * Claude Code 2.1.352, 40 replayed exchanges arrived upstream as 45 messages instead of
    * 83. The wait costs about 1-2 ms per frame.
    */
-  private async replay(frames: NativeFrame[], signal?: AbortSignal): Promise<void> {
+  private async replay(frames: NativeFrame[], signal?: AbortSignal, timeoutMs = this.defaultTimeoutMs): Promise<void> {
     for (const frame of frames) {
       await writeFrame(this.child, frame);
       if (frame.shouldQuery !== false) continue;
       for (;;) {
-        const event = await this.queue.next(signal, this.timeoutMs);
+        const event = await this.queue.next(signal, timeoutMs);
         if (!event) throw await this.exitError("Claude Code exited before acknowledging history replay");
         if (event.type !== "result") continue;
         if (event.num_turns !== 0 || event.is_error) throw new Error("Claude Code rejected zero-turn history replay");
@@ -1860,8 +2274,11 @@ class ClaudeProcess {
     if (!this.isAlive()) throw new Error("Claude Code process is no longer available");
     input.signal?.throwIfAborted();
 
+    const turnTimeoutMs = input.timeoutMs ?? this.defaultTimeoutMs;
+    const ownTools = !!input.extraBody.tools;
     const dates: DateReminders = { history: input.dateReminders ?? [] };
     const reminders: Reminders = { history: input.reminders ?? [] };
+    const derivedInitialSystem: { value?: unknown[] } = {};
     this.relay.beginTurn(
       (event) => {
         if ((event.type as string) !== "ping") this.queue.push(RELAYED_STREAM_EVENT);
@@ -1880,8 +2297,15 @@ class ClaudeProcess {
           input.sessionPrompt,
           dates,
           reminders,
+          {
+            ...(ownTools && continuation ? { relayExtraBody: input.extraBody } : {}),
+            prefixCache: this.prefixCache,
+            derivedInitialSystem,
+          },
         ),
       input.betas,
+      turnTimeoutMs,
+      false,
     );
 
     const abort = () => {
@@ -1895,12 +2319,12 @@ class ClaudeProcess {
     let rateLimit: RateLimitInfo | undefined;
 
     try {
-      if (!continuation) await this.replay(input.frames.slice(0, -1), input.signal);
+      if (!continuation) await this.replay(input.frames.slice(0, -1), input.signal, turnTimeoutMs);
       input.signal?.throwIfAborted();
       turnUuid = await writeFrame(this.child, input.frames.at(-1)!);
 
       for (;;) {
-        const event = await this.queue.next(input.signal, this.timeoutMs);
+        const event = await this.queue.next(input.signal, turnTimeoutMs);
         if (!event) throw await this.exitError("Claude Code exited before completing its response");
         if (event.type === "assistant") {
           nativeError = nativeErrorText(event) ?? nativeError;
@@ -1984,7 +2408,9 @@ class ClaudeProcess {
           requestId: this.relay.requestId,
         },
         initialSystemMessages:
-          input.initialSystemMessages ?? deriveInitialSystemMessages(requestMessages(this.relay.originalRequestBody)),
+          input.initialSystemMessages ??
+          derivedInitialSystem.value ??
+          deriveInitialSystemMessages(requestMessages(this.relay.originalRequestBody)),
         dateReminder: dates.added,
         reminders: reminders.added,
         rateLimit,

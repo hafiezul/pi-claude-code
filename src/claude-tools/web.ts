@@ -1,7 +1,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionContext, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { runClaudeRequest } from "../claude-cli.ts";
+import { runClaudeRequest, SYSTEM_PROMPT_ENV } from "../claude-cli.ts";
 import { PROVIDER_ID } from "../model-catalog.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { activePrimaryCwd, getSessionState } from "./state.ts";
@@ -80,6 +80,7 @@ export function htmlToMarkdown(html: string): string {
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, "")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/giu, "")
     .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/giu, "")
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/giu, "")
     .replace(/<!--([\s\S]*?)-->/gu, "");
 
   text = text
@@ -199,9 +200,15 @@ async function summarizePageWithModel(
     const response = await registry.complete(
       fast,
       {
+        systemPrompt: "You summarize web pages concisely and accurately based only on the provided content.",
         messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
       },
-      { signal, maxTokens: 4096 },
+      {
+        signal,
+        maxTokens: 4096,
+        cacheRetention: "short",
+        ...(fast.provider === PROVIDER_ID ? { env: { [SYSTEM_PROMPT_ENV]: "pi" } } : {}),
+      },
     );
     const text = response.content
       .filter((block): block is { type: "text"; text: string } => block.type === "text")
@@ -355,6 +362,8 @@ async function runClaudeCodeWebSearch(
       thinking: { type: "disabled" },
       context_management: { edits: [] },
     },
+    env: { [SYSTEM_PROMPT_ENV]: "pi" },
+    cacheRetention: "short",
     signal,
     timeoutMs: WEB_SEARCH_TIMEOUT_MS,
   });

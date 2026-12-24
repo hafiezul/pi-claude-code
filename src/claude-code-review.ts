@@ -57,6 +57,9 @@ export async function runReviewSubagent(input: ReviewSubagentInput): Promise<str
  */
 export async function formatCodeReview(input: CaptureInput & { args?: string; report: string }): Promise<string> {
   const { args, report, ...capture } = input;
+  // Claude Code only reformats JSON findings arrays; prose (such as a `--fix` summary)
+  // is always returned unchanged, so skip the redundant `claude -p` replay subprocess.
+  if (!report.trimStart().startsWith("[")) return report;
   const typed = `/code-review${args?.trim() ? ` ${args.trim()}` : ""}`;
   try {
     return await replayClaudeCodeRequest({

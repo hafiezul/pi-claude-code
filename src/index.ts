@@ -1,26 +1,19 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerAutoCompact } from "./auto-compact.ts";
 import { registerCachedCompaction } from "./cached-compaction.ts";
-import { registerClaudeCodeCommands } from "./claude-commands.ts";
 import { isClaudeModel, registerClaudeCodeMode } from "./claude-mode.ts";
-import { registerEffort } from "./claude-effort.ts";
-import { registerGoal } from "./claude-goal.ts";
 import { registerDebugLog } from "./debug-log.ts";
-import { registerClaudeSessionCommands } from "./claude-session-options.ts";
 import { isKnownClaudeCodeToolName } from "./claude-tools/names.ts";
-import { registerScheduleRestore } from "./claude-tools/schedule.ts";
-import { registerPeers } from "./claude-tools/peers.ts";
-import { registerWorkflowsCommand } from "./claude-tools/workflow.ts";
+import { isSubagent } from "./claude-tools/subagent-env.ts";
 import { claudeCodeEnv } from "./env.ts";
-import { createClaudeCodeProvider } from "./provider.ts";
-import { formatSelfCheck, runSelfCheck } from "./self-check.ts";
+import { createClaudeCodeProvider, lazyStreamClaudeCode } from "./provider.ts";
 
 /**
  * The extension only serves its own `claude-code` provider (the user's Claude Code
- * subscription). It registers no request, header, system-prompt or cache-warming hooks,
- * so other providers stay on normal Pi. (Its one `context` hook only rewrites its own
- * commands: as Claude Code sends them on this provider, and a queued /code-review as not
- * run if that turn lands on another one; see claude-commands.ts.)
+ * subscription). It loads behind a thin startup shell and dynamically imports heavy
+ * feature modules (transport, tools, commands, workflows, goals, peers, self-check)
+ * only when invoked or when a `claude-code` model is active, keeping boot time and
+ * idle RAM minimal for non-`claude-code` sessions and `pi -p` subagents.
  */
 export default function claudeCodeExtension(pi: ExtensionAPI): void {
   const provider = createClaudeCodeProvider();
@@ -32,20 +25,98 @@ export default function claudeCodeExtension(pi: ExtensionAPI): void {
 
   const modeOn = (ctx: { model?: Parameters<typeof isClaudeModel>[0] }) =>
     isClaudeModel(ctx.model) && pi.getActiveTools().some(isKnownClaudeCodeToolName);
-  // Claude Code's prompts call its tools by name, so they run only in Claude Code mode.
-  registerClaudeCodeCommands(pi, modeOn);
-  registerClaudeSessionCommands(pi, modeOn);
-  registerWorkflowsCommand(pi);
-  registerPeers(pi, modeOn);
-  registerScheduleRestore(pi, modeOn);
-  registerEffort(pi, modeOn);
-  // After Claude Code mode, whose wait for background work comes before a goal's check.
-  registerGoal(pi, modeOn);
+
+  // Skip interactive slash commands and cross-session daemons inside `pi -p` subagents.
+  if (!isSubagent()) {
+    const commandHandlers = new Map<string, (args: string, ctx: Parameters<Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]>[1]) => Promise<void> | void>();
+    const capturingPi: ExtensionAPI = new Proxy(pi, {
+      get(target, prop, receiver) {
+        if (prop === "registerCommand") {
+          return (name: string, def: Parameters<ExtensionAPI["registerCommand"]>[1]) => {
+            commandHandlers.set(name, def.handler);
+            return target.registerCommand(name, def);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    let interactiveWired: Promise<void> | undefined;
+    const ensureInteractiveFeatures = (initialCtx?: ExtensionContext) => {
+      interactiveWired ??= Promise.all([
+        import("./claude-commands.ts"),
+        import("./claude-session-options.ts"),
+        import("./claude-tools/workflow.ts"),
+        import("./claude-tools/peers.ts"),
+        import("./claude-tools/schedule.ts"),
+        import("./claude-effort.ts"),
+        import("./claude-goal.ts"),
+      ]).then(
+        ([
+          { registerClaudeCodeCommands },
+          { registerClaudeSessionCommands },
+          { registerWorkflowsCommand },
+          { registerPeers },
+          { registerScheduleRestore },
+          { registerEffort },
+          { registerGoal },
+        ]) => {
+          registerClaudeCodeCommands(capturingPi, modeOn);
+          registerClaudeSessionCommands(capturingPi, modeOn);
+          registerWorkflowsCommand(capturingPi);
+          registerPeers(capturingPi, modeOn, initialCtx);
+          registerScheduleRestore(capturingPi, modeOn, initialCtx);
+          registerEffort(capturingPi, modeOn);
+          // After Claude Code mode, whose wait for background work comes before a goal's check.
+          registerGoal(capturingPi, modeOn, initialCtx);
+        },
+      );
+      return interactiveWired;
+    };
+
+    // Register lightweight command shells synchronously so Pi's command menu sees all
+    // slash commands immediately without eagerly parsing ~10K LOC of feature modules.
+    const lazyCommands: Array<[string, string]> = [
+      ["code-review", "Review your changes for bugs with Claude Code's /code-review"],
+      ["simplify", "Clean up your changed code with Claude Code's /simplify"],
+      ["security-review", "Review your branch's changes for security problems with Claude Code's /security-review"],
+      ["init", "Write a CLAUDE.md for this project with Claude Code's /init"],
+      ["loop", "Run a prompt or command on a recurring interval with Claude Code's /loop"],
+      ["verify", "Verify your code change end-to-end with Claude Code's /verify"],
+      ["batch", "Plan and run a large-scale change across parallel worktree agents with Claude Code's /batch"],
+      ["debug", "Investigate and diagnose an issue with Claude Code's /debug"],
+      ["doctor", "Check your Claude Code setup for problems with Claude Code's /doctor"],
+      ["run-skill-generator", "Write a skill that launches this project's app with Claude Code's /run-skill-generator"],
+      ["fast", "Toggle Claude Code fast mode (speed: fast) for this session"],
+      ["advisor", "Removed: choose a stronger model with /model instead"],
+      ["output-style", "List Claude Code output styles or switch to one (/output-style [style])"],
+      ["workflows", "Watch, stop or save the dynamic workflows of this session"],
+      ["effort", "Set how much Claude thinks: low, medium, high, xhigh, max, or ultracode [on|off]"],
+      ["goal", "Keep working until a condition is met (/goal <condition>)"],
+    ];
+    for (const [name, description] of lazyCommands) {
+      pi.registerCommand(name, {
+        description,
+        handler: async (args, ctx) => {
+          await ensureInteractiveFeatures(ctx);
+          const real = commandHandlers.get(name);
+          if (real) await real(args, ctx);
+        },
+      });
+    }
+
+    const maybeWire = async (ctx: ExtensionContext) => {
+      if (isClaudeModel(ctx.model)) await ensureInteractiveFeatures(ctx);
+    };
+    pi.on("session_start", (_event, ctx) => maybeWire(ctx));
+    pi.on("model_select", (_event, ctx) => maybeWire(ctx));
+  }
 
   pi.registerCommand("claude-code-status", {
     description: "Check that Claude Code and this extension are set up and working",
     handler: async (_args, ctx) => {
       try {
+        const { formatSelfCheck, runSelfCheck } = await import("./self-check.ts");
         const checks = await runSelfCheck({
           env: claudeCodeEnv(),
           cwd: ctx.cwd,
@@ -67,5 +138,4 @@ export default function claudeCodeExtension(pi: ExtensionAPI): void {
   });
 }
 
-export { createClaudeCodeProvider } from "./provider.ts";
-export { streamClaudeCode } from "./stream.ts";
+export { createClaudeCodeProvider, lazyStreamClaudeCode as streamClaudeCode };

@@ -25,7 +25,11 @@ test("Pi gets the last login at once, and requests wait for the new answer", { s
   assert.ok(first.ms >= 250, "nothing is known on the first start");
   const folder = join(root, "cache", "pi-claude-code");
   const [file] = await readdir(folder);
-  assert.deepEqual(JSON.parse(await readFile(join(folder, file!), "utf8")), { plan: "max", authMethod: "claude.ai" });
+  const saved = JSON.parse(await readFile(join(folder, file!), "utf8")) as Record<string, unknown>;
+  assert.equal(saved.plan, "max");
+  assert.equal(saved.authMethod, "claude.ai");
+  assert.equal(typeof saved.account, "string");
+  assert.ok((saved.account as string).length === 64, "account is a non-PII SHA-256 hash");
   assert.equal((await stat(join(folder, file!))).mode & 0o777, 0o600);
 
   await writeFile(answer, JSON.stringify({ loggedIn: false }));
