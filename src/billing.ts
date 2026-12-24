@@ -3,6 +3,7 @@
  * pay-as-you-go usage credits (formerly "extra usage").
  */
 
+import type { IncomingHttpHeaders } from "node:http";
 import { envFlagEnabled } from "./env.ts";
 
 export const ALLOW_USAGE_CREDITS_ENV = "PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS";
@@ -46,4 +47,37 @@ export function describeUsageCreditsRejection(message: string): string | undefin
     "request as third-party app usage. Pi will not retry it. Original error: " +
     message
   );
+}
+
+// The longest plan window is a week. A time further away is not in seconds, or not a plan limit's.
+const MAX_RESET_WAIT_MS = 31 * 24 * 60 * 60_000;
+
+/**
+ * When the plan limit that rejected a request with status 429 resets, as a sentence to
+ * append to its error. It tells the user when they can go on, in local time; the fixed format
+ * and the offset let scripts read it too. Empty when the time is unknown or past, or when
+ * waiting would not help.
+ *
+ * It reads Anthropic's headers, not Claude Code's `rate_limit_event`: Claude Code 2.1.358
+ * reports every 429 as "rejected", also when the headers say the plan limit allowed it.
+ */
+export function planLimitReset(headers: IncomingHttpHeaders, upstreamError: string, now = Date.now()): string {
+  const header = (name: string) => String(headers[`anthropic-ratelimit-unified-${name}`] ?? "");
+  const limit = header("representative-claim");
+  // Without a status, a 429 that names the limit was still rejected by it.
+  if (header("status") !== "rejected" && (header("status") || !limit)) return "";
+  if (limit === "overage") return ""; // the limit on usage credits, not the plan's
+  if (/usage.credit|extra usage|billing/iu.test(upstreamError)) return "";
+  const resetsAt = Number(header("reset")) * 1000; // Unix time in seconds
+  if (!(resetsAt > now && resetsAt <= now + MAX_RESET_WAIT_MS)) return "";
+  return ` Your limit resets at ${localMinute(resetsAt)}.`;
+}
+
+/** `YYYY-MM-DD HH:mm ±HH:mm` in the local time zone, rounded up to a whole minute so it is never too early. */
+function localMinute(time: number): string {
+  const date = new Date(Math.ceil(time / 60_000) * 60_000);
+  const offset = -date.getTimezoneOffset();
+  const local = new Date(date.getTime() + offset * 60_000).toISOString();
+  const zone = new Date(Math.abs(offset) * 60_000).toISOString();
+  return `${local.slice(0, 10)} ${local.slice(11, 16)} ${offset < 0 ? "-" : "+"}${zone.slice(11, 16)}`;
 }

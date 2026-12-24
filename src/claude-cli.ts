@@ -9,7 +9,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { TurnRelay } from "./turn-relay.ts";
-import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
+import { planLimitReset, usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { CLAUDE_CODE_TOOL_NAMES, denyRulesForTools } from "./claude-tools/names.ts";
 import { contentText, isBlankText, isRecord } from "./shared.ts";
 import { claudeCodeToolsMode, envFlagEnabled } from "./env.ts";
@@ -2381,7 +2381,8 @@ class ClaudeProcess {
           // is the same failure reported as an error event in a 200 stream.
           throw new Error(`Claude Code upstream server error (${detail})`);
         }
-        throw new Error(`Incomplete Claude Code upstream response (${detail})`);
+        const reset = this.relay.status === 429 ? planLimitReset(this.relay.responseHeaders, upstreamError) : "";
+        throw new Error(`Incomplete Claude Code upstream response (${detail})${reset}`);
       }
       const message = this.relay.capture.message;
 

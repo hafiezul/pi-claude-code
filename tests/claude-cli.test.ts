@@ -1720,6 +1720,11 @@ for await (const line of input) {
         body: JSON.stringify({messages: [frame.message]}),
       });
       await response.text();
+      // Claude Code reports every 429 as rejected, whatever the headers say.
+      if (response.status === 429) {
+        const resetsAt = Number(response.headers.get("anthropic-ratelimit-unified-reset") ?? undefined) || undefined;
+        console.log(JSON.stringify({type: "rate_limit_event", rate_limit_info: {status: "rejected", resetsAt}}));
+      }
     } catch {}
   }
   console.log(JSON.stringify({type: "result", subtype: "error_during_execution", is_error: true}));
@@ -1803,6 +1808,51 @@ test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () =
   });
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 400.*upstream said: bad request/);
   assert.equal(invalid.retryable, false);
+});
+
+test("says when the plan limit that rejected a request resets, and only then", async () => {
+  const limited = (headers: Record<string, string>, message = "This request would exceed your account's rate limit.") =>
+    failingUpstreamTurn(async (request, response) => {
+      for await (const _chunk of request);
+      const unified = Object.entries(headers).map(([name, value]) => [`anthropic-ratelimit-unified-${name}`, value]);
+      response
+        .writeHead(429, { "content-type": "application/json", "retry-after": "3600", ...Object.fromEntries(unified) })
+        .end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message } }));
+    });
+  const now = Math.floor(Date.now() / 1000);
+  const reset = String(now + 3600);
+  const rejected = { status: "rejected", "representative-claim": "five_hour", reset };
+
+  const known = await limited(rejected);
+  assert.match(known.message, /^Incomplete Claude Code upstream response \(status 429, .*rate limit\.\) Your limit/);
+  const [, date, time, offset] = / Your limit resets at (\d{4}-\d\d-\d\d) (\d\d:\d\d) ([+-]\d\d:\d\d)\.$/.exec(known.message) ?? [];
+  assert.equal(Date.parse(`${date}T${time}${offset}`), Math.ceil((now + 3600) / 60) * 60_000, known.message);
+
+  // The limit is still the plan's when Anthropic leaves the status out, or when there are credits too.
+  const { status: _, ...unstated } = rejected;
+  for (const headers of [unstated, { ...rejected, "overage-status": "allowed" }]) {
+    assert.match((await limited(headers)).message, / Your limit resets at /, JSON.stringify(headers));
+  }
+
+  const without: Array<[string, Record<string, string>, string?]> = [
+    ["no headers", {}],
+    ["neither a status nor a limit", { reset }],
+    ["no time", { status: "rejected" }],
+    ["invalid time", { ...rejected, reset: "soon" }],
+    ["milliseconds", { ...rejected, reset: `${reset}000` }],
+    ["past time", { ...rejected, reset: String(now - 60) }],
+    ["allowed", { ...rejected, status: "allowed" }],
+    ["allowed with a warning", { ...rejected, status: "allowed_warning" }],
+    ["usage credits required", rejected, "Usage credits are required for this model."],
+    ["usage credit limit", { ...rejected, "representative-claim": "overage" }],
+  ];
+  const results = await Promise.all(without.map(([, headers, message]) => limited(headers, message)));
+  for (const [index, { message, retryable }] of results.entries()) {
+    assert.match(message, /status 429/, without[index]![0]);
+    assert.doesNotMatch(message, /resets at/, without[index]![0]);
+    // The sentence does not change what Pi's retry classifier makes of the error.
+    assert.equal(retryable, known.retryable, without[index]![0]);
+  }
 });
 
 test("reports a transient upstream stream error as retryable and keeps others non-retryable", async () => {
