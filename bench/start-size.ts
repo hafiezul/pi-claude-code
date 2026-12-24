@@ -94,6 +94,8 @@ await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
 const base: Record<string, string | undefined> = { ...process.env };
 // Settings of the session this runs in (a subagent, or T3 Code) must not leak in.
 for (const key of Object.keys(base)) if (/^(?:PI_|CLAUDE_CODE_|CLAUDECODE)/u.test(key)) delete base[key];
+// npx puts this project's own programs first, and with them the `pi` it was developed with.
+base.PATH = (base.PATH ?? "").split(":").filter((folder) => !folder.endsWith("node_modules/.bin")).join(":");
 const environment = (env: Record<string, string> = {}, agentDir?: string) => ({
   ...base,
   PI_CLAUDE_CODE_CLAUDE_MD: "0",
