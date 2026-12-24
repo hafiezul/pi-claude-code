@@ -340,7 +340,6 @@ export async function runInProcessSubagent(
       stalled = true;
       stop();
     }, stallMs);
-    stallTimer.unref();
   };
 
   const onAbort = () => stop();
