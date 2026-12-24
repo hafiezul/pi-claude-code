@@ -233,7 +233,8 @@ test("a subagent's first request reads the conversation's prefix from the cache"
     return cache.request(JSON.parse(sent.toString("utf8")), 0);
   });
   const [, reviewer, explore] = usage;
-  assert.ok(explore!.read >= 8_600 && explore!.write5m < 300, "Explore: " + JSON.stringify(explore));
+  // A share, not a size: the user's own skills are part of the prompt.
+  assert.ok(explore!.read > 20 * explore!.write5m && explore!.write5m < 300, "Explore: " + JSON.stringify(explore));
   assert.ok(reviewer!.read > explore!.read + 4_000 && reviewer!.write5m < 300, "with a role, it reads CLAUDE.md too: " + JSON.stringify(reviewer));
 });
 
