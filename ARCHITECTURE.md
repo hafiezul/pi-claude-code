@@ -190,6 +190,10 @@ tool execution. In particular, it:
 - sends a failed tool call's images without `is_error`, which Anthropic only accepts
   with text, and starts the result with "This tool call failed." instead. Claude Code
   does the same (checked with 2.1.353 to 2.1.357);
+- replaces an image that is cut off or no PNG, JPEG, GIF or WebP with a note
+  (`image-check.ts`). Anthropic refuses the whole request over one such image, and as it stays
+  in the history, every later turn would fail too. An image with the wrong type gets its
+  real one;
 - keeps thinking in replayed assistant messages. Claude Code keeps a replayed
   message's signed thinking only when its frame names the request's model, so
   each assistant frame carries the model that produced it. Without the label a

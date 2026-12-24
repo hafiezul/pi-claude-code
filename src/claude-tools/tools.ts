@@ -11,6 +11,7 @@ import {
   rememberClaudeCodeDescription,
   type ClaudeCodeToolName,
 } from "./names.ts";
+import { readOutputSchema } from "./read-output.ts";
 import { bindToolRuntime } from "./state.ts";
 import { loadModule } from "../load-module.ts";
 
@@ -57,6 +58,7 @@ function createLazyTool(name: ClaudeCodeToolName): ToolDefinition<any, any, any>
     description: CLAUDE_CODE_TOOL_DESCRIPTIONS[name],
     parameters: lazyParameters,
     ...(name === "Bash" && bashOutputSchema ? { outputSchema: bashOutputSchema } : {}),
+    ...(name === "Read" ? { outputSchema: readOutputSchema } : {}),
     defaultActive: false,
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       let tool = resolvedTools.get(name);

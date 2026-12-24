@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { GIF, JPEG, PNG, WEBP } from "./images.ts";
 import type { NativeMessage } from "../src/native-types.ts";
 import type { AssistantMessage, Message, Model, Tool } from "@earendil-works/pi-ai";
 import type { NativeContentBlock } from "../src/native-types.ts";
@@ -86,7 +87,7 @@ test("drops blank user text that Claude Code would remove from its request", () 
   };
   const messages: Message[] = [
     // An image sent without a prompt.
-    { role: "user", content: [{ type: "text", text: "" }, { type: "image", mimeType: "image/png", data: "AA==" }], timestamp: 1 },
+    { role: "user", content: [{ type: "text", text: "" }, { type: "image", mimeType: "image/png", data: PNG }], timestamp: 1 },
     reply,
     // An extension notification, then the bare user message that woke the agent.
     { role: "user", content: [{ type: "text", text: "process exited" }], timestamp: 2 },
@@ -100,12 +101,54 @@ test("drops blank user text that Claude Code would remove from its request", () 
   assert.deepEqual(
     prepareFrames(messages).map((frame) => frame.message.content),
     [
-      [{ type: "image", source: { type: "base64", media_type: "image/png", data: "AA==" } }],
+      [{ type: "image", source: { type: "base64", media_type: "image/png", data: PNG } }],
       [{ type: "text", text: "reply" }],
       [{ type: "text", text: "process exited" }],
       [{ type: "text", text: "reply" }],
       [{ type: "text", text: " continue\n" }],
     ],
+  );
+});
+
+test("sends a note in place of an image Claude can't read, so that it can't block the conversation", () => {
+  const replay = (data: string, mimeType: string, isError = false) => {
+    const content = prepareFrames([
+      { role: "user", content: "shoot", timestamp: 1 },
+      { role: "toolResult", toolCallId: "t1", toolName: "codemode", content: [{ type: "image", data, mimeType }], isError, timestamp: 2 },
+    ])[0]?.message.content[1] as { content: unknown; is_error: boolean };
+    return content;
+  };
+  const image = (data: string, media_type: string) => [{ type: "image", source: { type: "base64", media_type, data } }];
+  const cut = (data: string, bytes: number) => Buffer.from(data, "base64").subarray(0, -bytes).toString("base64");
+
+  for (const [data, type] of [[PNG, "image/png"], [JPEG, "image/jpeg"], [GIF, "image/gif"], [WEBP, "image/webp"]] as const) {
+    assert.deepEqual(replay(data, type).content, image(data, type), type);
+  }
+  // Bytes after the end do no harm, and the wrong type gets corrected.
+  const padded = Buffer.concat([Buffer.from(PNG, "base64"), Buffer.alloc(9)]).toString("base64");
+  assert.deepEqual(replay(padded, "image/png").content, image(padded, "image/png"));
+  assert.deepEqual(replay(PNG, "image/jpeg").content, image(PNG, "image/png"));
+
+  for (const [data, type] of [[PNG, "image/png"], [JPEG, "image/jpeg"], [WEBP, "image/webp"]] as const) {
+    for (const bytes of [1, 20]) {
+      assert.match(String(replay(cut(data, bytes), type).content), /^\[Image left out: its image\/\w+ data is cut off/u, type);
+    }
+  }
+  // The end marker of a JPEG's thumbnail is not the image's own.
+  const jpeg = Buffer.from(JPEG, "base64");
+  const thumbnail = Buffer.from([0xff, 0xe1, 0x00, 0x04, 0xff, 0xd9]);
+  const cutJpeg = Buffer.concat([jpeg.subarray(0, 2), thumbnail, jpeg.subarray(2, -2)]).toString("base64");
+  assert.match(String(replay(cutJpeg, "image/jpeg").content), /cut off/u);
+
+  for (const data of ["", "AAAA", "not base64!", PNG.slice(0, 40) + "[... omitted ...]" + PNG.slice(40)]) {
+    assert.match(String(replay(data, "image/png").content), /not a valid PNG/u);
+  }
+  // Only text is left, so a failed call keeps its flag.
+  assert.equal(replay("AAAA", "image/png", true).is_error, true);
+  // The user's own message too.
+  assert.match(
+    JSON.stringify(prepareFrames([{ role: "user", content: [{ type: "image", data: cut(PNG, 20), mimeType: "image/png" }], timestamp: 1 }])[0]?.message.content),
+    /^\[\{"type":"text","text":"\[Image left out/u,
   );
 });
 
@@ -116,8 +159,8 @@ test("sends a failed tool call's images without the error flag, as Claude Code d
       { role: "toolResult", toolCallId: "t1", toolName: "codemode", content, isError, timestamp: 2 },
     ])[0]?.message.content[1];
   const text = (value: string) => ({ type: "text" as const, text: value });
-  const image = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "a" } };
-  const content = [text("Script failed"), { type: "image" as const, data: "a", mimeType: "image/jpeg" }, text("Script error")];
+  const image = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: JPEG } };
+  const content = [text("Script failed"), { type: "image" as const, data: JPEG, mimeType: "image/jpeg" }, text("Script error")];
 
   // Anthropic: "all content must be type `text` if `is_error` is true".
   assert.deepEqual(replay(content, true), {

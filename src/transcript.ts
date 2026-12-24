@@ -15,6 +15,7 @@ import {
   type Tool,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
+import { sendableImage } from "./image-check.ts";
 import { cacheControlFor, type CacheRetention } from "./cache-retention.ts";
 import { supportsAdaptiveThinking, supportsDisabledThinking, supportsEffortMessages } from "./model-catalog.ts";
 import type { NativeContentBlock, NativeFrame, NativeMessage } from "./native-types.ts";
@@ -346,7 +347,9 @@ function hasAssistantContent(message: AssistantMessage): boolean {
   return assistantContent(message).length > 0;
 }
 
-function imageBlock(block: ImageContent): Record<string, unknown> {
+function sendableBlock(sent: TextContent | ImageContent): Record<string, unknown> {
+  const block = sent.type === "image" ? sendableImage(sent) : sent;
+  if (block.type === "text") return { type: "text", text: sanitizeSurrogates(block.text) };
   return {
     type: "image",
     source: { type: "base64", media_type: block.mimeType, data: block.data },
@@ -359,9 +362,7 @@ function userContent(content: string | (TextContent | ImageContent)[]): unknown[
   if (typeof content === "string") return content.trim() ? [{ type: "text", text: sanitizeSurrogates(content) }] : [];
   return content
     .filter((block) => block.type !== "text" || block.text.trim())
-    .map((block) =>
-      block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
-    );
+    .map(sendableBlock);
 }
 
 /**
@@ -375,17 +376,10 @@ function toolResultBlock(message: ToolResultMessage): Record<string, unknown> {
     content,
     is_error: isError,
   });
-  const hasImages = message.content.some((block) => block.type === "image");
-  if (!hasImages) {
-    const text = message.content
-      .filter((block): block is TextContent => block.type === "text")
-      .map((block) => block.text)
-      .join("\n");
-    return result(sanitizeSurrogates(text), message.isError);
+  const blocks = message.content.map(sendableBlock);
+  if (!blocks.some((block) => block.type === "image")) {
+    return result(blocks.map((block) => block.text).join("\n"), message.isError);
   }
-  const blocks = message.content.map((block) =>
-    block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
-  );
   return result(message.isError ? [{ type: "text", text: "This tool call failed.\n" }, ...blocks] : blocks, false);
 }
 
