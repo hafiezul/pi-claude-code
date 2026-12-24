@@ -1,0 +1,22 @@
+{
+  "esbuild-new": {
+    "baseSha": "2faedf5e15cc4b954989fe692eef9640133ae280",
+    "fixSha": "e0755b46922195b1b340e3d6f84d11eb7c10a3b6"
+  },
+  "nats-unsub": {
+    "baseSha": "5bae4c0d31464b8728cf079dd2869aa0920359f4",
+    "fixSha": "fe4df977b0fc84aacc0a536dc2ee9096810fd882"
+  },
+  "nats-nak": {
+    "baseSha": "99d56b4888e14d33fa42bae3cf9cc3e81607291f",
+    "fixSha": "e0a4e9944e0cf9c80c1c4f4ecbe0d7d963752944"
+  },
+  "fzf-nfc": {
+    "baseSha": "9fe00e0d787d792deabfc246bb9b8a6aa94f8c04",
+    "fixSha": "eae8dde42573171b4e4344fbaeb144f73a09d54d"
+  },
+  "esbuild-tla": {
+    "baseSha": "5c15177a308c7224604058a769c4abf0a66b0a36",
+    "fixSha": "04627b6cf99b4a7491bebb0268173a7c77a85030"
+  }
+}

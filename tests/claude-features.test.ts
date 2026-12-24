@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { closeClaudeProcesses, runClaudeRequest } from "../src/claude-cli.ts";
 import { captureGitStatusSnapshot } from "../src/claude-md.ts";
-import { GIT_STATUS_ENV, LEAN_OUTPUT_ENV, LEAN_OUTPUT_SECTION } from "../src/claude-mode.ts";
+import { GIT_STATUS_ENV, LEAN_OUTPUT_ENV, LEAN_PROFILE_OUTPUT_SECTION } from "../src/claude-mode.ts";
 import {
   ADVISOR_ENV,
   ADVISOR_REMOVED,
@@ -381,8 +381,8 @@ test("only Claude 5.6 on this provider is told to keep tool output small, unless
     await emit(fake, "before_agent_start", { systemPromptOptions: options }, ctx);
     return options.sections.claude_output_size;
   };
-  assert.equal(await section("claude-opus-5-6"), LEAN_OUTPUT_SECTION);
-  assert.equal(await section("claude-sonnet-5-6"), LEAN_OUTPUT_SECTION);
+  assert.equal(await section("claude-opus-5-6"), LEAN_PROFILE_OUTPUT_SECTION);
+  assert.equal(await section("claude-sonnet-5-6"), LEAN_PROFILE_OUTPUT_SECTION);
   assert.equal(await section("claude-opus-5-5"), undefined);
   assert.equal(await section("claude-opus-5-6", "example-gateway"), undefined);
   process.env[LEAN_OUTPUT_ENV] = "0";

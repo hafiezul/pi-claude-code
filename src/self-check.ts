@@ -185,7 +185,7 @@ export async function runSelfCheck(input: SelfCheckInput): Promise<Check[]> {
     const expectedCount = toolsMode === "core" ? CORE_PROFILE_TOOL_COUNT : allTools;
     const active = CLAUDE_CODE_TOOL_NAMES.filter((name) => input.activeTools.includes(name));
     const missing = REQUIRED_TOOLS.filter((name) => !input.activeTools.includes(name));
-    const profileNote = toolsMode === "core" ? " (core profile)" : "";
+    const profileNote = toolsMode === "full" ? "" : ` (${toolsMode} profile)`;
     checks.push(
       missing.length
         ? {

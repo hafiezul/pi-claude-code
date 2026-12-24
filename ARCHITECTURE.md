@@ -291,6 +291,43 @@ other provider or API (`anthropic-messages`, `bedrock-converse-stream`,
 `openai-completions`, `pi-messages`, ...) keep Pi's own tools and prompt, and a
 stray call to one of these tools there is blocked.
 
+### Lean default
+
+A session starts with `Read`, `Edit`, `Write`, `Bash` and `tool_search`, and with Pi's prompt
+instead of Claude Code's. First request, without the user's own skills and instruction files,
+in characters (`bench/start-size.ts`, Pi 1.11.0, Claude Code 2.1.358, Opus 5.6):
+
+| Part | `full` | `lean` | Codemode `only`, before | Codemode `only`, `lean` |
+| - | - | - | - | - |
+| Tool definitions | 13,866 | 8,098 | 1,596 | 1,596 |
+| System prompt | 8,428 | 3,476 | 21,529 | 10,857 |
+| Messages (environment, Claude Code's skills list) | 7,553 | 993 | 993 | 993 |
+| Total | 29,847 | 12,567 | 24,118 | 13,446 |
+
+At about 2.9 characters per token that is some 6,000 tokens per request. The money is less,
+since they are written to the cache once and then read at a fortieth of that price: $0.05 for the
+first request and $0.001 for each later one at Opus 5.6's prices, so 7% to 12% of runs that cost
+$0.46 to $0.85 and 3% of one that cost $2.11. Those shares are calculated. In 22 pairs
+of real runs on ten coding tasks, lean cost 8% less in total (-18% to +1%) and both setups passed all of them; see
+[bench/quality](bench/quality/README.md) for what that can't show.
+
+- **Why these four.** `Glob` and `Grep` were 29% of the tool text, and Claude Code itself doesn't
+  send them by default. With `Skill` declared, Claude Code adds a list of its built-in skills
+  (6,560 characters). Pi's own `bash` has no default time limit, so Claude Code's stays.
+- **Two captures.** Claude Code words `Bash` by the other tools: with `Grep` declared it says not
+  to search with `grep`. `leanClaudeCodeTools` therefore takes everything but `Glob` and `Grep`
+  from a capture without them. It drops one line, about `find`, `grep` and `rg` skipping some
+  folders: that is done by shell functions of Claude Code's which Pi's shell doesn't have.
+- **What can be loaded.** Pi's `tool_search` names no tools, so `LEAN_DEFERRED_SECTION` does. The
+  text is the same in every session and in subagents, which keeps the shared prefix.
+- **The cache.** A loaded tool goes in as a native mid-conversation addition: in the benchmark the
+  request after loading `Grep` or `Skill` reads all of the one before. Loading `Skill` doesn't
+  bring Claude Code's skills list into the conversation.
+- **Typed `/code-review`** needs `Skill` active for its turn, so `canRunReviewTurn` loads it.
+- **What is gone** with Claude Code's prompt is its general advice, for example on pasted text that
+  holds instructions, on reporting failures plainly and on private data. The rules on commits and on
+  reading before editing are in the tool descriptions, and stay.
+
 ### Tool registry and implementations
 
 - `names.ts` is the single list: names, the Pi tool each replaces
@@ -325,7 +362,7 @@ stray call to one of these tools there is blocked.
   re-registers each with Claude Code's captured description and schema
   (`$schema` removed), so direct calls, codemode `on` and codemode `only`
   script declarations all show Claude Code's text. `setDeferredMode` sets the
-  20 deferred tools' exposure: `deferred` in the `claude_code` namespace while
+  20 deferred tools' exposure (23 in the lean profile): `deferred` in the `claude_code` namespace while
   codemode or `tool_search` is active, `direct` otherwise, `hidden` when the
   mode is off or under `PI_CLAUDE_CODE_TOOLS=core`, with per-tool direct
   overrides (`PI_CLAUDE_CODE_DIRECT_TOOLS`, e.g. `ReportFindings` inside
@@ -896,7 +933,7 @@ and for code-review the level and flags, so nothing is bundled:
 
 ## Benchmarks
 
-`bench/` measures what the extension costs. No script sends anything to
+`bench/` measures what the extension costs. No script but `quality/run.ts` sends anything to
 Anthropic, and none is part of the published package.
 
 - `npx tsx bench/e2e.ts` runs an agent loop with the real, logged-in `claude`
@@ -905,6 +942,11 @@ Anthropic, and none is part of the published package.
 - `npx tsx bench/scale.ts` measures one more tool call in sessions of 50, 500 and 2,000 with
   the real `claude` and a local fake upstream: CPU, waiting time, processes and memory.
   `FRESH=7`, `IMAGE=1` and `STEER=1` mix in fresh processes, images and prompts.
+- `npx tsx bench/start-size.ts [setup...]` measures a new session's first request by part, for
+  the default, `full` and codemode setups, and what the cache reads after a tool is loaded
+  (`LOAD=Skill`). It fails when the default starts with more than 13,000 characters.
+- `npx tsx bench/quality/run.ts` compares two setups on real coding tasks with hidden checks.
+  Its `run` command is the exception here: it sends real requests and uses your plan.
 - `npx tsx bench/cpu.ts` measures CPU time in Pi's process and the replay data
   stored per turn, with a fake `claude`.
 - `npx tsx bench/cache.ts` plays a working day (new worktrees, breaks of 2 to 112

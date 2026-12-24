@@ -26,11 +26,12 @@ export function claudeCodeEnv(): Record<string, string | undefined> {
 
 /**
  * Tool profile for `PI_CLAUDE_CODE_TOOLS`:
- * - `full` (default): all usable Claude Code tools (with infrequent ones deferred when codemode/tool_search is active);
+ * - `lean` (default): `Read`, `Edit`, `Write` and `Bash`, the others deferred behind codemode/tool_search, and Pi's prompt;
+ * - `full`: `Glob`, `Grep` and `Skill` as well, and Claude Code's own prompt with Pi's after it;
  * - `core`: Core 6 (`Read`, `Edit`, `Write`, `Bash`, `Glob`, `Grep`) + `Skill` only;
  * - `off`: Pi's own tools.
  */
-export type ClaudeCodeToolsMode = "full" | "core" | "off";
+export type ClaudeCodeToolsMode = "lean" | "full" | "core" | "off";
 
 export function claudeCodeToolsMode(
   env: Record<string, string | undefined> = process.env,
@@ -42,8 +43,8 @@ export function claudeCodeToolsMode(
     if (key !== undefined) raw = env[key];
   }
   const normalized = raw?.trim().toLowerCase();
-  if (!normalized) return "full";
-  if (normalized === "core") return "core";
+  if (!normalized) return "lean";
+  if (normalized === "core" || normalized === "full") return normalized;
   if (!envFlagEnabled(normalized)) return "off";
-  return "full";
+  return "lean";
 }

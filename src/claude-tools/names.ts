@@ -95,6 +95,20 @@ export const CLAUDE_CODE_DEFERRED_TOOL_NAMES = [
 export const CLAUDE_CODE_DIRECT_EXTRA_TOOLS = ["Skill"] as const;
 
 /**
+ * Direct tools that the lean profile defers too, so that only the core tools are sent. Claude
+ * Code doesn't send `Glob` and `Grep` by default either, and with `Skill` declared it adds a
+ * list of its built-in skills that is longer than all of Pi's prompt.
+ */
+export const CLAUDE_CODE_LEAN_DEFERRED_TOOL_NAMES = ["Glob", "Grep", "Skill"] as const;
+
+const LEAN_DEFERRED_SET = new Set<string>(CLAUDE_CODE_LEAN_DEFERRED_TOOL_NAMES);
+
+/** Whether a tool is one that is loaded on demand, in this profile. */
+export function isDeferredTool(name: ClaudeCodeToolName, lean: boolean): boolean {
+  return CLAUDE_CODE_TOOL_REGISTRY[name].deferred || (lean && LEAN_DEFERRED_SET.has(name));
+}
+
+/**
  * Tools Claude Code leaves out of its request on this extension's provider (Monitor
  * and PushNotification under CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC;
  * Workflow unless the plan or its settings turn it on; the interactive ones in `-p`), so Pi's definitions are sent. A capture
@@ -117,6 +131,22 @@ export const CLAUDE_CODE_NAMESPACE: ToolNamespace = {
     "Agent, which starts a subagent (only when the user asks for one); and where the user can answer, " +
     "AskUserQuestion, EnterPlanMode and ExitPlanMode. Read a tool's description before its first use.",
 };
+
+export const CLAUDE_CODE_LEAN_NAMESPACE: ToolNamespace = {
+  ...CLAUDE_CODE_NAMESPACE,
+  description: CLAUDE_CODE_NAMESPACE.description!.replace(
+    "tools: ",
+    "tools: Grep and Glob, Skill (Claude Code's own skills, such as simplify or claude-api), ",
+  ),
+};
+
+/**
+ * Tells Claude what `tool_search` can load: Pi's description of it names no tools. The same
+ * text in every session, so that subagents and other projects share the cached prompt.
+ */
+export const LEAN_DEFERRED_SECTION = `<deferred_tools>
+Not loaded yet; load one with tool_search, by name, when the task calls for it. ${CLAUDE_CODE_LEAN_NAMESPACE.description}
+</deferred_tools>`;
 
 export interface ClaudeCodeToolSpec {
   name: ClaudeCodeToolName;
