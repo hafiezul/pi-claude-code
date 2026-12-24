@@ -1810,7 +1810,7 @@ test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () =
   assert.equal(invalid.retryable, false);
 });
 
-test("says when the plan limit that rejected a request resets, and only then", async () => {
+test("names the plan limit that rejected a request and its reset, and retries only a short or unknown wait", async () => {
   const limited = (headers: Record<string, string>, message = "This request would exceed your account's rate limit.") =>
     failingUpstreamTurn(async (request, response) => {
       for await (const _chunk of request);
@@ -1824,15 +1824,29 @@ test("says when the plan limit that rejected a request resets, and only then", a
   const rejected = { status: "rejected", "representative-claim": "five_hour", reset };
 
   const known = await limited(rejected);
-  assert.match(known.message, /^Incomplete Claude Code upstream response \(status 429, .*rate limit\.\) Your limit/);
+  assert.match(known.message, /^Claude usage limit reached \(5-hour\)\. Your limit resets at [^a-z]*\.$/);
+  assert.equal(known.retryable, false);
   const [, date, time, offset] = / Your limit resets at (\d{4}-\d\d-\d\d) (\d\d:\d\d) ([+-]\d\d:\d\d)\.$/.exec(known.message) ?? [];
   assert.equal(Date.parse(`${date}T${time}${offset}`), Math.ceil((now + 3600) / 60) * 60_000, known.message);
 
   // The limit is still the plan's when Anthropic leaves the status out, or when there are credits too.
   const { status: _, ...unstated } = rejected;
-  for (const headers of [unstated, { ...rejected, "overage-status": "allowed" }]) {
-    assert.match((await limited(headers)).message, / Your limit resets at /, JSON.stringify(headers));
+  for (const [headers, start] of [
+    [unstated, "Claude usage limit reached (5-hour). Your limit resets at "],
+    [{ ...rejected, "overage-status": "allowed" }, "Claude usage limit reached (5-hour). Your limit resets at "],
+    [{ ...rejected, "representative-claim": "seven_day_opus" }, "Claude usage limit reached (weekly Opus). Your limit resets at "],
+    [{ ...rejected, "representative-claim": "new_limit" }, "Claude usage limit reached. Your limit resets at "],
+    [{ status: "rejected", reset }, "Claude usage limit reached. Your limit resets at "],
+  ] as const) {
+    const { message, retryable } = await limited(headers);
+    assert.ok(message.startsWith(start), message);
+    assert.equal(retryable, false, message);
   }
+
+  // A minute or less can pass while Pi retries.
+  const soon = await limited({ ...rejected, reset: String(Math.floor(Date.now() / 1000) + 60) });
+  assert.match(soon.message, /^Incomplete Claude Code upstream response \(status 429, .*rate limit\.\) Your limit resets at [^a-z]*\.$/);
+  assert.equal(soon.retryable, true);
 
   const without: Array<[string, Record<string, string>, string?]> = [
     ["no headers", {}],
@@ -1848,10 +1862,9 @@ test("says when the plan limit that rejected a request resets, and only then", a
   ];
   const results = await Promise.all(without.map(([, headers, message]) => limited(headers, message)));
   for (const [index, { message, retryable }] of results.entries()) {
-    assert.match(message, /status 429/, without[index]![0]);
+    assert.match(message, /^Incomplete Claude Code upstream response \(status 429/, without[index]![0]);
     assert.doesNotMatch(message, /resets at/, without[index]![0]);
-    // The sentence does not change what Pi's retry classifier makes of the error.
-    assert.equal(retryable, known.retryable, without[index]![0]);
+    assert.equal(retryable, true, without[index]![0]);
   }
 });
 

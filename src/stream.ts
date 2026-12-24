@@ -15,7 +15,7 @@ import {
   type ToolCall,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
-import { describeUsageCreditsRejection } from "./billing.ts";
+import { describeUsageCreditsRejection, PlanLimitError } from "./billing.ts";
 import { hasCapturedDefinition, isClaudeCodeTool } from "./claude-tools/names.ts";
 import { getSessionCwd, getSubagentConfig } from "./claude-tools/state.ts";
 import { MAIN_CACHE_TTL_ENV, resolveCacheRetention } from "./cache-retention.ts";
@@ -556,6 +556,12 @@ export function streamClaudeCode(
     } catch (error) {
       output.stopReason = options?.signal?.aborted ? "aborted" : "error";
       output.errorMessage = normalizeError(error);
+      if (error instanceof PlanLimitError) {
+        output.diagnostics = [
+          ...(output.diagnostics ?? []),
+          { type: "claude-code.plan-limit", timestamp: Date.now(), details: error.upstream },
+        ];
+      }
       for (const block of output.content) {
         delete (block as Partial<IndexedBlock>).nativeIndex;
         delete (block as Partial<IndexedToolCall>).partialJson;

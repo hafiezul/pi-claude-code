@@ -327,6 +327,19 @@ test("Agent: background by default, waited for inside a subagent, and limited in
   assert.match(textOf(await run({ run_in_background: true })), /^\[Subagent hand-back\]/u);
 });
 
+test("a subagent that a plan limit stops hands back what it wrote", async (t) => {
+  const limit = "Claude usage limit reached (5-hour). Your limit resets at 2026-12-25 23:00 +08:00.";
+  const fake = await fakePi(
+    t,
+    `say("so far");
+print({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: ${JSON.stringify(limit)}, content: [] } });`,
+  );
+  const params = { description: "Do it", prompt: "go", run_in_background: false } as any;
+  const report = textOf(await claudeAgentTool.execute("toolu_1", params, undefined, undefined, session(t, "limited", fake.root)));
+  assert.match(report, /^\[Subagent hand-back\][\s\S]*so far/u);
+  assert.ok(report.includes(`cut off by an API error and didn't finish its task: ${limit}`), report);
+});
+
 test("a background subagent that leaves a command running reports twice", async (t) => {
   const fake = await fakePi(
     t,

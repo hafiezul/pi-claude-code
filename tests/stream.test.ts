@@ -87,6 +87,53 @@ for await (const line of input) {
 });
 
 
+test("keeps the upstream response of a plan limit for debugging", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-claude-code-stream-"));
+  t.after(async () => {
+    await closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  });
+  const executable = join(root, "fake-claude.mjs");
+  const refusal = {
+    status: 429,
+    headers: {
+      "request-id": "req_1",
+      "anthropic-ratelimit-unified-status": "rejected",
+      "anthropic-ratelimit-unified-representative-claim": "seven_day",
+      "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 3600),
+    },
+    body: { type: "error", error: { type: "rate_limit_error", message: "over the rate limit" } },
+  };
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
+  process.exit(0);
+}
+for await (const line of readline.createInterface({input: process.stdin})) {
+  const {type, message} = JSON.parse(line);
+  if (type !== "user") continue;
+  const body = JSON.stringify({messages: [message], refusal: ${JSON.stringify(refusal)}});
+  await (await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {method: "POST", body})).text();
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: true}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+  const model = CLAUDE_CODE_MODELS.find((candidate) => candidate.id === "claude-opus-5-5")!;
+  const context = { systemPrompt: "system", messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 1 }] };
+  const options = { env: { PI_CLAUDE_CODE_COMMAND: executable }, timeoutMs: 5_000, cacheRetention: "none" };
+  const message = await streamClaudeCode(model, context as never, options as never).result();
+  assert.match(message.errorMessage!, /^Claude usage limit reached \(weekly\)\. /);
+  assert.deepEqual(
+    message.diagnostics?.map(({ type, details }) => ({ type, details })),
+    [{ type: "claude-code.plan-limit", details: { status: 429, requestId: "req_1", error: "over the rate limit" } }],
+  );
+});
+
 test("replays a cache-warming request on a one-shot process and keeps the session's warm one", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-claude-code-stream-"));
   const executable = join(root, "fake-claude.mjs");
