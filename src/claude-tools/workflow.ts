@@ -113,14 +113,24 @@ async function workflowFolders(cwd: string): Promise<string[]> {
   return folders;
 }
 
+const parsedWorkflowCache = new Map<string, { mtimeMs: number; size: number; name: string; source: string }>();
+
 /** Saved workflows by name. The closest folder wins; files that aren't workflows are left out. */
 async function savedWorkflows(cwd: string): Promise<Map<string, string>> {
   const found = new Map<string, string>();
   for (const folder of await workflowFolders(cwd)) {
     for (const file of (await readdir(folder).catch(() => [])).filter((name) => name.endsWith(".js")).sort()) {
+      const fullPath = join(folder, file);
       try {
-        const source = await readFile(join(folder, file), "utf8");
+        const info = await stat(fullPath);
+        const cached = parsedWorkflowCache.get(fullPath);
+        if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+          if (!found.has(cached.name)) found.set(cached.name, cached.source);
+          continue;
+        }
+        const source = await readFile(fullPath, "utf8");
         const { name } = parseWorkflowScript(source).meta;
+        parsedWorkflowCache.set(fullPath, { mtimeMs: info.mtimeMs, size: info.size, name, source });
         if (!found.has(name)) found.set(name, source);
       } catch {
         // Unreadable, or not a valid script.
@@ -477,19 +487,19 @@ function startEngine(engine: Engine, signal: AbortSignal): { outcome: Promise<Ou
           throw new CallError(`agent({agentType}): ${error.message.replace(/^Agent type/u, "agent type")}`);
         });
       }
-      await slots.take();
-      held = true;
-      signal.throwIfAborted();
-
       const model = resolveAgentModel(typeof wantedModel === "string" ? wantedModel : definition.model, ctx);
       const sameModel = !!ctx.model && model === `${ctx.model.provider}/${ctx.model.id}`;
       const effort = typeof wantedEffort === "string" && EFFORTS.has(wantedEffort) ? wantedEffort : (definition.effort ?? (sameModel ? ctx.thinkingLevel : undefined));
 
+      // Wait for the prefix leader BEFORE acquiring a concurrency slot so waiting followers
+      // never starve agents from another prefix group in heterogeneous workflows.
       const prefix = digest([model, effort, agentType, schema]);
       const leader = prefixes.get(prefix);
       let answering: (() => void) | undefined;
-      if (leader) await leader;
-      else if (staggerMs() > 0) {
+      if (leader) {
+        await leader;
+        signal.throwIfAborted();
+      } else if (staggerMs() > 0) {
         prefixes.set(
           prefix,
           new Promise((go) => {
@@ -498,6 +508,9 @@ function startEngine(engine: Engine, signal: AbortSignal): { outcome: Promise<Ou
           }),
         );
       }
+
+      await slots.take();
+      held = true;
       signal.throwIfAborted();
 
       agent.state = "running";

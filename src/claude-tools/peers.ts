@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { basename, join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { claudeSettingsFiles, readClaudeSettings } from "../claude-settings.ts";
@@ -44,7 +44,8 @@ type InboxItem =
 
 interface OwnSession {
   entry: SessionEntry;
-  timer: NodeJS.Timeout;
+  timer?: NodeJS.Timeout;
+  watcher?: FSWatcher;
   watchers: Map<string, number>;
   waitingFor: Map<string, number>;
   recent: Map<string, number>;
@@ -224,10 +225,14 @@ function takeInbox(id: string): InboxItem[] {
   }
 }
 
-export function registerPeers(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) => boolean): void {
+export function registerPeers(
+  pi: ExtensionAPI,
+  modeOn: (ctx: ExtensionContext) => boolean,
+  initialCtx?: ExtensionContext,
+): void {
   const deliver = (ctx: ExtensionContext, session: OwnSession) => {
     // Messages wait while another provider's model is selected: that is normal Pi.
-    const items = hasMail(session.entry.id) && modeOn(ctx) ? takeInbox(session.entry.id) : [];
+    const items = modeOn(ctx) && hasMail(session.entry.id) ? takeInbox(session.entry.id) : [];
     const setting = items.length ? inboundSetting(session.entry.cwd) : "accept";
     for (const item of items) {
       if (item.type === "watch") {
@@ -273,11 +278,21 @@ export function registerPeers(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) 
   };
   // Held here as well: by the time a session shuts down, its state may be gone.
   let joined: OwnSession | undefined;
+  const stopWatching = (session: OwnSession) => {
+    if (session.timer) clearInterval(session.timer);
+    session.timer = undefined;
+    try {
+      session.watcher?.close();
+    } catch {
+      // Already closed.
+    }
+    session.watcher = undefined;
+  };
   const leave = () => {
     const session = joined;
     if (!session) return;
     joined = undefined;
-    clearInterval(session.timer);
+    stopWatching(session);
     // Who asked while another provider's model was selected still hears that it ended.
     for (const item of takeInbox(session.entry.id)) if (item.type === "watch") session.watchers.set(item.from, Date.now());
     tellWatchers(session, true);
@@ -285,10 +300,15 @@ export function registerPeers(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) 
     if (path) for (const kind of ["json", "inbox"]) rmSync(join(path, `${session.entry.id}.${kind}`), { force: true });
   };
 
-  onceModeIsOn(pi, modeOn, (ctx) => {
-    if (!folder()) return;
+  onceModeIsOn(
+    pi,
+    modeOn,
+    (ctx) => {
+    const dir = folder();
+    if (!dir) return;
     leave();
     const cwd = activePrimaryCwd(ctx);
+    const refuses = inboundSetting(cwd) === "refuse";
     const entry: SessionEntry = {
       id: randomBytes(8).toString("hex"),
       name: ctx.sessionManager?.getSessionName?.() || `${basename(cwd)}-${randomBytes(1).toString("hex")}`,
@@ -297,7 +317,7 @@ export function registerPeers(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) 
       startedAt: Date.now(),
       // Claude may be picked while another model's turn still runs.
       busy: ctx.isIdle?.() === false,
-      ...(inboundSetting(cwd) === "refuse" ? { refuses: true } : {}),
+      ...(refuses ? { refuses: true } : {}),
     };
     const session: OwnSession = {
       entry,
@@ -306,19 +326,50 @@ export function registerPeers(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) 
       recent: new Map(),
       sent: [],
       unprompted: 0,
-      timer: setInterval(() => {
-        try {
-          deliver(ctx, session);
-        } catch {
-          // The session has ended, or its folder is gone.
-          clearInterval(session.timer);
-        }
-      }, POLL_MS),
     };
-    session.timer.unref();
+    const inboxName = `${entry.id}.inbox`;
+    const DEFERRED_POLL_MS = 250;
+    const check = () => {
+      try {
+        if (!modeOn(ctx)) {
+          // Mail arrived while another provider's model is active; poll only until delivered.
+          if (hasMail(entry.id) && !session.timer) {
+            session.timer = setInterval(check, DEFERRED_POLL_MS);
+            session.timer.unref();
+          }
+          return;
+        }
+        deliver(ctx, session);
+        if (session.timer && session.watcher && !hasMail(entry.id)) {
+          clearInterval(session.timer);
+          session.timer = undefined;
+        }
+      } catch {
+        stopWatching(session);
+      }
+    };
+    if (!refuses) {
+      try {
+        const watcher = watch(dir, { persistent: false }, (_event, filename) => {
+          if (!filename || filename === inboxName || filename.endsWith(".inbox")) check();
+        });
+        watcher.on("error", () => {
+          stopWatching(session);
+        });
+        session.watcher = watcher;
+      } catch {
+        session.timer = setInterval(check, POLL_MS);
+        session.timer.unref();
+      }
+    }
     joined = session;
     own.set(getSessionState(ctx), session);
     update(ctx, {});
+    if (!refuses && hasMail(entry.id)) check();
+  }, initialCtx);
+  pi.on("model_select", (_event, ctx) => {
+    const session = own.get(getSessionState(ctx));
+    if (session && !session.entry.refuses) deliver(ctx, session);
   });
   pi.on("agent_start", (_event, ctx) => void update(ctx, { busy: true, name: ctx.sessionManager?.getSessionName?.() || (own.get(getSessionState(ctx))?.entry.name ?? "") }));
   pi.on("message_end", (event, ctx) => {

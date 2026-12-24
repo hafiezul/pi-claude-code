@@ -12,7 +12,9 @@ import { contentText, type SystemMessage } from "@earendil-works/pi-ai";
 const SESSION_SECTIONS = new Set([
   "addendum",
   "project_context",
+  "project_skills",
   "cwd",
+  "claude_workflows",
   "claude_output_style",
   "claude_git_status",
   "claude_memory",
@@ -77,15 +79,19 @@ export function layoutSystemPrompt(message: SystemMessage | undefined): SystemPr
   if (!message) return { text: "", sessionPart: "" };
   const shared = [contentText(message.content)];
   const session: string[] = [];
+  const trailingSession: string[] = [];
   const sections = message.sections ?? {};
   for (const [name, text] of Object.entries(sections)) {
     if (!text) continue;
     const own = SESSION_SECTIONS.has(name) || (name === "skills" && listsProjectSkills(text, sections.cwd));
-    (own ? session : shared).push(text);
+    // Place `addendum` (e.g. subagent role instructions) last inside `sessionPart` so subagents
+    // share the parent's cached `project_context`, `cwd`, and `claude_git_status` prefix.
+    if (name === "addendum") trailingSession.push(text);
+    else (own ? session : shared).push(text);
   }
   const join = (parts: string[]) => parts.filter((part) => part.length > 0).join("\n\n");
   const sharedPart = join(shared);
-  const sessionPart = join(session);
+  const sessionPart = join([...session, ...trailingSession]);
   // With nothing in front of it, there is no shared part to cache separately.
   return { text: join([sharedPart, sessionPart]), sessionPart: sharedPart ? sessionPart : "" };
 }

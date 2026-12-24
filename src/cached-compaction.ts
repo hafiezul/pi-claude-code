@@ -14,8 +14,8 @@ import { PROMPT_CACHE } from "./cache-retention.ts";
 import { debugLog } from "./debug-log.ts";
 import { settingOn } from "./env.ts";
 import { forgetRequest, lastRequest, type LastRequest } from "./last-request.ts";
-import { PROVIDER_ID } from "./model-catalog.ts";
-import { streamClaudeCode } from "./stream.ts";
+import { PROVIDER_ID, supportsEffortMessages } from "./model-catalog.ts";
+import type { streamClaudeCode } from "./stream.ts";
 
 /**
  * Compaction summaries that read the conversation from the prompt cache, as in Claude Code
@@ -187,17 +187,33 @@ function carryFileLists(event: SessionBeforeCompactEvent): void {
 export async function cachedSummary(
   event: SessionBeforeCompactEvent,
   last: LastRequest,
-  stream: typeof streamClaudeCode = streamClaudeCode,
+  stream?: typeof streamClaudeCode,
 ): Promise<CompactionResult | string> {
   const { preparation, branchEntries, customInstructions, signal } = event;
   const since = messagesSince(branchEntries, last.answer);
   if (!since) return "the conversation changed since the last request";
   const instructions = summaryInstructions(firstKept(buildSessionProjection(branchEntries).entries, preparation.firstKeptEntryId), customInstructions);
   const messages = [...last.context.messages, ...since, { role: "user" as const, content: [{ type: "text" as const, text: instructions }], timestamp: Date.now() }];
-  // Everything that shapes the cached part stays as it was, the thinking level included. The
-  // request gets a process of its own and leaves the session's alone, like cache warming.
-  const options = { ...last.options, signal, maxRetries: 0, disableContinuation: true };
-  const answer = await stream(last.model, { ...last.context, messages } as LastRequest["context"], options).result();
+  // Everything that shapes the cached part stays as it was. Use 5-minute write TTL for
+  // the throwaway summary tail (still reads the live 1h prefix at 0.1x), and on models
+  // where effort travels as a trailing system message after the cache breakpoint, lower
+  // effort so compaction doesn't spend high/xhigh thinking tokens.
+  const loweredReasoning =
+    supportsEffortMessages(last.model.id) && last.options.reasoning && last.options.reasoning !== "minimal"
+      ? customInstructions?.trim()
+        ? "medium"
+        : "low"
+      : last.options.reasoning;
+  const options = {
+    ...last.options,
+    ...(loweredReasoning !== undefined ? { reasoning: loweredReasoning } : {}),
+    cacheRetention: "short" as const,
+    signal,
+    maxRetries: 0,
+    disableContinuation: true,
+  };
+  const runStream = stream ?? (await import("./stream.ts")).streamClaudeCode;
+  const answer = await runStream(last.model, { ...last.context, messages } as LastRequest["context"], options).result();
   if (answer.stopReason !== "stop") return `the request ended with ${answer.stopReason}${answer.errorMessage ? `: ${answer.errorMessage}` : ""}`;
   if (answer.content.some((block) => block.type === "toolCall")) return "Claude called a tool";
   const text = answer.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n").trim();

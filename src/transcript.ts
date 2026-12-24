@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   getDeclaredTools,
   getInitialSystemMessage,
@@ -247,22 +248,41 @@ export function getReminders(messages: Message[]): Array<unknown[] | undefined> 
   return replayedCarriers(messages).map((carrier) => carrier?.reminders);
 }
 
-/** Fields that hold the same in Claude's blocks and in Pi's: nearly all of a reply. */
-const SHARED_FIELDS: Record<string, Array<[native: string, pi: string]>> = {
-  text: [["text", "text"]],
-  thinking: [["thinking", "thinking"], ["signature", "thinkingSignature"]],
-  redacted_thinking: [["data", "thinkingSignature"]],
-  tool_use: [["id", "id"], ["input", "arguments"]],
-};
-
 /** Native blocks with their shared fields taken from Pi's content of the same turn, or blank. */
 function swapShared(blocks: NativeContentBlock[], pi?: AssistantMessage["content"]): NativeContentBlock[] {
-  return blocks.map((block, index) => {
-    const from = pi?.[index] as unknown as Record<string, unknown> | undefined;
-    const shared = SHARED_FIELDS[block.type] ?? [];
-    // Replaced in place, so the keys keep Claude's order.
-    return { ...block, ...Object.fromEntries(shared.map(([native, own]) => [native, from?.[own] ?? null])) } as NativeContentBlock;
-  });
+  const out = new Array<NativeContentBlock>(blocks.length);
+  for (let index = 0; index < blocks.length; index++) {
+    const block = blocks[index]!;
+    const from = pi?.[index];
+    switch (block.type) {
+      case "text":
+        out[index] = { ...block, text: from?.type === "text" ? from.text : (null as never) };
+        break;
+      case "thinking":
+        out[index] = {
+          ...block,
+          thinking: from?.type === "thinking" ? from.thinking : (null as never),
+          signature: from?.type === "thinking" ? (from.thinkingSignature ?? (null as never)) : (null as never),
+        };
+        break;
+      case "redacted_thinking":
+        out[index] = {
+          ...block,
+          data: from?.type === "thinking" ? (from.thinkingSignature ?? (null as never)) : (null as never),
+        };
+        break;
+      case "tool_use":
+        out[index] = {
+          ...block,
+          id: from?.type === "toolCall" ? from.id : (null as never),
+          input: from?.type === "toolCall" ? (from.arguments as Record<string, unknown>) : (null as never),
+        };
+        break;
+      default:
+        out[index] = { ...block };
+    }
+  }
+  return out;
 }
 
 /** Hash of a turn's content, to tell whether it is still as Claude wrote it. */
@@ -271,13 +291,41 @@ function contentHash(content: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(content)).digest("base64");
 }
 
+const VERIFIED_CONTENT_CACHE_MAX = 2_000;
+const verifiedContentCache = new Map<
+  string,
+  { carrierContent: NativeContentBlock[]; piContent: AssistantMessage["content"]; blocks: NativeContentBlock[] }
+>();
+
 /** The turn as Claude wrote it, or undefined when it was edited since. */
 function originalContent(message: AssistantMessage, carrier: ReplayCarrier): NativeContentBlock[] | undefined {
   if (carrier.projection) {
     return projectionsEqual(assistantProjection(message), carrier.projection) ? [...carrier.message.content] : undefined;
   }
+  if (carrier.message.content.length !== message.content.length) return undefined;
+  if (carrier.hash) {
+    const cached = verifiedContentCache.get(carrier.hash);
+    if (
+      cached &&
+      isDeepStrictEqual(cached.piContent, message.content) &&
+      isDeepStrictEqual(cached.carrierContent, carrier.message.content)
+    ) {
+      return cached.blocks;
+    }
+  }
   const blocks = swapShared(carrier.message.content, message.content);
-  return blocks.length === message.content.length && contentHash(blocks) === carrier.hash ? blocks : undefined;
+  if (contentHash(blocks) !== carrier.hash) return undefined;
+  if (carrier.hash) {
+    if (verifiedContentCache.size >= VERIFIED_CONTENT_CACHE_MAX) {
+      verifiedContentCache.delete(verifiedContentCache.keys().next().value!);
+    }
+    verifiedContentCache.set(carrier.hash, {
+      carrierContent: structuredClone(carrier.message.content),
+      piContent: structuredClone(message.content),
+      blocks,
+    });
+  }
+  return blocks;
 }
 
 function projectionsEqual(left: AssistantProjection, right: AssistantProjection): boolean {
@@ -703,6 +751,26 @@ export function buildExtraBody(
   return body;
 }
 
+function sharedBlocksMatch(native: NativeContentBlock[], pi: AssistantMessage["content"]): boolean {
+  if (native.length !== pi.length) return false;
+  for (let i = 0; i < native.length; i++) {
+    const n = native[i]!;
+    const p = pi[i]!;
+    if (n.type === "text") {
+      if (p.type !== "text" || n.text !== p.text) return false;
+    } else if (n.type === "thinking") {
+      if (p.type !== "thinking" || n.thinking !== p.thinking || (n.signature ?? undefined) !== (p.thinkingSignature ?? undefined)) return false;
+    } else if (n.type === "redacted_thinking") {
+      if (p.type !== "thinking" || n.data !== p.thinkingSignature) return false;
+    } else if (n.type === "tool_use") {
+      if (p.type !== "toolCall" || n.id !== p.id || !isDeepStrictEqual(n.input, p.arguments)) return false;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function makeReplayDiagnostic(
   message: NativeMessage,
   output: AssistantMessage,
@@ -710,9 +778,8 @@ export function makeReplayDiagnostic(
   dateReminder?: string,
   reminders?: unknown[],
 ) {
-  const hash = contentHash(message.content);
-  const inPi =
-    message.content.length === output.content.length && contentHash(swapShared(message.content, output.content)) === hash;
+  const inPi = sharedBlocksMatch(message.content, output.content);
+  const hash = inPi ? contentHash(message.content) : undefined;
   return {
     type: NATIVE_REPLAY_DIAGNOSTIC,
     timestamp: Date.now(),

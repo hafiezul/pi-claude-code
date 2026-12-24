@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   captureClaudeCodeCommand,
@@ -7,6 +9,7 @@ import {
   resolveClaudeCodeSkillName,
   startReviewTurn,
 } from "../claude-commands.ts";
+import { claudeConfigDir } from "../claude-md.ts";
 import { activePrimaryCwd, emitBackgroundMessage, getBoundPi, getSessionState } from "./state.ts";
 import { localSkillInstructions } from "./skill.ts";
 
@@ -41,6 +44,23 @@ function loopReminder(sentinel: string): string {
   ].join("\n\n");
 }
 
+const loopStatCache = new Map<string, { mtimes: string; digest: string }>();
+
+async function loopFileMtimes(cwd: string): Promise<string> {
+  const candidates = [
+    join(cwd, "loop.md"),
+    join(cwd, ".claude", "loop.md"),
+    join(claudeConfigDir(), "loop.md"),
+  ];
+  const stats = await Promise.all(
+    candidates.map(async (p) => {
+      const info = await stat(p).catch(() => undefined);
+      return info ? `${info.mtimeMs}:${info.size}` : "-";
+    }),
+  );
+  return stats.join("|");
+}
+
 /**
  * The autonomous loop's instructions: in full the first time and after `loop.md` or the
  * conversation's compaction changed what Claude has, as a short reminder otherwise.
@@ -48,10 +68,16 @@ function loopReminder(sentinel: string): string {
 async function loopPrompt(ctx: Partial<ExtensionContext>, sentinel: string): Promise<string> {
   const state = getSessionState(ctx);
   const cwd = activePrimaryCwd(ctx);
+  const mtimes = await loopFileMtimes(cwd);
+  const cached = loopStatCache.get(cwd);
+  if (cached && cached.mtimes === mtimes && state.autonomousLoopSent === cached.digest) {
+    return loopReminder(sentinel);
+  }
   const expanded = await captureClaudeCodeCommand({ ...commandCaptureInput({ model: ctx.model, cwd }), name: "loop" });
   const start = LOOP_INSTRUCTIONS.exec(expanded);
   const instructions = start ? expanded.slice(start.index + start[0].length).trim() : expanded;
   const digest = createHash("sha256").update(instructions).digest("hex");
+  loopStatCache.set(cwd, { mtimes, digest });
   if (state.autonomousLoopSent === digest) return loopReminder(sentinel);
   state.autonomousLoopSent = digest;
   return instructions;

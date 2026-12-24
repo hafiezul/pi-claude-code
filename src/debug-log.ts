@@ -45,6 +45,11 @@ function clip(value: unknown): string {
   return text.length > MAX_DETAIL ? `${text.slice(0, MAX_DETAIL)}…` : text;
 }
 
+function isEnabled(ctx: Partial<ExtensionContext>): boolean {
+  if (enabled.size === 0) return false;
+  return enabled.has(sessionId(ctx) ?? "session");
+}
+
 export function debugLog(ctx: Partial<ExtensionContext>, level: Level, message: string): void {
   const id = sessionId(ctx) ?? "session";
   if (!enabled.has(id)) return;
@@ -67,19 +72,22 @@ export function registerDebugLog(pi: ExtensionAPI): void {
     if (settingOn(DEBUG_ENV, false)) enableDebugLog(ctx);
   });
   pi.on("model_select", (_event, ctx) => {
-    if (ctx.model) debugLog(ctx, "DEBUG", `Model: ${ctx.model.provider}/${ctx.model.id}`);
+    if (isEnabled(ctx) && ctx.model) debugLog(ctx, "DEBUG", `Model: ${ctx.model.provider}/${ctx.model.id}`);
   });
   pi.on("tool_call", (event, ctx) => {
+    if (!isEnabled(ctx)) return undefined;
     debugLog(ctx, "DEBUG", `Tool call ${event.toolName} (${event.toolCallId}): ${clip(event.input)}`);
     return undefined;
   });
   pi.on("tool_result", (event, ctx) => {
+    if (!isEnabled(ctx)) return undefined;
     const text = clip(contentText(event.content));
     if (event.isError) debugLog(ctx, "ERROR", `Tool ${event.toolName} (${event.toolCallId}) failed: ${text}`);
     else debugLog(ctx, "DEBUG", `Tool ${event.toolName} (${event.toolCallId}) returned ${text.length} characters`);
     return undefined;
   });
   pi.on("message_end", (event, ctx) => {
+    if (!isEnabled(ctx)) return undefined;
     const { message } = event;
     if (message.role !== "assistant") return undefined;
     if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -93,7 +101,9 @@ export function registerDebugLog(pi: ExtensionAPI): void {
     }
     return undefined;
   });
-  pi.on("session_compact", (_event, ctx) => debugLog(ctx, "DEBUG", "Conversation compacted"));
+  pi.on("session_compact", (_event, ctx) => {
+    if (isEnabled(ctx)) debugLog(ctx, "DEBUG", "Conversation compacted");
+  });
 }
 
 function formatSize(bytes: number): string {

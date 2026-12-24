@@ -19,8 +19,10 @@ export async function git(args: string[], cwd: string, signal?: AbortSignal, tim
   return (await execFileAsync("git", args, { cwd, signal, timeout, maxBuffer: 64 * 1024 * 1024 })).stdout.trim();
 }
 
-/** The commit a new worktree starts from. */
-export async function worktreeBase(repoRoot: string): Promise<string> {
+const BASE_COALESCE_TTL_MS = 30_000;
+const worktreeBaseCache = new Map<string, { expires: number; promise: Promise<string> }>();
+
+async function resolveWorktreeBase(repoRoot: string): Promise<string> {
   const head = () => git(["rev-parse", "HEAD"], repoRoot);
   // The most specific settings file that sets it wins.
   const refs = claudeSettingsFiles(repoRoot).map((file) => (readClaudeSettings(file).worktree as { baseRef?: unknown } | undefined)?.baseRef);
@@ -36,6 +38,20 @@ export async function worktreeBase(repoRoot: string): Promise<string> {
   } catch {
     return head();
   }
+}
+
+/** The commit a new worktree starts from (coalesced briefly across parallel worktree spawns). */
+export async function worktreeBase(repoRoot: string): Promise<string> {
+  const key = resolve(repoRoot);
+  const now = Date.now();
+  const cached = worktreeBaseCache.get(key);
+  if (cached && cached.expires > now) return cached.promise;
+  const promise = resolveWorktreeBase(repoRoot).catch((error) => {
+    if (worktreeBaseCache.get(key)?.promise === promise) worktreeBaseCache.delete(key);
+    throw error;
+  });
+  worktreeBaseCache.set(key, { expires: now + BASE_COALESCE_TTL_MS, promise });
+  return promise;
 }
 
 /** Create the worktree `name`, on a branch of its own. */

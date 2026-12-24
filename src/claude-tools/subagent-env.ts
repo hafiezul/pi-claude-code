@@ -44,7 +44,12 @@ export function isSubagent(env: Env = process.env): boolean {
  * Run `start` once per session, when Claude Code mode is on: at its start, or when a Claude model
  * is picked later. T3 Code starts Pi with the default model and picks the thread's own right after.
  */
-export function onceModeIsOn(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) => boolean, start: (ctx: ExtensionContext) => void): void {
+export function onceModeIsOn(
+  pi: ExtensionAPI,
+  modeOn: (ctx: ExtensionContext) => boolean,
+  start: (ctx: ExtensionContext) => void,
+  initialCtx?: ExtensionContext,
+): void {
   let started = false;
   const check = (ctx: ExtensionContext) => {
     if (started || isSubagent() || !modeOn(ctx)) return;
@@ -56,6 +61,7 @@ export function onceModeIsOn(pi: ExtensionAPI, modeOn: (ctx: ExtensionContext) =
     check(ctx);
   });
   pi.on("model_select", (_event, ctx) => check(ctx));
+  if (initialCtx) check(initialCtx);
 }
 
 /** Whether this process is a subagent its parent waits for: its shells end with its answer. */

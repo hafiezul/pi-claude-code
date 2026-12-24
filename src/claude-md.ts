@@ -420,24 +420,24 @@ async function gitOutput(cwd: string, args: string[], preserveLeading = false): 
  * Returns `undefined` outside a git repository.
  */
 export async function captureGitStatusSnapshot(cwd: string): Promise<string | undefined> {
-  const inside = await gitOutput(cwd, ["rev-parse", "--is-inside-work-tree"]);
-  if (inside !== "true") return undefined;
-
-  const [branch, originHead, rawStatus, recent] = await Promise.all([
-    gitOutput(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]),
+  // Run the work-tree/branch check in parallel with status, origin HEAD, and recent log
+  // to avoid a serial pre-check round-trip on Turn 1 of every session and subagent.
+  const [headInfo, originHead, rawStatus, recent] = await Promise.all([
+    gitOutput(cwd, ["rev-parse", "--is-inside-work-tree", "--abbrev-ref", "HEAD"]),
     gitOutput(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]),
     gitOutput(cwd, ["status", "--short"], true),
     gitOutput(cwd, ["log", "-n", "5", "--oneline"]),
   ]);
+  const [inside, branch] = (headInfo ?? "").split(/\r?\n/u);
+  if (inside !== "true") return undefined;
 
   let mainBranch = originHead?.replace(/^origin\//u, "");
   if (!mainBranch) {
-    for (const candidate of ["main", "master"]) {
-      if (await gitOutput(cwd, ["rev-parse", "--verify", "--quiet", `refs/heads/${candidate}`])) {
-        mainBranch = candidate;
-        break;
-      }
-    }
+    const [hasMain, hasMaster] = await Promise.all([
+      gitOutput(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/main"]),
+      gitOutput(cwd, ["rev-parse", "--verify", "--quiet", "refs/heads/master"]),
+    ]);
+    mainBranch = hasMain ? "main" : hasMaster ? "master" : undefined;
   }
 
   let statusBlock = "(clean)";

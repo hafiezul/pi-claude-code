@@ -1,59 +1,78 @@
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createBashToolDefinition, defineTool, type ExtensionAPI, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { claudeAgentTool, claudeListAgentsTool, claudeSendMessageTool } from "./agents.ts";
-import { claudeBashTool, claudeEditTool, claudeReadTool, claudeWriteTool } from "./core.ts";
-import { claudePushNotificationTool, claudeReportFindingsTool } from "./misc.ts";
-import { claudeMonitorTool } from "./monitor.ts";
 import {
   CLAUDE_CODE_NAMESPACE,
+  CLAUDE_CODE_TOOL_DESCRIPTIONS,
+  CLAUDE_CODE_TOOL_NAMES,
   CLAUDE_CODE_TOOL_REGISTRY,
   isKnownClaudeCodeToolName,
   rememberClaudeCodeDescription,
   type ClaudeCodeToolName,
 } from "./names.ts";
-import { claudeNotebookEditTool } from "./notebook.ts";
-import { claudeAskUserQuestionTool, claudeEnterPlanModeTool, claudeExitPlanModeTool } from "./plan.ts";
-import { claudeCronCreateTool, claudeCronDeleteTool, claudeCronListTool, claudeScheduleWakeupTool } from "./schedule.ts";
-import { claudeGlobTool, claudeGrepTool } from "./search.ts";
-import { claudeSkillTool } from "./skill.ts";
 import { bindToolRuntime } from "./state.ts";
-import {
-  claudeTaskStopTool,
-} from "./tasks.ts";
-import { claudeWebFetchTool, claudeWebSearchTool } from "./web.ts";
-import { claudeWorkflowTool } from "./workflow.ts";
-import { claudeEnterWorktreeTool, claudeExitWorktreeTool } from "./worktree.ts";
 
+type ToolLoader = () => Promise<ToolDefinition<any, any, any>>;
+
+const TOOL_LOADERS: Record<ClaudeCodeToolName, ToolLoader> = {
+  Read: async () => (await import("./core.ts")).claudeReadTool,
+  Edit: async () => (await import("./core.ts")).claudeEditTool,
+  Write: async () => (await import("./core.ts")).claudeWriteTool,
+  Bash: async () => (await import("./core.ts")).claudeBashTool,
+  Glob: async () => (await import("./search.ts")).claudeGlobTool,
+  Grep: async () => (await import("./search.ts")).claudeGrepTool,
+  NotebookEdit: async () => (await import("./notebook.ts")).claudeNotebookEditTool,
+  WebFetch: async () => (await import("./web.ts")).claudeWebFetchTool,
+  WebSearch: async () => (await import("./web.ts")).claudeWebSearchTool,
+  Skill: async () => (await import("./skill.ts")).claudeSkillTool,
+  TaskStop: async () => (await import("./tasks.ts")).claudeTaskStopTool,
+  Monitor: async () => (await import("./monitor.ts")).claudeMonitorTool,
+  CronCreate: async () => (await import("./schedule.ts")).claudeCronCreateTool,
+  CronDelete: async () => (await import("./schedule.ts")).claudeCronDeleteTool,
+  CronList: async () => (await import("./schedule.ts")).claudeCronListTool,
+  ScheduleWakeup: async () => (await import("./schedule.ts")).claudeScheduleWakeupTool,
+  EnterWorktree: async () => (await import("./worktree.ts")).claudeEnterWorktreeTool,
+  ExitWorktree: async () => (await import("./worktree.ts")).claudeExitWorktreeTool,
+  Agent: async () => (await import("./agents.ts")).claudeAgentTool,
+  SendMessage: async () => (await import("./agents.ts")).claudeSendMessageTool,
+  ListAgents: async () => (await import("./agents.ts")).claudeListAgentsTool,
+  Workflow: async () => (await import("./workflow.ts")).claudeWorkflowTool,
+  PushNotification: async () => (await import("./misc.ts")).claudePushNotificationTool,
+  ReportFindings: async () => (await import("./misc.ts")).claudeReportFindingsTool,
+  EnterPlanMode: async () => (await import("./plan.ts")).claudeEnterPlanModeTool,
+  ExitPlanMode: async () => (await import("./plan.ts")).claudeExitPlanModeTool,
+  AskUserQuestion: async () => (await import("./plan.ts")).claudeAskUserQuestionTool,
+};
+
+const resolvedTools = new Map<ClaudeCodeToolName, ToolDefinition<any, any, any>>();
+const lazyParameters = Type.Object({}, { additionalProperties: true });
+const bashOutputSchema = createBashToolDefinition(process.cwd()).outputSchema;
+
+function createLazyTool(name: ClaudeCodeToolName): ToolDefinition<any, any, any> {
+  return defineTool({
+    name,
+    label: name,
+    description: CLAUDE_CODE_TOOL_DESCRIPTIONS[name],
+    parameters: lazyParameters,
+    ...(name === "Bash" && bashOutputSchema ? { outputSchema: bashOutputSchema } : {}),
+    defaultActive: false,
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
+      let tool = resolvedTools.get(name);
+      if (!tool) {
+        tool = await TOOL_LOADERS[name]();
+        resolvedTools.set(name, tool);
+      }
+      return tool.execute(toolCallId, params, signal, onUpdate, ctx);
+    },
+  });
+}
+
+/**
+ * Lightweight lazy tool shells for all 27 Claude Code tools. Each area module
+ * (`core.ts`, `agents.ts`, `workflow.ts`, etc.) is imported only on first tool
+ * execution, keeping Pi startup lean while captured definitions supply exact schemas.
+ */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export const CLAUDE_CODE_TOOLS: readonly ToolDefinition<any, any, any>[] = [
-  claudeReadTool,
-  claudeEditTool,
-  claudeWriteTool,
-  claudeBashTool,
-  claudeGlobTool,
-  claudeGrepTool,
-  claudeNotebookEditTool,
-  claudeWebFetchTool,
-  claudeWebSearchTool,
-  claudeSkillTool,
-  claudeTaskStopTool,
-  claudeMonitorTool,
-  claudeCronCreateTool,
-  claudeCronDeleteTool,
-  claudeCronListTool,
-  claudeScheduleWakeupTool,
-  claudeEnterWorktreeTool,
-  claudeExitWorktreeTool,
-  claudeAgentTool,
-  claudeSendMessageTool,
-  claudeListAgentsTool,
-  claudeWorkflowTool,
-  claudePushNotificationTool,
-  claudeReportFindingsTool,
-  claudeEnterPlanModeTool,
-  claudeExitPlanModeTool,
-  claudeAskUserQuestionTool,
-];
+export const CLAUDE_CODE_TOOLS: readonly ToolDefinition<any, any, any>[] = CLAUDE_CODE_TOOL_NAMES.map(createLazyTool);
 
 const TOOL_BY_NAME = new Map<ClaudeCodeToolName, ToolDefinition<any, any, any>>(
   CLAUDE_CODE_TOOLS.map((tool) => [tool.name as ClaudeCodeToolName, tool]),
@@ -88,6 +107,8 @@ export class ClaudeCodeToolRegistrar {
   private interactive = false;
   private workflows = false;
   private captured = new Map<ClaudeCodeToolName, CapturedToolOverride>();
+  /** Last registered exposure+namespace+captured signature per tool to skip no-op registerTool() rebuilds. */
+  private registered = new Map<ClaudeCodeToolName, { exposure: string | undefined; hasNamespace: boolean; captured: CapturedToolOverride | undefined }>();
 
   constructor(private readonly pi: ExtensionAPI) {
     bindToolRuntime(pi);
@@ -100,13 +121,20 @@ export class ClaudeCodeToolRegistrar {
     const forcedDirect = this.directOverrides.has(name);
     const hidden = (spec.interactive && !this.interactive) || (name === "Workflow" && !this.workflows);
     const deferred = spec.deferred && !forcedDirect && this.deferredMode !== "direct" ? this.deferredMode : undefined;
+    const exposure = hidden ? "hidden" : deferred;
+    const hasNamespace = Boolean(spec.deferred && !forcedDirect);
+    const prev = this.registered.get(name);
+    if (prev && prev.exposure === exposure && prev.hasNamespace === hasNamespace && prev.captured === captured) {
+      return;
+    }
+    this.registered.set(name, { exposure, hasNamespace, captured });
     this.pi.registerTool({
       ...tool,
       ...(captured
         ? { description: captured.description, parameters: Type.Unsafe(sanitizeCapturedSchema(captured.input_schema)) }
         : {}),
-      exposure: hidden ? "hidden" : deferred,
-      ...(spec.deferred && !forcedDirect ? { namespace: CLAUDE_CODE_NAMESPACE } : {}),
+      exposure,
+      ...(hasNamespace ? { namespace: CLAUDE_CODE_NAMESPACE } : {}),
     });
   }
 
@@ -143,7 +171,7 @@ export class ClaudeCodeToolRegistrar {
   setWorkflows(workflows: boolean): boolean {
     if (this.workflows === workflows) return false;
     this.workflows = workflows;
-    this.register(claudeWorkflowTool);
+    this.register(TOOL_BY_NAME.get("Workflow")!);
     return true;
   }
 
