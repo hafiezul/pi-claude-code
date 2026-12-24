@@ -3,13 +3,22 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createWriteStream, existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
-import { defineTool, parseFrontmatter, stripFrontmatter, type ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { basename, dirname, join, resolve } from "node:path";
+import { getCurrentSystemMessage, getCurrentTools, type Model } from "@earendil-works/pi-ai";
+import {
+  defineTool,
+  parseFrontmatter,
+  stripFrontmatter,
+  type ExtensionToolContext,
+  type FileEntry,
+  type ModelRuntime,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { MAIN_CACHE_TTL_ENV, subagentCacheTtl } from "../cache-retention.ts";
 import { killProcessTree } from "../claude-cli.ts";
 import { claudeConfigDir } from "../claude-md.ts";
 import { OUTPUT_STYLE_ENV } from "../claude-session-options.ts";
+import { lastRequest } from "../last-request.ts";
 import { SUBAGENT_INTERIM_ENTRY } from "./background.ts";
 import { STRUCTURED_OUTPUT_ENV, STRUCTURED_OUTPUT_TOOL, structuredAnswerFile, structuredOutputRetries } from "./structured-output.ts";
 import {
@@ -25,7 +34,9 @@ import {
   ensureSubagentSessionPath,
   ensureTaskOutputPath,
   getSessionState,
+  sessionKey,
   type BgTask,
+  type FrozenPromptSnapshot,
   type SubagentRecord,
 } from "./state.ts";
 import {
@@ -52,6 +63,9 @@ export const SUBAGENT_TOOLS_ENV = "PI_CLAUDE_CODE_SUBAGENT_TOOLS";
 
 /** Env var passed to a Pi subagent to force specific deferred Claude Code tools direct (e.g. ReportFindings). */
 export const SUBAGENT_DIRECT_TOOLS_ENV = "PI_CLAUDE_CODE_DIRECT_TOOLS";
+
+/** Optional override: `"subprocess"` forces `pi --mode json -p`, `"in-process"` forces Pi SDK in-process sessions. */
+export const SUBAGENT_MODE_ENV = "PI_CLAUDE_CODE_SUBAGENT_MODE";
 
 /** Time a stopped subagent gets to stop its own subagents and commands before it is killed. */
 const STOP_GRACE_MS = 5_000;
@@ -421,16 +435,14 @@ interface SessionEntryLike {
 }
 
 /**
- * Write a forked Pi JSONL session file containing the parent session's active
- * branch up to the last completed turn (stripping any trailing in-flight
- * assistant message with unanswered tool calls so the forked agent never sends
- * an orphaned `tool_use` block to Anthropic). Returns `true` if written.
+ * Build forked Pi session entries containing the parent session's active branch up to
+ * the last completed turn (stripping any trailing in-flight assistant message with
+ * unanswered tool calls so the forked agent never sends an orphaned `tool_use` block).
  */
-export async function writeForkedSessionFile(
+export function buildForkedSessionEntries(
   ctx: Partial<ExtensionToolContext>,
   targetCwd: string,
-  destinationPath: string,
-): Promise<boolean> {
+): FileEntry[] | undefined {
   const sm = ctx.sessionManager as
     | {
         getBranch?: () => SessionEntryLike[];
@@ -438,14 +450,14 @@ export async function writeForkedSessionFile(
         getSessionFile?: () => string | undefined;
       }
     | undefined;
-  if (!sm?.getBranch) return false;
+  if (!sm?.getBranch) return undefined;
   let branch: SessionEntryLike[];
   try {
     branch = sm.getBranch();
   } catch {
-    return false;
+    return undefined;
   }
-  if (!Array.isArray(branch) || branch.length === 0) return false;
+  if (!Array.isArray(branch) || branch.length === 0) return undefined;
 
   // Trim any trailing incomplete tool-call batch (the in-flight Agent toolCall itself).
   const retained = [...branch];
@@ -463,7 +475,7 @@ export async function writeForkedSessionFile(
 
   // Also ensure if the branch ends in toolResult(s), every toolCall in the preceding assistant
   // message has a matching toolResult; otherwise drop the incomplete batch.
-  let trailingResults = new Set<string>();
+  const trailingResults = new Set<string>();
   let idx = retained.length - 1;
   while (idx >= 0 && retained[idx]!.type === "message" && retained[idx]!.message?.role === "toolResult") {
     const id = retained[idx]!.message?.toolCallId;
@@ -482,7 +494,7 @@ export async function writeForkedSessionFile(
   const parentVersion = sm.getHeader?.()?.version ?? 3;
   const parentSession = sm.getSessionFile?.();
   const header = {
-    type: "session",
+    type: "session" as const,
     version: parentVersion,
     id: randomUUID(),
     timestamp: new Date().toISOString(),
@@ -491,18 +503,89 @@ export async function writeForkedSessionFile(
   };
 
   // Re-chain parentId cleanly across retained non-label entries.
-  const lines: string[] = [JSON.stringify(header)];
+  const entries: FileEntry[] = [header];
   let prevId: string | null = null;
   for (const raw of retained) {
     if (!raw || raw.type === "session" || raw.type === "label") continue;
     const copy = structuredClone(raw);
     copy.parentId = prevId;
     if (typeof copy.id === "string") prevId = copy.id;
-    lines.push(JSON.stringify(copy));
+    entries.push(copy as unknown as FileEntry);
   }
+  return entries;
+}
 
+/**
+ * Write a forked Pi JSONL session file containing the parent session's active
+ * branch up to the last completed turn (stripping any trailing in-flight
+ * assistant message with unanswered tool calls so the forked agent never sends
+ * an orphaned `tool_use` block to Anthropic). Returns `true` if written.
+ */
+export async function writeForkedSessionFile(
+  ctx: Partial<ExtensionToolContext>,
+  targetCwd: string,
+  destinationPath: string,
+): Promise<boolean> {
+  const entries = buildForkedSessionEntries(ctx, targetCwd);
+  if (!entries) return false;
+  const lines = entries.map((entry) => JSON.stringify(entry));
   await writeFile(destinationPath, `${lines.join("\n")}\n`, "utf8");
   return true;
+}
+
+/**
+ * Capture the parent session's frozen prompt/tool prefix snapshot so a forked subagent
+ * preserves the parent's prompt cache on Turn 1 (same `gitStatus`, `contextFiles`,
+ * system prompt sections, and declared tool loadout including interactive declarations).
+ */
+export function captureForkSnapshot(ctx: Partial<ExtensionToolContext>): FrozenPromptSnapshot | undefined {
+  const state = getSessionState(ctx);
+  const base = state.frozenPromptSnapshot;
+  const last = lastRequest(sessionKey(ctx));
+  const lastMessages = last?.context.messages;
+  const currentSystem = lastMessages ? getCurrentSystemMessage(lastMessages) : undefined;
+  const systemSections = currentSystem?.sections
+    ? Object.fromEntries(
+        Object.entries(currentSystem.sections).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+      )
+    : undefined;
+  const declaredTools = lastMessages
+    ? getCurrentTools(lastMessages).map((tool) => tool.name)
+    : base?.declaredTools
+      ? [...base.declaredTools]
+      : undefined;
+
+  if (!base && !systemSections && !declaredTools) return undefined;
+
+  const gitStatus = base?.gitStatus ?? systemSections?.claude_git_status;
+  const workflows = base?.workflows ?? systemSections?.claude_workflows;
+  const outputStyle = base?.outputStyle ?? systemSections?.claude_output_style;
+  const outputSize = base?.outputSize ?? systemSections?.claude_output_size;
+  const skillsSection = base?.skillsSection ?? systemSections?.skills;
+  const interactive =
+    base?.interactive ??
+    Boolean(
+      ctx.hasUI === true ||
+        declaredTools?.some((name) => (CLAUDE_CODE_INTERACTIVE_TOOL_NAMES as readonly string[]).includes(name)),
+    );
+
+  return {
+    cwd: base?.cwd ?? activePrimaryCwd(ctx),
+    ...(gitStatus !== undefined ? { gitStatus } : {}),
+    contextFiles: base ? [...base.contextFiles] : [],
+    ...(workflows !== undefined ? { workflows } : {}),
+    ...(outputStyle !== undefined ? { outputStyle } : {}),
+    ...(outputSize !== undefined ? { outputSize } : {}),
+    ...(skillsSection !== undefined ? { skillsSection } : {}),
+    interactive,
+    ...(base?.workflowsOn !== undefined
+      ? { workflowsOn: base.workflowsOn }
+      : state.workflowsOn !== undefined
+        ? { workflowsOn: state.workflowsOn }
+        : {}),
+    ...(systemSections ? { systemSections } : {}),
+    ...(declaredTools ? { declaredTools } : {}),
+  };
 }
 
 /**
@@ -554,6 +637,24 @@ export interface SubagentRunInput {
   onFirstResponse?: () => void;
   /** Called when a background subagent answers while commands it started still run. */
   onInterim?: (result: SubagentResult) => void;
+  /** Explicit execution mode override (`"in-process"` default; `"subprocess"` fallback). */
+  executionMode?: "in-process" | "subprocess";
+  /** Parent's nesting depth (for nested in-process subagents). */
+  parentDepth?: number;
+  /** Pre-resolved Model object for in-process execution. */
+  modelObject?: Model<any>;
+  /** Custom ModelRuntime (primarily for isolated tests). */
+  modelRuntime?: ModelRuntime;
+  /** Pre-built forked session entries for in-memory forks without touching disk. */
+  forkEntries?: FileEntry[];
+  /** Frozen parent prompt/tool snapshot for cache-preserving fork execution. */
+  forkSnapshot?: FrozenPromptSnapshot;
+  /** Shared frozen gitStatus snapshot across workflow siblings. */
+  gitStatusSnapshot?: Promise<string | undefined> | string;
+  /** Direct in-process steering registration callback (returns true if delivered live, false if finished). */
+  onSteer?: (steer: (message: string) => Promise<boolean> | boolean) => void;
+  /** Disable MCP extension even when tools aren't explicitly restricted. */
+  disableMcp?: boolean;
 }
 
 export interface SubagentResult {
@@ -599,9 +700,41 @@ export class StructuredOutputError extends Error {
   }
 }
 
+/**
+ * Whether `runPiSubagent` should use the legacy `pi --mode json -p` subprocess fallback
+ * instead of running in-process via Pi's SDK. Subprocess mode is used only when explicitly
+ * requested (`executionMode: "subprocess"` or `PI_CLAUDE_CODE_SUBAGENT_MODE=subprocess`) or
+ * when a test overrides `process.argv[1]` with a temporary fake `pi.mjs` script.
+ */
+export function shouldUseSubprocessSubagent(
+  input: Pick<SubagentRunInput, "executionMode"> = {},
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (input.executionMode === "in-process") return false;
+  if (input.executionMode === "subprocess") return true;
+  const explicit = env[SUBAGENT_MODE_ENV]?.trim().toLowerCase();
+  if (explicit === "subprocess") return true;
+  if (explicit === "in-process") return false;
+  const script = process.argv[1];
+  if (script && basename(script) === "pi.mjs") {
+    const resolvedScript = resolve(script);
+    const tmp = resolve(tmpdir());
+    if (resolvedScript.startsWith(tmp) || resolvedScript.startsWith(`/private${tmp}`)) return true;
+  }
+  return false;
+}
+
 export async function runPiSubagent(input: SubagentRunInput): Promise<SubagentResult> {
+  if (!shouldUseSubprocessSubagent(input)) {
+    const { runInProcessSubagent } = await import("./in-process-subagent.ts");
+    return runInProcessSubagent(input);
+  }
+  return runSubprocessSubagent(input);
+}
+
+async function runSubprocessSubagent(input: SubagentRunInput): Promise<SubagentResult> {
   const startedAt = Date.now();
-  const depth = subagentDepth() + 1;
+  const depth = (input.parentDepth ?? subagentDepth()) + 1;
   const background = input.background ?? false;
   const withheld = input.fork ? [] : withheldTools({ background, depth });
   const allowed = input.tools?.filter((name) => !withheld.includes(name));
@@ -846,6 +979,9 @@ export interface BackgroundAgentInput {
   prompt: string | ((signal: AbortSignal) => Promise<string>);
   toolUseId?: string;
   fork?: boolean;
+  forkEntries?: FileEntry[];
+  forkSnapshot?: FrozenPromptSnapshot;
+  modelObject?: Model<any>;
   worktree?: AgentWorktree;
   run?: (input: SubagentRunInput) => Promise<SubagentResult>;
   /** Called once it has finished, failed or been stopped. */
@@ -861,7 +997,22 @@ export async function startBackgroundAgent(ctx: Partial<ExtensionToolContext>, i
   const state = getSessionState(ctx);
   const outputFile = await ensureTaskOutputPath(ctx, record.id);
   const controller = new AbortController();
-  record.inboxFile ??= join(dirname(outputFile), `${record.id}.inbox`);
+  const useInProcessSteer = run === runPiSubagent && !shouldUseSubprocessSubagent();
+  let liveSteer: ((message: string) => Promise<boolean> | boolean) | undefined;
+  const lateSteers: string[] = [];
+  if (useInProcessSteer) {
+    record.steer = async (message: string) => {
+      if (liveSteer) {
+        const delivered = await liveSteer(message);
+        if (!delivered) lateSteers.push(message);
+        return;
+      }
+      lateSteers.push(message);
+    };
+  } else {
+    record.steer = undefined;
+    record.inboxFile ??= join(dirname(outputFile), `${record.id}.inbox`);
+  }
   record.status = "running";
   state.agents.set(record.id, record);
 
@@ -892,7 +1043,7 @@ export async function startBackgroundAgent(ctx: Partial<ExtensionToolContext>, i
   state.bgTasks.set(record.id, task);
 
   const notify = (details: Omit<Parameters<typeof emitTaskNotification>[0], "taskId" | "toolUseId" | "outputFile">) =>
-    emitTaskNotification({ taskId: record.id, ...(toolUseId ? { toolUseId } : {}), outputFile, ...details });
+    emitTaskNotification({ taskId: record.id, ...(toolUseId ? { toolUseId } : {}), outputFile, ...details }, { ctx });
 
   const report = (result: SubagentResult, summary: string, note: string, removedWorktree: boolean) => {
     const { text, note: scanNote } = scanSubagentReport(result.report.trim());
@@ -914,14 +1065,34 @@ export async function startBackgroundAgent(ctx: Partial<ExtensionToolContext>, i
     return run({
       ...record.launch,
       ...(ctx.mode ? { mode: ctx.mode } : {}),
+      parentDepth: subagentDepth(ctx),
+      ...(input.modelObject ? { modelObject: input.modelObject } : {}),
       prompt,
       cwd: record.cwd,
       background: true,
       ...(input.fork ? { fork: true } : {}),
+      ...(input.forkEntries ? { forkEntries: input.forkEntries } : {}),
+      ...(input.forkSnapshot ? { forkSnapshot: input.forkSnapshot } : {}),
       sessionFile: record.sessionFile,
       outputFile,
-      inboxFile: record.inboxFile,
+      ...(record.inboxFile ? { inboxFile: record.inboxFile } : {}),
       signal: controller.signal,
+      onSteer: (steerFn) => {
+        liveSteer = steerFn;
+        record.steer = async (message: string) => {
+          const delivered = await steerFn(message);
+          if (!delivered) lateSteers.push(message);
+        };
+        if (lateSteers.length) {
+          const pending = lateSteers.splice(0);
+          void (async () => {
+            for (const msg of pending) {
+              const delivered = await steerFn(msg);
+              if (!delivered) lateSteers.push(msg);
+            }
+          })();
+        }
+      },
       onInterim: (result) => {
         if (record.status !== "running" || interimAnswers === result.answers) return;
         interimAnswers = result.answers ?? 0;
@@ -960,10 +1131,12 @@ export async function startBackgroundAgent(ctx: Partial<ExtensionToolContext>, i
       notify({ status: "failed", summary: `Agent "${record.description}" failed: ${detail}`, note: FINISHED_NOTE });
     })
     .then(async () => {
+      liveSteer = undefined;
+      record.steer = undefined;
       input.onEnd?.();
       if (record.status === "stopped") return;
       // A message that came too late for the last tool round resumes it, as SendMessage promised.
-      const late = takeMessages(record.inboxFile);
+      const late = [...lateSteers.splice(0), ...takeMessages(record.inboxFile)];
       if (late.length) await resumeAgent(ctx, record, late.join("\n\n"));
     })
     .catch(() => undefined);
@@ -1000,7 +1173,7 @@ export const claudeAgentTool = defineTool({
     const subagentType = params.subagent_type ?? "general-purpose";
     const fork = subagentType === "fork";
 
-    if (subagentDepth() >= maxSpawnDepth()) {
+    if (subagentDepth(ctx) >= maxSpawnDepth()) {
       throw new Error("<tool_use_error>Subagent depth limit reached: this subagent can't start another one. Do the work itself and report it.</tool_use_error>");
     }
     const running = [...state.agents.values()].filter((agent) => agent.status === "running").length;
@@ -1038,7 +1211,15 @@ export const claudeAgentTool = defineTool({
       ...(def.disallowedTools ? { disallowedTools: def.disallowedTools } : {}),
     };
 
+    // From the main conversation subagents start in the background; a subagent waits for its
+    // own, whose reports it needs before its answer.
+    const background =
+      !backgroundTasksDisabled() && (def.background === true || (params.run_in_background ?? def.background ?? !isSubagent(ctx)));
+    const oneShotForeground = !background && ONE_SHOT_AGENT_TYPES.has(subagentType);
+
     let worktree: AgentWorktree | undefined;
+    let forkEntries: FileEntry[] | undefined;
+    let forkSnapshot: FrozenPromptSnapshot | undefined;
     try {
       if ((params.isolation ?? def.isolation) === "worktree") {
         worktree = await createAgentWorktree(baseCwd, `agent-${agentId}`);
@@ -1046,17 +1227,18 @@ export const claudeAgentTool = defineTool({
         record.worktreePath = worktree.path;
         record.worktreeBranch = worktree.branch;
       }
-      record.sessionFile = await ensureSubagentSessionPath(ctx, agentId);
-      if (fork) await writeForkedSessionFile(ctx, record.cwd, record.sessionFile).catch(() => undefined);
+      if (fork) {
+        forkEntries = buildForkedSessionEntries(ctx, record.cwd);
+        forkSnapshot = captureForkSnapshot(ctx);
+      }
+      if (!oneShotForeground) {
+        record.sessionFile = await ensureSubagentSessionPath(ctx, agentId);
+        if (fork) await writeForkedSessionFile(ctx, record.cwd, record.sessionFile).catch(() => undefined);
+      }
     } catch (failure) {
       state.agents.delete(agentId);
       throw failure;
     }
-
-    // From the main conversation subagents start in the background; a subagent waits for its
-    // own, whose reports it needs before its answer.
-    const background =
-      !backgroundTasksDisabled() && (def.background === true || (params.run_in_background ?? def.background ?? !isSubagent()));
 
     if (background) {
       const outputFile = await startBackgroundAgent(ctx, {
@@ -1064,6 +1246,9 @@ export const claudeAgentTool = defineTool({
         prompt: params.prompt,
         toolUseId: toolCallId,
         ...(fork ? { fork: true } : {}),
+        ...(forkEntries ? { forkEntries } : {}),
+        ...(forkSnapshot ? { forkSnapshot } : {}),
+        ...(sameModel && ctx.model ? { modelObject: ctx.model } : {}),
         ...(worktree ? { worktree } : {}),
       });
       return { content: [{ type: "text", text: asyncLaunchText(agentId, outputFile) }], details: { agentId, name, outputFile } };
@@ -1075,10 +1260,14 @@ export const claudeAgentTool = defineTool({
       result = await runPiSubagent({
         ...record.launch,
         ...(ctx.mode ? { mode: ctx.mode } : {}),
+        parentDepth: subagentDepth(ctx),
+        ...(sameModel && ctx.model ? { modelObject: ctx.model } : {}),
         prompt: params.prompt,
         cwd: record.cwd,
         ...(fork ? { fork: true } : {}),
-        sessionFile: record.sessionFile,
+        ...(forkEntries ? { forkEntries } : {}),
+        ...(forkSnapshot ? { forkSnapshot } : {}),
+        ...(record.sessionFile ? { sessionFile: record.sessionFile } : {}),
         signal,
         onSpawn: (stop) => (record.stop = stop),
       });
@@ -1168,6 +1357,14 @@ export const claudeSendMessageTool = defineTool({
     }
     const pin = { id: target.id, name: target.id, ref: createHash("sha256").update(target.id).digest("hex").slice(0, 6) };
     if (target.status === "running") {
+      if (target.steer) {
+        await target.steer(params.message);
+        return sendResult({
+          success: true,
+          message: `Message queued for delivery to ${target.id} at its next tool round. If it finishes first, it is resumed with the message and notifies again, so wait for that notification before resending.`,
+          pin,
+        });
+      }
       if (!target.inboxFile) {
         return sendResult({ success: false, message: `Agent "${target.id}" can't take messages while it runs. Send it again once it has finished.` });
       }

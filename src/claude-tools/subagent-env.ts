@@ -1,19 +1,19 @@
 import { totalmem } from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { envFlagEnabled } from "../env.ts";
+import { getSubagentConfig, type SessionKeyInput, type SubagentSessionConfig } from "./state.ts";
 
 /**
- * How a Pi subagent process knows its place. In Claude Code a subagent is part of the
- * session's own process; here it is a `pi --mode json -p` of its own, so what Claude Code
- * keeps in memory (nesting depth, foreground or background, its messages) goes through
- * the environment.
+ * How a Pi subagent knows its place. In-process subagents carry their metadata on their
+ * per-session `ClaudeSessionState`; subprocess fallback subagents (`pi --mode json -p`)
+ * pass it through the environment.
  */
 
 /** Subagent layers above this process: unset or 0 in the main conversation. */
 export const SUBAGENT_DEPTH_ENV = "PI_CLAUDE_CODE_SUBAGENT_DEPTH";
 /** `1` in a background subagent, `0` in one its parent waits for. */
 export const SUBAGENT_BACKGROUND_ENV = "PI_CLAUDE_CODE_SUBAGENT_BACKGROUND";
-/** File the parent leaves SendMessage texts in, read at each tool round. */
+/** File the parent leaves SendMessage texts in, read at each tool round (subprocess fallback). */
 export const SUBAGENT_INBOX_ENV = "PI_CLAUDE_CODE_SUBAGENT_INBOX";
 
 /** `1` in a subagent of a session someone works in. */
@@ -23,6 +23,20 @@ const DEFAULT_MAX_SPAWN_DEPTH = 3;
 const LOW_MEMORY_BYTES = 4 * 1024 ** 3;
 
 type Env = Record<string, string | undefined>;
+export type SubagentScope = Env | SessionKeyInput;
+
+function isSessionScope(value: SubagentScope): value is Partial<ExtensionContext> | string {
+  if (typeof value === "string") return true;
+  if (!value || typeof value !== "object") return false;
+  return "sessionManager" in value || "cwd" in value || "model" in value || "hasUI" in value;
+}
+
+function configOf(scope?: SubagentScope): { config?: SubagentSessionConfig; env: Env } {
+  if (scope !== undefined && isSessionScope(scope)) {
+    return { config: getSubagentConfig(scope), env: process.env };
+  }
+  return { env: (scope as Env | undefined) ?? process.env };
+}
 
 /** Claude Code accepts a positive whole number in plain digits and ignores anything else. */
 function positiveInteger(value: string | undefined): number | undefined {
@@ -32,12 +46,14 @@ function positiveInteger(value: string | undefined): number | undefined {
   return Number.isSafeInteger(number) && number > 0 ? number : undefined;
 }
 
-export function subagentDepth(env: Env = process.env): number {
+export function subagentDepth(scope?: SubagentScope): number {
+  const { config, env } = configOf(scope);
+  if (config) return config.depth;
   return positiveInteger(env[SUBAGENT_DEPTH_ENV]) ?? 0;
 }
 
-export function isSubagent(env: Env = process.env): boolean {
-  return subagentDepth(env) > 0;
+export function isSubagent(scope?: SubagentScope): boolean {
+  return subagentDepth(scope) > 0;
 }
 
 /**
@@ -52,7 +68,7 @@ export function onceModeIsOn(
 ): void {
   let started = false;
   const check = (ctx: ExtensionContext) => {
-    if (started || isSubagent() || !modeOn(ctx)) return;
+    if (started || isSubagent(ctx) || !modeOn(ctx)) return;
     started = true;
     start(ctx);
   };
@@ -64,13 +80,17 @@ export function onceModeIsOn(
   if (initialCtx) check(initialCtx);
 }
 
-/** Whether this process is a subagent its parent waits for: its shells end with its answer. */
-export function isForegroundSubagent(env: Env = process.env): boolean {
+/** Whether this session is a subagent its parent waits for: its shells end with its answer. */
+export function isForegroundSubagent(scope?: SubagentScope): boolean {
+  const { config, env } = configOf(scope);
+  if (config) return config.depth > 0 && !config.background;
   return isSubagent(env) && env[SUBAGENT_BACKGROUND_ENV] !== "1";
 }
 
 /** Whether someone works in this session, or in the one that started this subagent. */
-export function isAttended(mode: string | undefined, env: Env = process.env): boolean {
+export function isAttended(mode: string | undefined, scope?: SubagentScope): boolean {
+  const { config, env } = configOf(scope);
+  if (config) return config.attended;
   return isSubagent(env) ? env[ATTENDED_ENV] === "1" : mode === "tui" || mode === "rpc";
 }
 

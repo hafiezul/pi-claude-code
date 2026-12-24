@@ -603,7 +603,7 @@ function trackBackgroundCommand(ctx: ExtensionToolContext, input: BackgroundComm
     clearTimeout(timer);
     const entry = state.bgTasks.get(taskId);
     if (entry) entry.status = status;
-    if (notice) emitTaskNotification({ taskId, toolUseId: toolCallId, outputFile, ...notice });
+    if (notice) emitTaskNotification({ taskId, toolUseId: toolCallId, outputFile, ...notice }, { ctx });
   };
   const timer = maxMs === undefined ? undefined : setTimeout(() => {
     finish("stopped", {
@@ -793,7 +793,7 @@ export function remindOfSlowCommand(ctx: ExtensionToolContext, startedAt: number
   const state = getSessionState(ctx);
   if (now - (state.slowCommandToldAt ?? -Infinity) < SLOW_COMMAND_PAUSE_MS) return;
   state.slowCommandToldAt = now;
-  emitSteerMessage("claude-code-slow-command", `<system-reminder>\n${SLOW_COMMAND_REMINDER}\n</system-reminder>`);
+  emitSteerMessage("claude-code-slow-command", `<system-reminder>\n${SLOW_COMMAND_REMINDER}\n</system-reminder>`, ctx);
 }
 
 export const claudeBashTool = defineTool({

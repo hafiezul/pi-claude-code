@@ -297,7 +297,7 @@ function stillOurs(ctx: Partial<ExtensionContext>, job: CronJob): boolean {
 function saveJobs(ctx: Partial<ExtensionContext>): void {
   const jobs = [...getSessionState(ctx).cronJobs.values()];
   try {
-    getBoundPi()?.appendEntry(CRON_ENTRY_TYPE, { jobs: jobs.filter((job) => !job.durable).map(savedJob) });
+    getBoundPi(ctx)?.appendEntry(CRON_ENTRY_TYPE, { jobs: jobs.filter((job) => !job.durable).map(savedJob) });
   } catch {
     // Only resuming the session needs it.
   }
@@ -373,7 +373,7 @@ export function registerScheduleRestore(
         const text = `A task scheduled for ${formatRunDate(nextCronDate(job.cron, new Date(job.createdAt)).getTime())} was missed while no session was open: ${job.prompt}`;
         if (ctx.hasUI) ctx.ui.notify(text, "warning");
         // Claude hears of it with the user's next message; it starts nothing by itself.
-        emitWithNextPrompt("claude-code-cron-missed", `<system-reminder>\n${text}\nAsk the user whether to do it now.\n</system-reminder>`);
+        emitWithNextPrompt("claude-code-cron-missed", `<system-reminder>\n${text}\nAsk the user whether to do it now.\n</system-reminder>`, ctx);
       }
     },
     initialCtx,
@@ -398,7 +398,7 @@ export const claudeCronCreateTool = defineTool({
     nextCronDate(params.cron, now);
     const id = randomBytes(4).toString("hex");
     // A subagent's jobs end with it.
-    const durable = params.durable === true && !isSubagent();
+    const durable = params.durable === true && !isSubagent(ctx);
     const job = addJob(ctx, { id, cron: params.cron, prompt: params.prompt, recurring, createdAt: now.getTime() }, durable);
     saveJobs(ctx);
     const { humanSchedule } = job;

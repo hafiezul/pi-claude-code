@@ -110,8 +110,8 @@ export class ClaudeCodeToolRegistrar {
   /** Last registered exposure+namespace+captured signature per tool to skip no-op registerTool() rebuilds. */
   private registered = new Map<ClaudeCodeToolName, { exposure: string | undefined; hasNamespace: boolean; captured: CapturedToolOverride | undefined }>();
 
-  constructor(private readonly pi: ExtensionAPI) {
-    bindToolRuntime(pi);
+  constructor(private readonly pi: ExtensionAPI, options: { bindGlobal?: boolean } = {}) {
+    if (options.bindGlobal !== false) bindToolRuntime(pi);
   }
 
   private register(tool: ToolDefinition<any, any, any>): void {
@@ -191,9 +191,12 @@ export class ClaudeCodeToolRegistrar {
   }
 }
 
-/** Register Claude Code's tools and bind the runtime. */
-export function registerClaudeCodeTools(pi: ExtensionAPI): ClaudeCodeToolRegistrar {
-  const registrar = new ClaudeCodeToolRegistrar(pi);
+/** Register Claude Code's tools and optionally bind the global fallback runtime. */
+export function registerClaudeCodeTools(
+  pi: ExtensionAPI,
+  options: { bindGlobal?: boolean } = {},
+): ClaudeCodeToolRegistrar {
+  const registrar = new ClaudeCodeToolRegistrar(pi, options);
   registrar.registerAll();
   return registrar;
 }

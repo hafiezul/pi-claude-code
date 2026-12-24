@@ -91,6 +91,7 @@ export const claudeEnterWorktreeTool = defineTool({
       emitSteerMessage(
         ENVIRONMENT_UPDATE_MESSAGE,
         `# Environment update\n - Primary working directory: ${target} (was ${currentCwd})\n - The primary working directory is now a git worktree.`,
+        ctx,
       );
       return {
         content: [{ type: "text", text: `Entered worktree at “${target}”${branch ? ` on branch “${branch}”` : ""}. ${IN_WORKTREE}` }],
@@ -117,6 +118,7 @@ export const claudeEnterWorktreeTool = defineTool({
     emitSteerMessage(
       ENVIRONMENT_UPDATE_MESSAGE,
       `# Environment update\n - Primary working directory: ${resolvedWt} (was ${originalCwd})\n - The primary working directory is now a git worktree on branch ${branch}.`,
+      ctx,
     );
 
     const text =
@@ -180,6 +182,7 @@ export const claudeExitWorktreeTool = defineTool({
     emitSteerMessage(
       ENVIRONMENT_UPDATE_MESSAGE,
       `# Environment update\n - Primary working directory: ${originalCwd} (was ${oldPath})\n - The primary working directory is no longer a git worktree.`,
+      ctx,
     );
 
     const text =

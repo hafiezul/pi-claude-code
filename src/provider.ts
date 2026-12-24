@@ -187,4 +187,14 @@ export function createClaudeCodeProvider(): Provider<typeof API_ID> {
   };
 }
 
+let sharedProvider: Provider<typeof API_ID> | undefined;
+
+/**
+ * Shared singleton provider instance for in-process subagents so they reuse the parent's
+ * discovered model filter and warm lazy stream reference without duplicating provider setup.
+ */
+export function getSharedClaudeCodeProvider(): Provider<typeof API_ID> {
+  return (sharedProvider ??= createClaudeCodeProvider());
+}
+
 export { API_ID, PROVIDER_ID };

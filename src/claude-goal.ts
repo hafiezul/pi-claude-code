@@ -359,7 +359,7 @@ export function registerGoal(
     goal.retryTimer.unref();
   };
 
-  const feedback = (text: string) => emitBackgroundMessage(GOAL_MESSAGE, text);
+  const feedback = (text: string, ctx?: ExtensionContext) => emitBackgroundMessage(GOAL_MESSAGE, text, { ctx });
 
   const failedTurn = (goal: Goal, ctx: ExtensionContext, message: string) => {
     const cause = unrecoverable(message);
@@ -470,7 +470,7 @@ export function registerGoal(
 
   // A goal the session still had when it ended goes on when it is resumed.
   const restore = (ctx: ExtensionContext) => {
-    if (isSubagent()) return;
+    if (isSubagent(ctx)) return;
     const saved = [...(ctx.sessionManager?.getBranch?.() ?? [])].reverse().find((entry) => entry.type === "custom" && entry.customType === GOAL_ENTRY_TYPE) as { data?: { condition?: unknown } } | undefined;
     const condition = saved?.data?.condition;
     if (typeof condition === "string" && condition) begin(ctx, condition);
@@ -484,7 +484,7 @@ export function registerGoal(
 
   pi.on("agent_before_settle", async (event, ctx) => {
     const goal = activeGoal(ctx);
-    if (!goal || !modeOn(ctx) || isSubagent()) return undefined;
+    if (!goal || !modeOn(ctx) || isSubagent(ctx)) return undefined;
     const state = getSessionState(ctx);
     const messages = event.context.llmMessages as unknown as AnyMessage[];
     const last = messages.findLast((message) => message.role === "assistant");

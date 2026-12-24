@@ -74,10 +74,57 @@ export interface SubagentRecord {
   status: "running" | "completed" | "failed" | "stopped";
   history: Array<{ role: "user" | "assistant"; text: string }>;
   stop?: () => void;
+  /** Direct in-process steering callback (replaces file-based inboxFile polling). */
+  steer?: (message: string) => void | Promise<void>;
   /** Messages for a running subagent, which reads them at its next tool round. */
   inboxFile?: string;
   /** What its first run was started with, so a resumed run keeps its model, prompt and tools. */
   launch?: SubagentLaunchOptions;
+}
+
+export interface FrozenPromptSnapshot {
+  cwd: string;
+  gitStatus?: string;
+  contextFiles: Array<{ path: string; content: string }>;
+  workflows?: string;
+  outputStyle?: string;
+  outputSize?: string;
+  skillsSection?: string;
+  interactive: boolean;
+  workflowsOn?: boolean;
+  /** Frozen SystemMessage sections from parent's lastRequest (or branch) for prefix parity. */
+  systemSections?: Record<string, string>;
+  /** Active tools declared on parent when forked. */
+  declaredTools?: string[];
+}
+
+export interface SubagentStructuredOutputState {
+  schema: Record<string, unknown>;
+  onAnswer: (value: unknown) => void;
+  answered: boolean;
+  reminded: boolean;
+}
+
+export interface SubagentSessionConfig {
+  depth: number;
+  background: boolean;
+  attended: boolean;
+  cacheTtl: "5m" | "1h";
+  cwd: string;
+  fork?: boolean;
+  explicitTools?: string[];
+  directTools?: string[];
+  disallowedTools?: string[];
+  /** Shared gitStatus snapshot (e.g. frozen across workflow siblings or fork). */
+  gitStatusSnapshot?: Promise<string | undefined> | string;
+  /** Frozen parent prefix snapshot for cache-preserving fork. */
+  forkSnapshot?: FrozenPromptSnapshot;
+  /** Output style override ("default" for non-fork subagents). */
+  outputStyle?: string;
+  /** In-process StructuredOutput state (replaces schema.json/.answer files and module globals). */
+  structuredOutput?: SubagentStructuredOutputState;
+  /** Direct callback for interim background subagent reports. */
+  onInterim?: () => void;
 }
 
 export interface SubagentLaunchOptions {
@@ -143,22 +190,73 @@ export interface ClaudeSessionState {
   planMode?: PlanModeState;
   /** The autonomous loop's instructions as last sent, so later ticks get the short reminder. */
   autonomousLoopSent?: string;
+  /** ExtensionAPI bound to this specific session (isolated across parent and in-process subagents). */
+  pi?: ExtensionAPI;
+  /** Waiters woken when background work posts a message for this session. */
+  wakeWaiters: Set<() => void>;
+  /** Per-session subagent runtime configuration (set for in-process subagents). */
+  subagent?: SubagentSessionConfig;
+  /** Frozen parent prompt/tool snapshot for cache-preserving fork subagents. */
+  frozenPromptSnapshot?: FrozenPromptSnapshot;
 }
 
-let boundPi: ExtensionAPI | undefined;
+export type SessionKeyInput = Partial<ExtensionContext> | string | undefined;
+
+let defaultBoundPi: ExtensionAPI | undefined;
 const sessions = new Map<string, ClaudeSessionState>();
+const pendingSubagentConfigs = new Map<string, SubagentSessionConfig>();
 
 export function bindToolRuntime(pi: ExtensionAPI): void {
-  boundPi = pi;
+  defaultBoundPi = pi;
 }
 
-export function getBoundPi(): ExtensionAPI | undefined {
-  return boundPi;
+export function bindSessionRuntime(ctx: SessionKeyInput, pi: ExtensionAPI): void {
+  if (ctx === undefined) {
+    defaultBoundPi = pi;
+    return;
+  }
+  getSessionState(ctx).pi = pi;
+}
+
+export function getBoundPi(ctx?: SessionKeyInput): ExtensionAPI | undefined {
+  if (ctx !== undefined) {
+    const state = sessions.get(sessionKey(ctx));
+    if (state?.pi) return state.pi;
+  }
+  return defaultBoundPi;
+}
+
+export function registerSubagentConfig(sessionId: string, config: SubagentSessionConfig): void {
+  pendingSubagentConfigs.set(sessionId, config);
+  const existing = sessions.get(sessionId);
+  if (existing) {
+    existing.subagent = config;
+    existing.primaryCwd ??= config.cwd;
+  }
+}
+
+export function getSubagentConfig(ctx?: SessionKeyInput): SubagentSessionConfig | undefined {
+  if (ctx === undefined) return undefined;
+  const key = sessionKey(ctx);
+  return sessions.get(key)?.subagent ?? pendingSubagentConfigs.get(key);
+}
+
+export function clearSubagentConfig(sessionId: string): void {
+  pendingSubagentConfigs.delete(sessionId);
+}
+
+/** Active working directory recorded for `sessionId` (worktree path, primaryCwd, or subagent cwd). */
+export function getSessionCwd(sessionId: string | undefined): string | undefined {
+  if (!sessionId) return undefined;
+  const state = sessions.get(sessionId);
+  if (state) return state.worktree?.path ?? state.primaryCwd ?? state.subagent?.cwd;
+  return pendingSubagentConfigs.get(sessionId)?.cwd;
 }
 
 export const DEFAULT_SESSION_KEY = "__default__";
 
-export function sessionKey(ctx?: Partial<ExtensionContext>): string {
+export function sessionKey(ctx?: SessionKeyInput): string {
+  if (typeof ctx === "string") return ctx || DEFAULT_SESSION_KEY;
   try {
     return ctx?.sessionManager?.getSessionId?.() || DEFAULT_SESSION_KEY;
   } catch {
@@ -166,10 +264,11 @@ export function sessionKey(ctx?: Partial<ExtensionContext>): string {
   }
 }
 
-export function getSessionState(ctx?: Partial<ExtensionContext>): ClaudeSessionState {
+export function getSessionState(ctx?: SessionKeyInput): ClaudeSessionState {
   const key = sessionKey(ctx);
   let state = sessions.get(key);
   if (!state) {
+    const pending = pendingSubagentConfigs.get(key);
     state = {
       readFiles: new Map(),
       bgTasks: new Map(),
@@ -177,10 +276,12 @@ export function getSessionState(ctx?: Partial<ExtensionContext>): ClaudeSessionS
       agents: new Map(),
       skills: [],
       webFetchCache: new Map(),
+      wakeWaiters: new Set(),
+      ...(pending ? { subagent: pending, primaryCwd: pending.cwd } : {}),
     };
     sessions.set(key, state);
   }
-  if (ctx?.isIdle) state.isIdleFn = () => ctx.isIdle!();
+  if (typeof ctx === "object" && ctx?.isIdle) state.isIdleFn = () => ctx.isIdle!();
   return state;
 }
 
@@ -338,17 +439,23 @@ export function formatTaskNotification(input: TaskNotification): string {
   return `${used}<system-reminder>\n${SYSTEM_NOTIFICATION_PREAMBLE}\n\n${lines.join("\n")}\n</system-reminder>`;
 }
 
-const wakeWaiters = new Set<() => void>();
+const defaultWakeWaiters = new Set<() => void>();
 
 /** Call `listener` whenever background work starts a turn. Returns the unsubscribe function. */
-export function onBackgroundEvent(listener: () => void): () => void {
-  wakeWaiters.add(listener);
-  return () => wakeWaiters.delete(listener);
+export function onBackgroundEvent(listener: () => void, ctx?: SessionKeyInput): () => void {
+  const waiters = ctx !== undefined ? getSessionState(ctx).wakeWaiters : defaultWakeWaiters;
+  waiters.add(listener);
+  return () => waiters.delete(listener);
 }
 
 /** Tell a waiting print or JSON run that a message for its next turn is queued. */
-export function announceBackgroundEvent(): void {
-  for (const listener of [...wakeWaiters]) listener();
+export function announceBackgroundEvent(ctx?: SessionKeyInput): void {
+  if (ctx !== undefined) {
+    const state = sessions.get(sessionKey(ctx));
+    if (state) for (const listener of [...state.wakeWaiters]) listener();
+    if (state?.subagent) return;
+  }
+  for (const listener of [...defaultWakeWaiters]) listener();
 }
 
 /** Whether scheduled prompts may fire: Pi is idle, or only waits for background work. */
@@ -357,8 +464,12 @@ export function sessionIdle(state: ClaudeSessionState): boolean {
 }
 
 /** Start a turn (or join the running one) with a background message Claude reads. */
-export function emitBackgroundMessage(customType: string, content: string, options: { triggerTurn?: boolean } = {}): void {
-  const pi = boundPi;
+export function emitBackgroundMessage(
+  customType: string,
+  content: string,
+  options: { triggerTurn?: boolean; ctx?: SessionKeyInput } = {},
+): void {
+  const pi = getBoundPi(options.ctx);
   if (!pi) return;
   try {
     pi.sendMessage({ customType, content, display: false }, { triggerTurn: options.triggerTurn ?? true, deliverAs: "steer" });
@@ -366,15 +477,18 @@ export function emitBackgroundMessage(customType: string, content: string, optio
     // Ignore if session already closed.
     return;
   }
-  announceBackgroundEvent();
+  announceBackgroundEvent(options.ctx);
 }
 
-export function emitTaskNotification(input: TaskNotification, options: { triggerTurn?: boolean } = {}): void {
+export function emitTaskNotification(
+  input: TaskNotification,
+  options: { triggerTurn?: boolean; ctx?: SessionKeyInput } = {},
+): void {
   emitBackgroundMessage(TASK_NOTIFICATION_MESSAGE, formatTaskNotification(input), options);
 }
 
-export function emitSteerMessage(customType: string, content: string): void {
-  const pi = boundPi;
+export function emitSteerMessage(customType: string, content: string, ctx?: SessionKeyInput): void {
+  const pi = getBoundPi(ctx);
   if (!pi) return;
   try {
     pi.sendMessage({ customType, content, display: false }, { deliverAs: "steer" });
@@ -384,19 +498,21 @@ export function emitSteerMessage(customType: string, content: string): void {
 }
 
 /** Leave a message for Claude that the user's next prompt brings along: it starts nothing itself. */
-export function emitWithNextPrompt(customType: string, content: string): void {
+export function emitWithNextPrompt(customType: string, content: string, ctx?: SessionKeyInput): void {
   try {
-    boundPi?.sendMessage({ customType, content, display: false }, { deliverAs: "nextTurn" });
+    getBoundPi(ctx)?.sendMessage({ customType, content, display: false }, { deliverAs: "nextTurn" });
   } catch {
     // Ignore if session already closed.
   }
 }
 
-export function disposeSessionState(ctx?: Partial<ExtensionContext>): void {
-  const targets = ctx ? [sessionKey(ctx)] : [...sessions.keys()];
+export function disposeSessionState(ctx?: SessionKeyInput, options: { preserveSubagentConfig?: boolean } = {}): void {
+  const targets = ctx !== undefined ? [sessionKey(ctx)] : [...sessions.keys()];
   for (const key of targets) {
     const state = sessions.get(key);
+    if (!options.preserveSubagentConfig) pendingSubagentConfigs.delete(key);
     if (!state) continue;
+    state.wakeWaiters.clear();
     for (const bg of state.bgTasks.values()) {
       if (bg.status === "running") {
         bg.status = "stopped";

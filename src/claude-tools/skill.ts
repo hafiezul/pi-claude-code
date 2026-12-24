@@ -125,7 +125,7 @@ export const claudeSkillTool = defineTool({
     if (local) {
       // Deliver as a user-role follow-up message, matching Claude Code's skill invocation
       // (and keeping instructions out of untrusted tool output).
-      emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, local.instructions);
+      emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, local.instructions, ctx);
       return {
         content: [{ type: "text", text: `Launching skill: ${local.name}` }],
         details: { skill: local.name, baseDir: local.baseDir },
@@ -141,7 +141,7 @@ export const claudeSkillTool = defineTool({
     if (getSessionState(ctx).workflowsOn) {
       const started = await workflowPrompt(skill, params.args?.trim() || undefined, activePrimaryCwd(ctx));
       if (started) {
-        emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, started);
+        emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, started, ctx);
         return { content: [{ type: "text", text: `Launching skill: ${skill}` }], details: { skill, baseDir: "workflow" } };
       }
     }
@@ -167,7 +167,7 @@ export const claudeSkillTool = defineTool({
       }
       const launch = await launchClaudeCodeSkill({ ...input, skill, name, args });
       if (launch.isError) throw new Error(launch.result);
-      if (launch.instructions) emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, launch.instructions);
+      if (launch.instructions) emitSteerMessage(SKILL_INSTRUCTIONS_MESSAGE, launch.instructions, ctx);
       return { content: [{ type: "text", text: launch.result }], details };
     } catch (failure) {
       if (signal?.aborted) throw failure;

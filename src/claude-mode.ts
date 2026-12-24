@@ -13,7 +13,7 @@ import {
   PI_TO_CLAUDE_TOOL,
 } from "./claude-tools/names.ts";
 import { isSubagent } from "./claude-tools/subagent-env.ts";
-import { activePrimaryCwd, disposeSessionState, getSessionState } from "./claude-tools/state.ts";
+import { activePrimaryCwd, bindSessionRuntime, disposeSessionState, getSessionState, getSubagentConfig } from "./claude-tools/state.ts";
 import { registerClaudeCodeTools, type DeferredExposureMode } from "./claude-tools/tools.ts";
 import { claudeCodeToolsMode, settingOn } from "./env.ts";
 import { PROVIDER_ID, resolvedModelId, supportsNativeToolChanges } from "./model-catalog.ts";
@@ -288,13 +288,13 @@ function codemodeHidesTools(pi: ExtensionAPI, active: string[]): boolean {
   }
 }
 
-export function registerClaudeCodeMode(pi: ExtensionAPI): void {
+export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent?: boolean } = {}): void {
   const toolsMode = claudeCodeToolsMode(process.env, MODE_ENV);
   const modeEnabled = toolsMode !== "off";
   const profile: "full" | "core" = toolsMode === "core" ? "core" : "full";
   // Registered even with the mode off: a session that used them must still be able
   // to switch back to Pi's tools, which needs the names to be known tools.
-  const registrar = registerClaudeCodeTools(pi);
+  const registrar = registerClaudeCodeTools(pi, { bindGlobal: !modeOptions.subagent });
 
   const state: ModeState = { on: false, removed: [] };
   let loadedFolders = new Set<string>();
@@ -329,9 +329,11 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     // Not when the user has switched models during the capture.
     if (wantedDefinitions !== id) return false;
     registrar.applyCapturedDefinitions(tools);
-    const workflows = "Workflow" in tools;
+    const subagent = getSubagentConfig(ctx);
+    const forkSnapshot = subagent?.fork ? subagent.forkSnapshot : undefined;
+    const workflows = forkSnapshot?.workflowsOn ?? ("Workflow" in tools);
     const session = getSessionState(ctx);
-    if (workflows && !session.workflowsOn && !isSubagent()) {
+    if (workflows && !session.workflowsOn && !isSubagent(ctx)) {
       const { offerWorkflowCommands } = await import("./claude-tools/workflow.ts");
       await offerWorkflowCommands(pi, ctx).catch(() => undefined);
     }
@@ -341,17 +343,24 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
 
   const wanted = (ctx: ExtensionContext) => modeEnabled && isClaudeModel(ctx.model);
   const sync = (ctx: ExtensionContext) => {
+    bindSessionRuntime(ctx, pi);
     const active = pi.getActiveTools();
     const model = ctx.model;
     const want = wanted(ctx);
-    const explicitTools = process.env[SUBAGENT_TOOLS_ENV]
-      ?.split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const directTools = process.env[SUBAGENT_DIRECT_TOOLS_ENV]
-      ?.split(",")
-      .map((s) => s.trim())
-      .filter(isKnownClaudeCodeToolName);
+    const subagent = getSubagentConfig(ctx);
+    const forkSnapshot = subagent?.fork ? subagent.forkSnapshot : undefined;
+    const explicitTools =
+      subagent?.explicitTools ??
+      process.env[SUBAGENT_TOOLS_ENV]
+        ?.split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const directTools =
+      subagent?.directTools ??
+      process.env[SUBAGENT_DIRECT_TOOLS_ENV]
+        ?.split(",")
+        .map((s) => s.trim())
+        .filter(isKnownClaudeCodeToolName);
     const deferSetting = settingOn(DEFER_TOOLS_ENV, true);
     const hasToolSearchRegistered =
       typeof pi.getAllTools === "function" && pi.getAllTools().some((tool) => tool.name === "tool_search");
@@ -380,8 +389,15 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
           ? "deferred"
           : "direct";
     registrar.setDeferredMode(nextDeferredMode, want ? (directTools ?? []) : []);
-    const interactive = want && profile === "full" && ctx.hasUI === true && !isSubagent();
+    // Forks keep the parent's interactive tool declaration parity so Turn 1 hits the
+    // parent's prompt cache; execution is blocked in `tool_call` below.
+    const interactive = forkSnapshot
+      ? want && forkSnapshot.interactive
+      : want && profile === "full" && ctx.hasUI === true && !isSubagent(ctx);
     registrar.setInteractive(interactive);
+    if (forkSnapshot?.workflowsOn !== undefined) {
+      registrar.setWorkflows(want && forkSnapshot.workflowsOn);
+    }
 
     const next = planActiveTools(active, state, want, {
       deferTools,
@@ -462,7 +478,8 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", (_event, ctx) => {
-    disposeSessionState(ctx);
+    disposeSessionState(ctx, { preserveSubagentConfig: true });
+    bindSessionRuntime(ctx, pi);
     optionsHydrated = false;
     loadedFolders = new Set();
     loadedRules = new Set();
@@ -525,6 +542,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
+    bindSessionRuntime(ctx, pi);
     if (wanted(ctx)) {
       await ensureBackgroundWait();
       if (!optionsHydrated) {
@@ -535,8 +553,39 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     sync(ctx);
     const options = event.systemPromptOptions;
     if (!state.on) return;
+    const session = getSessionState(ctx);
     // Keep Pi's loaded skills available for the Skill tool.
-    getSessionState(ctx).skills = [...options.skills];
+    session.skills = [...options.skills];
+    const subagent = getSubagentConfig(ctx);
+    const forkSnapshot = subagent?.fork ? subagent.forkSnapshot : undefined;
+    const primaryCwd = activePrimaryCwd(ctx);
+
+    if (forkSnapshot) {
+      const toolsChanged = ctx.model ? await applyClaudeCodeTools(ctx.model, ctx).catch(() => false) : false;
+      if (toolsChanged) sync(ctx);
+      if (forkSnapshot.skillsSection !== undefined) {
+        options.sections.skills = forkSnapshot.skillsSection;
+      } else if (options.skills.length && !options.sections.skills) {
+        const readHidden = options.hiddenTools?.includes("Read") || codemodeHidesTools(pi, pi.getActiveTools());
+        const skills = skillsSection(options.skills, readHidden);
+        if (skills) options.sections.skills = skills;
+      }
+      if (forkSnapshot.workflows !== undefined) options.sections.claude_workflows = forkSnapshot.workflows;
+      if (forkSnapshot.outputSize !== undefined) options.sections.claude_output_size = forkSnapshot.outputSize;
+      if (forkSnapshot.outputStyle !== undefined) options.sections.claude_output_style = forkSnapshot.outputStyle;
+      if (forkSnapshot.gitStatus !== undefined) options.sections.claude_git_status = forkSnapshot.gitStatus;
+      if (forkSnapshot.contextFiles.length) options.contextFiles = [...forkSnapshot.contextFiles];
+      // Preserve any additional frozen custom sections from parent's lastRequest when cwd matches.
+      if (forkSnapshot.cwd === primaryCwd && forkSnapshot.systemSections) {
+        for (const [key, value] of Object.entries(forkSnapshot.systemSections)) {
+          if (key.startsWith("claude_") && options.sections[key] === undefined) {
+            options.sections[key] = value;
+          }
+        }
+      }
+      return;
+    }
+
     // Pi lists skills only when its own read or bash tool is selected. Keep them,
     // pointing at Read, which can load a skill's file.
     if (options.skills.length && !options.sections.skills) {
@@ -544,7 +593,6 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
       const skills = skillsSection(options.skills, readHidden);
       if (skills) options.sections.skills = skills;
     }
-    const primaryCwd = activePrimaryCwd(ctx);
     const { getSessionOptions, resolveOutputStylePrompt } = await import("./claude-session-options.ts");
     const sessionOpts = getSessionOptions(ctx);
     const wantGitStatus = settingOn(GIT_STATUS_ENV, true);
@@ -553,14 +601,21 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     const launchKey = wantClaudeMd ? `${primaryCwd}\0${alreadyLoaded.join("\0")}` : "";
 
     // Kick off independent async work in parallel instead of a serial Turn-1 waterfall.
-    const mdMod = wantGitStatus || wantClaudeMd ? await import("./claude-md.ts") : undefined;
+    const hasSharedGitStatus = subagent?.gitStatusSnapshot !== undefined;
+    const mdMod = (wantGitStatus && !hasSharedGitStatus) || wantClaudeMd ? await import("./claude-md.ts") : undefined;
     const toolsTask = ctx.model ? applyClaudeCodeTools(ctx.model, ctx).catch(() => false) : Promise.resolve(false);
     const styleTask =
       sessionOpts.outputStyle && sessionOpts.outputStyle.toLowerCase() !== "default"
         ? resolveOutputStylePrompt(sessionOpts.outputStyle, primaryCwd)
         : Promise.resolve(undefined);
-    if (wantGitStatus && mdMod) gitStatusSnapshot ??= mdMod.captureGitStatusSnapshot(primaryCwd);
-    const gitTask = wantGitStatus ? gitStatusSnapshot! : Promise.resolve(undefined);
+    if (wantGitStatus) {
+      if (hasSharedGitStatus) {
+        gitStatusSnapshot ??= Promise.resolve(subagent.gitStatusSnapshot);
+      } else if (mdMod) {
+        gitStatusSnapshot ??= mdMod.captureGitStatusSnapshot(primaryCwd);
+      }
+    }
+    const gitTask = wantGitStatus && gitStatusSnapshot ? gitStatusSnapshot : Promise.resolve(undefined);
     let extraTask: Promise<Array<{ path: string; content: string }>>;
     if (!wantClaudeMd || !mdMod) {
       extraTask = Promise.resolve([]);
@@ -575,23 +630,48 @@ export function registerClaudeCodeMode(pi: ExtensionAPI): void {
     if (toolsChanged) sync(ctx);
 
     let workflows: string | undefined;
-    if (getSessionState(ctx).workflowsOn) {
+    if (session.workflowsOn) {
       const { savedWorkflowList } = await import("./claude-tools/workflow.ts");
       workflows = await savedWorkflowList(primaryCwd).catch(() => undefined);
     }
     if (workflows) options.sections.claude_workflows = workflows;
-    if (ctx.model && readsBroadly(resolvedModelId(ctx.model)) && settingOn(LEAN_OUTPUT_ENV, true)) {
-      options.sections.claude_output_size = LEAN_OUTPUT_SECTION;
-    }
+    const outputSize =
+      ctx.model && readsBroadly(resolvedModelId(ctx.model)) && settingOn(LEAN_OUTPUT_ENV, true)
+        ? LEAN_OUTPUT_SECTION
+        : undefined;
+    if (outputSize) options.sections.claude_output_size = outputSize;
     if (stylePrompt) options.sections.claude_output_style = stylePrompt;
     if (gitStatus) options.sections.claude_git_status = gitStatus;
     if (extra.length) options.contextFiles = orderContextFiles(primaryCwd, options.contextFiles, extra);
+
+    if (!isSubagent(ctx)) {
+      session.frozenPromptSnapshot = {
+        cwd: primaryCwd,
+        ...(gitStatus !== undefined ? { gitStatus } : {}),
+        contextFiles: [...options.contextFiles],
+        ...(workflows !== undefined ? { workflows } : {}),
+        ...(stylePrompt !== undefined ? { outputStyle: stylePrompt } : {}),
+        ...(outputSize !== undefined ? { outputSize } : {}),
+        ...(options.sections.skills !== undefined ? { skillsSection: options.sections.skills } : {}),
+        interactive: profile === "full" && ctx.hasUI === true,
+        ...(session.workflowsOn !== undefined ? { workflowsOn: session.workflowsOn } : {}),
+        declaredTools: [...pi.getActiveTools()],
+      };
+    }
   });
 
   // Claude Code's tools are only for claude-code models; stop a stray call elsewhere.
+  // Also block interactive tools in subagents (forks keep them declared for cache-prefix parity).
   pi.on("tool_call", async (event, ctx) => {
     if (!state.on && isKnownClaudeCodeToolName(event.toolName)) {
       return { block: true, reason: `This tool is only available with ${PROVIDER_ID} models.` };
+    }
+    if (
+      state.on &&
+      isSubagent(ctx) &&
+      (CLAUDE_CODE_INTERACTIVE_TOOL_NAMES as readonly string[]).includes(event.toolName)
+    ) {
+      return { block: true, reason: `<tool_use_error>${event.toolName} is not available in subagents.</tool_use_error>` };
     }
     if (state.on && getSessionState(ctx).planMode?.active) {
       const { guardPlanMode } = await import("./claude-tools/plan.ts");

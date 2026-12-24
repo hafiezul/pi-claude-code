@@ -63,8 +63,8 @@ export const claudeReportFindingsTool = defineTool({
   description: CLAUDE_CODE_TOOL_DESCRIPTIONS.ReportFindings,
   parameters: reportFindingsParameters,
   defaultActive: false,
-  async execute(_toolCallId, params) {
-    const pi = getBoundPi();
+  async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    const pi = getBoundPi(ctx);
     try {
       pi?.appendEntry(FINDINGS_ENTRY_TYPE, { level: params.level, findings: params.findings });
     } catch {
