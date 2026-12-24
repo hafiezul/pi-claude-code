@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
-import { ALLOW_USAGE_CREDITS_ENV, describeUsageCreditsRejection, planLimitReset, usageCreditsAllowed } from "../src/billing.ts";
+import { ALLOW_USAGE_CREDITS_ENV, describeUsageCreditsRejection, rejectingPlanLimit, resetSentence, usageCreditsAllowed } from "../src/billing.ts";
 import { closeClaudeProcesses, runClaudeRequest } from "../src/claude-cli.ts";
 import { normalizeError } from "../src/stream.ts";
 
@@ -154,6 +154,7 @@ test("shows the reset time in the local time zone, never too early", (t) => {
       "anthropic-ratelimit-unified-status": "rejected",
       "anthropic-ratelimit-unified-reset": String(seconds),
     };
-    assert.equal(planLimitReset(headers, "", (seconds - 3600) * 1000), ` Your limit resets at ${shown}.`, timeZone);
+    const limit = rejectingPlanLimit(headers, "", (seconds - 3600) * 1000);
+    assert.equal(resetSentence(limit!), `Your limit resets at ${shown}.`, timeZone);
   }
 });

@@ -65,9 +65,13 @@ ask for usage credits (for example third-party app classification) are
 rewritten into the same kind of error. The latest rate-limit status is attached
 to the assistant message as a `claude-code.rate-limit` diagnostic.
 
-When a plan limit rejects a request, the error ends with "Your limit resets at
-2026-12-25 23:00 +08:00.", so the user knows when they can go on. The time is local, rounded up
-to a whole minute. Keep the format stable: scripts can read it. The time comes from the `anthropic-ratelimit-unified-*` headers of the 429 response,
+When a plan limit rejects a request, the turn fails with "Claude usage limit reached (5-hour).
+Your limit resets at 2026-12-25 23:00 +08:00.", so the user knows when they can go on. The time
+is local, rounded up to a whole minute. Keep the format stable: scripts can read it. The text
+avoids the words Pi retries on, because its retries end long before the limit does. The status,
+request id and Anthropic's own message are in the message's `claude-code.plan-limit` diagnostic.
+Within a minute of the reset, or when its time is unknown, the error is the general one for a
+failed response, which Pi retries. The time comes from the `anthropic-ratelimit-unified-*` headers of the 429 response,
 not from `rate_limit_event`: Claude Code reports every 429 there as `rejected`, also when the
 headers say the plan limit allowed the request.
 

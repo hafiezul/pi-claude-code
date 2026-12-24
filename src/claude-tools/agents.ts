@@ -1173,7 +1173,7 @@ async function resumeAgent(ctx: Partial<ExtensionToolContext>, record: SubagentR
 }
 
 /** An error that ends a subagent after it wrote something hands back what there is; other failures are errors. */
-const CUT_OFF_ERROR = /rate.?limit|overloaded|server error|\b(?:429|5\d\d)\b/iu;
+const CUT_OFF_ERROR = /rate.?limit|usage limit reached|overloaded|server error|\b(?:429|5\d\d)\b/iu;
 
 export const claudeAgentTool = defineTool({
   name: "Agent",

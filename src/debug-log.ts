@@ -98,6 +98,7 @@ export function registerDebugLog(pi: ExtensionAPI): void {
     }
     for (const diagnostic of message.diagnostics ?? []) {
       if (diagnostic.type === "claude-code.rate-limit") debugLog(ctx, "DEBUG", `Rate limit: ${clip(diagnostic.details)}`);
+      if (diagnostic.type === "claude-code.plan-limit") debugLog(ctx, "DEBUG", `Upstream response: ${clip(diagnostic.details)}`);
     }
     return undefined;
   });

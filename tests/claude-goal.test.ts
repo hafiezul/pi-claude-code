@@ -200,6 +200,9 @@ test("a failed turn clears, pauses or retries the goal", async (t) => {
   await fail("429 rate_limit_error");
   assert.equal(notices.at(-1), "Goal paused · the request was rate limited · send a message to retry");
   await goal("x");
+  await fail("Claude usage limit reached (5-hour). Your limit resets at 2026-12-25 23:00 +08:00.");
+  assert.equal(notices.at(-1), "Goal paused · the request was rate limited · send a message to retry");
+  await goal("x");
   judge("not json", new Error("500"), "{}");
   await turn();
   assert.match(notices.at(-1)!, /^Goal still active · the goal check could not complete · retrying in 1 min/u);

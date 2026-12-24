@@ -9,7 +9,15 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { TurnRelay } from "./turn-relay.ts";
-import { planLimitReset, usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
+import {
+  PlanLimitError,
+  rejectingPlanLimit,
+  resetSentence,
+  resetsWithinRetries,
+  usageCreditsAllowed,
+  usageCreditsChargeError,
+  type RateLimitInfo,
+} from "./billing.ts";
 import { CLAUDE_CODE_TOOL_NAMES, denyRulesForTools } from "./claude-tools/names.ts";
 import { contentText, isBlankText, isRecord } from "./shared.ts";
 import { claudeCodeToolsMode, envFlagEnabled } from "./env.ts";
@@ -2381,7 +2389,12 @@ class ClaudeProcess {
           // is the same failure reported as an error event in a 200 stream.
           throw new Error(`Claude Code upstream server error (${detail})`);
         }
-        const reset = this.relay.status === 429 ? planLimitReset(this.relay.responseHeaders, upstreamError) : "";
+        const { status, requestId, responseHeaders } = this.relay;
+        const limit = status === 429 ? rejectingPlanLimit(responseHeaders, upstreamError) : undefined;
+        if (status && limit && !resetsWithinRetries(limit)) {
+          throw new PlanLimitError(limit, { status, requestId, error: upstreamError.slice(0, 500) });
+        }
+        const reset = limit ? ` ${resetSentence(limit)}` : "";
         throw new Error(`Incomplete Claude Code upstream response (${detail})${reset}`);
       }
       const message = this.relay.capture.message;
