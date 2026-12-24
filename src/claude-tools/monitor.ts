@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { createWriteStream } from "node:fs";
 import { defineTool, getShellConfig } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { killProcessTree } from "../claude-cli.ts";
@@ -11,6 +10,8 @@ import {
   ensureTaskOutputPath,
   generateTaskId,
   getSessionState,
+  openLog,
+  pipeToLog,
 } from "./state.ts";
 
 const MONITOR_DEFAULT_TIMEOUT_MS = 300_000;
@@ -18,6 +19,10 @@ const MONITOR_MIN_TIMEOUT_MS = 1_000;
 const MONITOR_MAX_TIMEOUT_MS = 600_000;
 const EVENT_BATCH_WINDOW_MS = 200;
 const MAX_EVENTS_PER_MONITOR = 100;
+/** Where Claude Code cuts a line and a batch of them. The output file has all of it. */
+const MAX_LINE_CHARS = 500;
+const MAX_EVENT_CHARS = 3_000;
+const TRUNCATED = "...(truncated)";
 
 const monitorParameters = Type.Object(
   {
@@ -64,22 +69,28 @@ export const claudeMonitorTool = defineTool({
     const taskId = generateTaskId("b");
     const outputFile = await ensureTaskOutputPath(ctx, taskId);
     const state = getSessionState(ctx);
-    const outStream = createWriteStream(outputFile, { flags: "w" });
+    const outStream = openLog(outputFile);
+    let closeLog: () => void = () => outStream.end();
 
     let ended = false;
     let eventCount = 0;
-    let pendingEvents: string[] = [];
+    let pendingEvents = "";
     let batchTimer: NodeJS.Timeout | undefined;
     let stopSource: () => void = () => undefined;
+
+    const takeEvents = () => {
+      const events = pendingEvents;
+      pendingEvents = "";
+      return events.length > MAX_EVENT_CHARS ? `${events.slice(0, MAX_EVENT_CHARS)}\n${TRUNCATED}` : events;
+    };
 
     const flushEvents = () => {
       if (batchTimer) {
         clearTimeout(batchTimer);
         batchTimer = undefined;
       }
-      if (!pendingEvents.length) return;
-      const chunk = pendingEvents.join("\n");
-      pendingEvents = [];
+      if (!pendingEvents) return;
+      const chunk = takeEvents();
       eventCount++;
       if (eventCount > MAX_EVENTS_PER_MONITOR) {
         endMonitor(
@@ -98,7 +109,10 @@ export const claudeMonitorTool = defineTool({
 
     const queueEvent = (line: string) => {
       if (ended || !line) return;
-      pendingEvents.push(line);
+      if (pendingEvents.length <= MAX_EVENT_CHARS) {
+        const cut = line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS)}${TRUNCATED}` : line;
+        pendingEvents += pendingEvents ? `\n${cut}` : cut;
+      }
       if (!batchTimer) {
         batchTimer = setTimeout(flushEvents, EVENT_BATCH_WINDOW_MS);
         batchTimer.unref();
@@ -110,11 +124,10 @@ export const claudeMonitorTool = defineTool({
       ended = true;
       // Lines that came just before the end go out with it, in one notification.
       clearTimeout(batchTimer);
-      const lastLines = pendingEvents.join("\n");
-      pendingEvents = [];
+      const lastLines = takeEvents();
       clearTimeout(deadlineTimer);
       stopSource();
-      outStream.end();
+      closeLog();
       const entry = state.bgTasks.get(taskId);
       if (entry) entry.status = status;
       if (!notify) return;
@@ -155,11 +168,13 @@ export const claudeMonitorTool = defineTool({
         stdio: ["ignore", "pipe", "pipe"],
       });
       stopSource = () => killProcessTree(child);
+      closeLog = pipeToLog(child, outStream);
 
       let stdoutBuf = "";
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
-        outStream.write(chunk);
+        // Output still arrives while the command is being stopped.
+        if (ended) return;
         stdoutBuf += chunk;
         let nl: number;
         while ((nl = stdoutBuf.indexOf("\n")) >= 0) {
@@ -167,14 +182,15 @@ export const claudeMonitorTool = defineTool({
           stdoutBuf = stdoutBuf.slice(nl + 1);
           if (line.length > 0) queueEvent(line);
         }
+        // No more of an unfinished line is shown than this.
+        stdoutBuf = stdoutBuf.slice(0, MAX_LINE_CHARS + 1);
       });
-      child.stderr?.pipe(outStream, { end: false });
       child.once("error", (error) => {
         endMonitor("failed", `Monitor "${params.description}" failed: ${error.message}`, true);
       });
       child.once("close", (code) => {
         if (stdoutBuf.trim()) queueEvent(stdoutBuf.trim());
-        const silent = eventCount === 0 && !pendingEvents.length;
+        const silent = eventCount === 0 && !pendingEvents;
         if (code) endMonitor("failed", `Monitor "${params.description}" script failed (exit ${code})`, true);
         else endMonitor("completed", `Monitor "${params.description}" ${silent ? "ended without producing output (exit 0)" : "stream ended"}`, true);
       });
@@ -182,7 +198,7 @@ export const claudeMonitorTool = defineTool({
       const WebSocketCtor = globalThis.WebSocket;
       if (!WebSocketCtor) {
         clearTimeout(deadlineTimer);
-        outStream.end();
+        closeLog();
         throw new Error("WebSocket is not available in this Node runtime.");
       }
       const ws = params.ws.protocols?.length

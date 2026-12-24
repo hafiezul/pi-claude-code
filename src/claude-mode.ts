@@ -12,6 +12,7 @@ import {
   isKnownClaudeCodeToolName,
   PI_TO_CLAUDE_TOOL,
 } from "./claude-tools/names.ts";
+import { restoreSessionPlace } from "./claude-tools/session-place.ts";
 import { isSubagent } from "./claude-tools/subagent-env.ts";
 import { activePrimaryCwd, bindSessionRuntime, disposeSessionState, getSessionState, getSubagentConfig } from "./claude-tools/state.ts";
 import { registerClaudeCodeTools, type DeferredExposureMode } from "./claude-tools/tools.ts";
@@ -480,6 +481,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
   pi.on("session_start", (_event, ctx) => {
     disposeSessionState(ctx, { preserveSubagentConfig: true });
     bindSessionRuntime(ctx, pi);
+    restoreSessionPlace(ctx);
     optionsHydrated = false;
     loadedFolders = new Set();
     loadedRules = new Set();
@@ -495,6 +497,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
     noticeRemovedAdvisor(ctx);
   });
   pi.on("session_tree", (_event, ctx) => {
+    restoreSessionPlace(ctx);
     // Switching branches via /tree may land before earlier subfolder/rule reminders.
     optionsHydrated = false;
     loadedFolders = new Set();

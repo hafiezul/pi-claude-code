@@ -302,6 +302,15 @@ stray call to one of these tools there is blocked.
 - One file per area: `core.ts` (Read, Edit, Write, Bash), `search.ts`,
   `notebook.ts`, `skill.ts`, `web.ts`, `tasks.ts`, `monitor.ts`,
   `schedule.ts`, `worktree.ts`, `agents.ts`, `plan.ts`, `misc.ts`.
+- `session-place.ts` keeps the worktree and plan mode in the session (`claude-code-worktree`
+  and `claude-code-plan-mode-state` entries) and takes them from the current branch on
+  `session_start` and `session_tree`, before a command can run: a host that ends an idle Pi
+  and resumes it later would otherwise edit the main checkout, or stop asking before edits. A
+  fork works in the worktree but may not remove it. If the worktree is gone, the user and
+  Claude are told once. Subagents skip this: a fork has its parent's entries, but its own folder.
+- Output files are opened with `openLog`, and a command's output goes there through
+  `pipeToLog`. A failed or late write (a full disk, output still arriving as a Monitor ends)
+  costs the log; unhandled, it would end Pi and all subagents.
 - `state.ts` keeps per-session state, keyed by session id: which files were
   read (path, mtime, size) for the Read-before-Edit rule, the shell's working
   directory, background tasks and their output files under
@@ -323,7 +332,9 @@ stray call to one of these tools there is blocked.
   `/code-review` subagents).
 
 External programs run with stdin closed (`stdio: ["ignore", ...]`):
-ripgrep with no path argument reads stdin and would otherwise wait forever.
+ripgrep with no path argument reads stdin and would otherwise wait forever. It exits with 2
+when it had to skip a folder, matches or not, so `search.ts` returns what it printed with a
+note of what was skipped. Claude Code returns the matches without a note.
 
 ### WebSearch and WebFetch
 

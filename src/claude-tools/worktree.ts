@@ -5,6 +5,7 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { resolveToolPath } from "./core.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
+import { saveWorktree } from "./session-place.ts";
 import { activePrimaryCwd, emitSteerMessage, ENVIRONMENT_UPDATE_MESSAGE, getSessionState, type WorktreeSession } from "./state.ts";
 import { createWorktree, git } from "./worktree-base.ts";
 
@@ -88,6 +89,7 @@ export const claudeEnterWorktreeTool = defineTool({
       state.worktree = { originalCwd, path: target, ...(branch ? { branch } : {}), createdByTool: false };
       state.primaryCwd = target;
       state.shellCwd = target;
+      saveWorktree(ctx);
       emitSteerMessage(
         ENVIRONMENT_UPDATE_MESSAGE,
         `# Environment update\n - Primary working directory: ${target} (was ${currentCwd})\n - The primary working directory is now a git worktree.`,
@@ -114,6 +116,7 @@ export const claudeEnterWorktreeTool = defineTool({
     state.worktree = { originalCwd, path: resolvedWt, branch, base, createdByTool: true };
     state.primaryCwd = resolvedWt;
     state.shellCwd = resolvedWt;
+    saveWorktree(ctx);
 
     emitSteerMessage(
       ENVIRONMENT_UPDATE_MESSAGE,
@@ -178,6 +181,7 @@ export const claudeExitWorktreeTool = defineTool({
     state.worktree = undefined;
     state.primaryCwd = originalCwd;
     state.shellCwd = originalCwd;
+    saveWorktree(ctx);
 
     emitSteerMessage(
       ENVIRONMENT_UPDATE_MESSAGE,
