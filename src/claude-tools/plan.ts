@@ -8,6 +8,7 @@ import { captureClaudeCodeRequest } from "../claude-prompt.ts";
 import { commandCaptureInput } from "../claude-commands.ts";
 import { resolveToolPath } from "./core.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
+import { setPlanMode } from "./session-place.ts";
 import { activePrimaryCwd, emitSteerMessage, emitWithNextPrompt, getSessionState, type PlanModeState } from "./state.ts";
 
 /**
@@ -21,7 +22,6 @@ import { activePrimaryCwd, emitSteerMessage, emitWithNextPrompt, getSessionState
  */
 
 export const PLAN_MODE_MESSAGE = "claude-code-plan-mode";
-const PLAN_STATUS = "claude-code-plan";
 const PLAN_MODE_START = "Plan mode is active.";
 /** Lines of a plan a dialog shows; the editor shows all of it. */
 const PLAN_PREVIEW_LINES = 40;
@@ -114,13 +114,9 @@ function returningToPlan(text: string, named: string, file: string): string {
   );
 }
 
-function setPlanStatus(ctx: Partial<ExtensionContext>, on: boolean): void {
-  ctx.ui?.setStatus?.(PLAN_STATUS, on ? "⏸ plan mode on" : undefined);
-}
-
 function leavePlanMode(ctx: Partial<ExtensionContext>, plan: PlanModeState): void {
   plan.active = false;
-  setPlanStatus(ctx, false);
+  setPlanMode(ctx, plan);
   emitSteerMessage(
     PLAN_MODE_MESSAGE,
     reminder(
@@ -142,8 +138,7 @@ export const claudeEnterPlanModeTool = defineTool({
     const state = getSessionState(ctx);
     const { text, file } = await planModeInstructions(ctx, signal);
     const before = state.planMode;
-    state.planMode = { active: true, file: before?.file ?? file };
-    setPlanStatus(ctx, true);
+    setPlanMode(ctx, { active: true, file: before?.file ?? file });
     emitSteerMessage(PLAN_MODE_MESSAGE, reminder(before ? returningToPlan(text, file, before.file) : text), ctx);
     return textResult(
       "Entered plan mode. You should now focus on exploring the codebase and designing an implementation approach.\n\n" +

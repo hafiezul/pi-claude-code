@@ -249,12 +249,12 @@ Pi's tools.
 | Group | Tools | Notes |
 | - | - | - |
 | Files | `Read`, `Edit`, `Write`, `NotebookEdit` | `Read` handles images, notebooks and PDF pages (PDFs need [poppler](https://poppler.freedesktop.org/): `brew install poppler`). `Edit`, `Write` and `NotebookEdit` require an earlier `Read` of an existing file, as in Claude Code. |
-| Shell | `Bash`, `Monitor` | `cd` persists between calls inside the project. `run_in_background` and `Monitor` (command or WebSocket) report back with `<task-notification>` messages. |
-| Search | `Glob`, `Grep` | Run on [ripgrep](https://github.com/BurntSushi/ripgrep), with a slower fallback for `Glob`. |
+| Shell | `Bash`, `Monitor` | `cd` persists between calls inside the project. `run_in_background` and `Monitor` (command or WebSocket) report back with `<task-notification>` messages. A `Monitor` event is cut at 3,000 characters and a line at 500, as in Claude Code; the output file has all of it. |
+| Search | `Glob`, `Grep` | Run on [ripgrep](https://github.com/BurntSushi/ripgrep), with a slower fallback for `Glob`. A folder that can't be read is named after the matches found elsewhere. |
 | Web | `WebFetch`, `WebSearch` | No other extension needed. `WebSearch` uses Anthropic's server-side web search tool through Claude Code, on the subscription the session already uses. `WebFetch` sends an honest `pi-claude-code/0.1 (compatible; Pi coding agent)` User-Agent and summarizes pages with a model from the session's own provider. |
 | Tasks | `TaskStop` | Stops background shells, monitors, agents and workflows. |
 | Scheduling | `CronCreate`, `CronList`, `CronDelete`, `ScheduleWakeup` | A resumed session gets its jobs back. One you ask to keep is taken over by the project's next Pi session (saved in Pi's agent folder, not in Claude Code's file, so both don't run it). A job fires only while Pi is idle, spread out [as in Claude Code](https://code.claude.com/docs/en/scheduled-tasks#jitter), and a `/command` it holds runs if Claude may start it. |
-| Worktrees | `EnterWorktree`, `ExitWorktree` | Worktrees go in `.claude/worktrees/`. |
+| Worktrees | `EnterWorktree`, `ExitWorktree` | Worktrees go in `.claude/worktrees/`. A resumed session is back in its worktree, or says that it is gone. |
 | Plan and ask | `EnterPlanMode`, `ExitPlanMode`, `AskUserQuestion` | Only where someone can answer. The plan goes in Claude Code's own `~/.claude/plans/`; until you approve it, Pi asks you before Claude changes any other file. |
 | Agents | `Agent`, `ListAgents`, `SendMessage`, `Workflow` | See [Subagents and background work](#subagents-and-background-work). `Agent` runs a Pi subagent inside Pi's own process, with built-in `Explore`, `Plan`, `claude-code-guide`, `statusline-setup` and `web-fetch` types, `.claude/agents/*.md` frontmatter (`model`, `effort`, `tools`, `disallowedTools`, `isolation`, `background`) and `isolation: "worktree"`. |
 | Other | `Skill`, `ReportFindings`, `PushNotification` | |

@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { createWriteStream, existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -34,6 +34,7 @@ import {
   ensureSubagentSessionPath,
   ensureTaskOutputPath,
   getSessionState,
+  openLog,
   sessionKey,
   type BgTask,
   type FrozenPromptSnapshot,
@@ -788,7 +789,7 @@ async function runSubprocessSubagent(input: SubagentRunInput): Promise<SubagentR
   args.push(input.prompt);
 
   const invocation = resolvePiInvocation(args);
-  const outStream = input.outputFile ? createWriteStream(input.outputFile, { flags: "a" }) : undefined;
+  const outStream = input.outputFile ? openLog(input.outputFile, "a") : undefined;
 
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(invocation.command, invocation.args, {

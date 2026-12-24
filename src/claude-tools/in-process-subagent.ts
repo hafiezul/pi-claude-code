@@ -1,4 +1,3 @@
-import { createWriteStream } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
@@ -26,6 +25,7 @@ import {
   announceBackgroundEvent,
   clearSubagentConfig,
   disposeSessionState,
+  openLog,
   registerSubagentConfig,
   type FrozenPromptSnapshot,
   type SubagentStructuredOutputState,
@@ -324,7 +324,7 @@ export async function runInProcessSubagent(
     ...(customTools.length ? { customTools } : {}),
   });
 
-  const outStream = input.outputFile ? createWriteStream(input.outputFile, { flags: "a" }) : undefined;
+  const outStream = input.outputFile ? openLog(input.outputFile, "a") : undefined;
 
   const stop = () => {
     if (stopped || finished) return;
