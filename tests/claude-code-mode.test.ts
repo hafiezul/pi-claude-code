@@ -22,6 +22,8 @@ import {
   CLAUDE_CODE_TOOL_NAMES,
   CLAUDE_CODE_DEFERRED_TOOL_NAMES,
   CLAUDE_CODE_DIRECT_EXTRA_TOOLS,
+  CLAUDE_CODE_LEAN_DEFERRED_TOOL_NAMES,
+  LEAN_DEFERRED_SECTION,
   CLAUDE_CODE_INTERACTIVE_TOOL_NAMES,
   CLAUDE_CODE_TOOL_DESCRIPTIONS,
   hasCapturedDefinition,
@@ -179,7 +181,7 @@ for await (const line of input) {
         { role: "user", content: [{ type: "text", text: "read it" }], timestamp: 0 },
       ],
     } as never,
-    { env: { PI_CLAUDE_CODE_COMMAND: executable }, timeoutMs: 5_000, cacheRetention: "none" } as never,
+    { env: { PI_CLAUDE_CODE_COMMAND: executable, PI_CLAUDE_CODE_TOOLS: "full" }, timeoutMs: 5_000, cacheRetention: "none" } as never,
   );
   const message = await stream.result();
   assert.equal(message.stopReason, "toolUse", message.errorMessage);
@@ -190,7 +192,7 @@ for await (const line of input) {
 
   const launch = JSON.parse(await readFile(record, "utf8"));
   assert.equal(launch.tools, "Read,Bash");
-  // Default: Claude Code's own system prompt stays, with Pi's after it.
+  // The full setup: Claude Code's own system prompt stays, with Pi's after it.
   assert.equal(launch.promptFlag, "--append-system-prompt-file");
   // This request keeps Claude Code's tool list, so a server has to declare Pi's tools in it.
   assert.deepEqual(launch.manifest, ["todo"]);
@@ -198,12 +200,12 @@ for await (const line of input) {
   assert.equal("tools" in JSON.parse(launch.settings.env.CLAUDE_CODE_EXTRA_BODY), false);
   assert.ok(launch.settings.hooks.PreToolUse.length);
 
-  // Opt-in: Pi's prompt replaces Claude Code's.
+  // The default: Pi's prompt replaces Claude Code's.
   const replaced = streamClaudeCode(
     model,
     { messages: [{ role: "system", content: "system", timestamp: 0 }, { role: "user", content: "hi", timestamp: 0 }] } as never,
     {
-      env: { PI_CLAUDE_CODE_COMMAND: executable, PI_CLAUDE_CODE_SYSTEM_PROMPT: "pi" },
+      env: { PI_CLAUDE_CODE_COMMAND: executable },
       timeoutMs: 5_000,
       cacheRetention: "none",
     } as never,
@@ -513,10 +515,12 @@ test("under codemode, scripts call Claude Code's tools and Pi's stay off", async
     assert.equal(fake.definitions!.get("Read").exposure, undefined);
     assert.equal(fake.definitions!.get("WebFetch").exposure, "deferred");
     assert.equal(fake.definitions!.get("WebFetch").namespace?.name, "claude_code");
-    assert.deepEqual(
-      fake.active.sort(),
-      ["Bash", "Glob", "Grep", "Read", ...CLAUDE_CODE_DIRECT_EXTRA_TOOLS, "codemode"].sort(),
-    );
+    // Codemode stays as the user set it; the lean profile leaves the rest to scripts.
+    assert.deepEqual(fake.active.sort(), ["Bash", "Read", "codemode"]);
+    for (const name of CLAUDE_CODE_LEAN_DEFERRED_TOOL_NAMES) {
+      assert.equal(fake.definitions!.get(name).exposure, "deferred", name);
+      assert.match(fake.definitions!.get(name).namespace.description, new RegExp("\\b" + name + "\\b", "u"));
+    }
   }
   // Scripts get Pi's structured bash result from Bash.
   assert.ok(fake.definitions!.get("Bash").outputSchema);
@@ -703,8 +707,53 @@ test("PI_CLAUDE_CODE_TOOLS=core exposes only Core 6 + Skill and hides overlappin
   assert.equal(registered.get("WebSearch")?.exposure, "hidden");
 });
 
-test("replacesSystemPrompt defaults to Pi's prompt when PI_CLAUDE_CODE_TOOLS=0 unless explicitly overridden", () => {
-  assert.equal(replacesSystemPrompt({}), false);
+test("the lean default sends four tools and tool_search, and keeps what tool_search loaded", async (t) => {
+  const previous = process.env.PI_CLAUDE_CODE_TOOLS;
+  t.after(() => (previous === undefined ? delete process.env.PI_CLAUDE_CODE_TOOLS : (process.env.PI_CLAUDE_CODE_TOOLS = previous)));
+  const ctx = { model: { provider: "claude-code", id: "claude-opus-5-6" }, cwd: "/nonexistent-claude-md-test", hasUI: true, ui: { notify() {} } };
+  const start = async (setting: string | undefined) => {
+    if (setting === undefined) delete process.env.PI_CLAUDE_CODE_TOOLS;
+    else process.env.PI_CLAUDE_CODE_TOOLS = setting;
+    const fake = fakePi();
+    fake.pi.getAllTools = () => [{ name: "tool_search" }, ...fake.definitions!.values()];
+    claudeCodeExtension(fake.pi);
+    fake.active = ["read", "bash", "edit", "write"];
+    await emit(fake, "session_start", {}, ctx);
+    const prompt = async () => {
+      const options = { skills: [], sections: {} as Record<string, string>, contextFiles: [] };
+      await emit(fake, "before_agent_start", { systemPromptOptions: options }, ctx);
+      return options.sections;
+    };
+    return { fake, prompt };
+  };
+
+  const { fake, prompt } = await start(undefined);
+  assert.deepEqual([...fake.active].sort(), ["Bash", "Edit", "Read", "Write", "tool_search"]);
+  const before = await prompt();
+  assert.equal(before.claude_deferred_tools, LEAN_DEFERRED_SECTION);
+  assert.doesNotMatch(before.claude_output_size!, /Grep/u, "names no tool that isn't there");
+  // What this extension adds to the prompt. bench/start-size.ts checks the whole request.
+  assert.ok(before.claude_deferred_tools!.length + before.claude_output_size!.length < 2_100);
+
+  // tool_search loads by adding to the active tools. The next turn keeps them, and the prompt.
+  fake.active = [...fake.active, "Grep", "Skill"];
+  assert.deepEqual(await prompt(), before, "the cached prompt stays the same");
+  assert.ok(fake.active.includes("Grep") && fake.active.includes("Skill"));
+  // Leaving the provider hides all of them again.
+  await emit(fake, "model_select", {}, { ...ctx, model: { provider: "anthropic", id: "x" } });
+  assert.deepEqual([...fake.active].sort(), ["bash", "edit", "read", "write"]);
+
+  // One switch brings the earlier setup back.
+  const full = await start("full");
+  assert.deepEqual([...full.fake.active].sort(), ["Bash", "Edit", "Glob", "Grep", "Read", "Skill", "Write", "tool_search"]);
+  assert.equal((await full.prompt()).claude_deferred_tools, undefined);
+});
+
+test("replacesSystemPrompt keeps Claude Code's prompt only in the full and core setups unless explicitly overridden", () => {
+  assert.equal(replacesSystemPrompt({}), true);
+  assert.equal(replacesSystemPrompt({ PI_CLAUDE_CODE_TOOLS: "1" }), true);
+  assert.equal(replacesSystemPrompt({ PI_CLAUDE_CODE_TOOLS: "full" }), false);
+  assert.equal(replacesSystemPrompt({ PI_CLAUDE_CODE_SYSTEM_PROMPT: "claude" }), false);
   assert.equal(replacesSystemPrompt({ PI_CLAUDE_CODE_TOOLS: "core" }), false);
   assert.equal(replacesSystemPrompt({ PI_CLAUDE_CODE_TOOLS: "0" }), true);
   assert.equal(replacesSystemPrompt({ PI_CLAUDE_CODE_TOOLS: "off" }), true);

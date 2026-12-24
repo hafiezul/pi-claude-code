@@ -1,10 +1,12 @@
 import { createBashToolDefinition, defineTool, type ExtensionAPI, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
+  CLAUDE_CODE_LEAN_NAMESPACE,
   CLAUDE_CODE_NAMESPACE,
   CLAUDE_CODE_TOOL_DESCRIPTIONS,
   CLAUDE_CODE_TOOL_NAMES,
   CLAUDE_CODE_TOOL_REGISTRY,
+  isDeferredTool,
   isKnownClaudeCodeToolName,
   rememberClaudeCodeDescription,
   type ClaudeCodeToolName,
@@ -104,13 +106,15 @@ function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean 
 export class ClaudeCodeToolRegistrar {
   private deferredMode: DeferredExposureMode = "hidden";
   private directOverrides = new Set<string>();
+  private readonly lean: boolean;
   private interactive = false;
   private workflows = false;
   private captured = new Map<ClaudeCodeToolName, CapturedToolOverride>();
   /** Last registered exposure+namespace+captured signature per tool to skip no-op registerTool() rebuilds. */
   private registered = new Map<ClaudeCodeToolName, { exposure: string | undefined; hasNamespace: boolean; captured: CapturedToolOverride | undefined }>();
 
-  constructor(private readonly pi: ExtensionAPI, options: { bindGlobal?: boolean } = {}) {
+  constructor(private readonly pi: ExtensionAPI, options: { bindGlobal?: boolean; lean?: boolean } = {}) {
+    this.lean = options.lean === true;
     if (options.bindGlobal !== false) bindToolRuntime(pi);
   }
 
@@ -120,9 +124,10 @@ export class ClaudeCodeToolRegistrar {
     const captured = this.captured.get(name);
     const forcedDirect = this.directOverrides.has(name);
     const hidden = (spec.interactive && !this.interactive) || (name === "Workflow" && !this.workflows);
-    const deferred = spec.deferred && !forcedDirect && this.deferredMode !== "direct" ? this.deferredMode : undefined;
+    const canDefer = isDeferredTool(name, this.lean);
+    const deferred = canDefer && !forcedDirect && this.deferredMode !== "direct" ? this.deferredMode : undefined;
     const exposure = hidden ? "hidden" : deferred;
-    const hasNamespace = Boolean(spec.deferred && !forcedDirect);
+    const hasNamespace = canDefer && !forcedDirect;
     const prev = this.registered.get(name);
     if (prev && prev.exposure === exposure && prev.hasNamespace === hasNamespace && prev.captured === captured) {
       return;
@@ -134,7 +139,7 @@ export class ClaudeCodeToolRegistrar {
         ? { description: captured.description, parameters: Type.Unsafe(sanitizeCapturedSchema(captured.input_schema)) }
         : {}),
       exposure,
-      ...(hasNamespace ? { namespace: CLAUDE_CODE_NAMESPACE } : {}),
+      ...(hasNamespace ? { namespace: this.lean ? CLAUDE_CODE_LEAN_NAMESPACE : CLAUDE_CODE_NAMESPACE } : {}),
     });
   }
 
@@ -142,10 +147,8 @@ export class ClaudeCodeToolRegistrar {
     for (const tool of CLAUDE_CODE_TOOLS) this.register(tool);
   }
 
-  private registerWith(property: "deferred" | "interactive"): void {
-    for (const tool of CLAUDE_CODE_TOOLS) {
-      if (CLAUDE_CODE_TOOL_REGISTRY[tool.name as ClaudeCodeToolName][property]) this.register(tool);
-    }
+  private registerWhere(matches: (name: ClaudeCodeToolName) => boolean | undefined): void {
+    for (const tool of CLAUDE_CODE_TOOLS) if (matches(tool.name as ClaudeCodeToolName)) this.register(tool);
   }
 
   setDeferredMode(mode: DeferredExposureMode, directOverrides: readonly string[] = []): void {
@@ -153,14 +156,14 @@ export class ClaudeCodeToolRegistrar {
     if (this.deferredMode === mode && sameStringSet(this.directOverrides, nextOverrides)) return;
     this.deferredMode = mode;
     this.directOverrides = nextOverrides;
-    this.registerWith("deferred");
+    this.registerWhere((name) => isDeferredTool(name, this.lean));
   }
 
   /** Offer the tools that ask the user something, or hide them where nobody can answer. */
   setInteractive(interactive: boolean): void {
     if (this.interactive === interactive) return;
     this.interactive = interactive;
-    this.registerWith("interactive");
+    this.registerWhere((name) => CLAUDE_CODE_TOOL_REGISTRY[name].interactive);
   }
 
   get offersWorkflows(): boolean {
@@ -194,7 +197,7 @@ export class ClaudeCodeToolRegistrar {
 /** Register Claude Code's tools and optionally bind the global fallback runtime. */
 export function registerClaudeCodeTools(
   pi: ExtensionAPI,
-  options: { bindGlobal?: boolean } = {},
+  options: { bindGlobal?: boolean; lean?: boolean } = {},
 ): ClaudeCodeToolRegistrar {
   const registrar = new ClaudeCodeToolRegistrar(pi, options);
   registrar.registerAll();

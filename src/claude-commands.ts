@@ -509,7 +509,13 @@ function sameSession(ctx: ExtensionCommandContext, id: string): boolean {
 
 /** Whether /code-review can be a turn of its own, which the provider answers (command-reply.ts). */
 function canRunReviewTurn(pi: ExtensionAPI, ctx: Partial<ExtensionContext>): boolean {
-  return ctx.model?.provider === PROVIDER_ID && pi.getActiveTools().includes("Skill");
+  if (ctx.model?.provider !== PROVIDER_ID) return false;
+  const active = pi.getActiveTools();
+  if (active.includes("Skill")) return true;
+  // The lean profile defers it: load it as tool_search would, which keeps the prompt cache.
+  if (!pi.getAllTools?.().some((tool) => tool.name === "Skill" && tool.exposure === "deferred")) return false;
+  pi.setActiveTools([...active, "Skill"]);
+  return pi.getActiveTools().includes("Skill");
 }
 
 /**

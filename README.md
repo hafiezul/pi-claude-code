@@ -177,6 +177,12 @@ Code talks only to a local recorder), so Pi's tool declarations carry Claude
 Code's own text and tools added mid-session keep the prompt cache. If that
 fails, the turn still runs, with Claude Code's own tool list.
 
+- **A lean start.** A session starts with four of Claude Code's tools (`Read`, `Edit`,
+  `Write`, `Bash`) and Pi's prompt. Claude loads the others with `tool_search` when it needs
+  them, which keeps the prompt cache, and searches files with `rg` or `grep` in `Bash`. The
+  first request is about 12,500 characters instead of 29,800, before your own skills and
+  instruction files. `PI_CLAUDE_CODE_TOOLS=full` brings back `Glob`, `Grep`, `Skill` with
+  Claude Code's list of built-in skills, and Claude Code's own prompt.
 - **Tools.** Claude gets the built-in tools Claude Code 2.1.357 declares,
   with Claude Code's own names, descriptions and schemas, and the same result
   wording. Pi runs every call, so approvals and history work as before.
@@ -184,8 +190,8 @@ fails, the turn still runs, with Claude Code's own tool list.
   `edit`, `write`, `bash`, `find` and `grep`; Pi's `ls` is hidden. Claude
   Code itself cannot run any of them: permission rules and a `PreToolUse` hook
   deny every call. See [Tools](#tools) for the full list.
-- **System prompt.** Claude Code's own system prompt and environment note come
-  first, followed by Pi's.
+- **System prompt.** Pi's, with Claude Code's environment note.
+  `PI_CLAUDE_CODE_SYSTEM_PROMPT=claude` puts Claude Code's own prompt in front of it.
 - **Smaller tool output.** Opus 5.6 and Sonnet 5.6 can read more than a task
   needs, and all of it is processed again with every later request. On these models
   a short note asks Claude to print only what it needs
@@ -223,8 +229,9 @@ fails, the turn still runs, with Claude Code's own tool list.
   or writes a file in a subfolder, that subfolder's `CLAUDE.md` / `.claude/`
   instructions and any matching path-scoped `rules/` (`paths:` frontmatter)
   arrive as a `<system-reminder>`, as they do in Claude Code.
-- **Skills.** Pi's skills list stays. Claude loads a skill with the `Skill`
-  tool (Pi's skills and `.claude/skills`), or reads its file with `Read`.
+- **Skills.** Pi's skills list stays, and Claude reads a skill's file with `Read`. The
+  `Skill` tool, loaded when needed, also runs Claude Code's own skills. Claude doesn't see
+  a list of those by default; typed commands such as `/code-review` work as before.
 - **`ultrathink`.** A prompt containing it runs at `xhigh` effort for that
   turn.
 - **Codemode and `tool_search`.** Codemode treats Claude Code's tools like
@@ -235,7 +242,9 @@ fails, the turn still runs, with Claude Code's own tool list.
   `ListAgents`, `ReportFindings`, `Workflow`, `Agent` and the three for plans and
   questions) are deferred into a `claude_code` namespace while codemode or
   `tool_search` is active: Claude sees their names and reads a description when it
-  needs the tool. That leaves only the Core 6 plus `Skill` direct; otherwise all 23
+  needs the tool. By default `Glob`, `Grep` and `Skill` are deferred with them. That leaves
+  four tools direct (seven with `PI_CLAUDE_CODE_TOOLS=full`); without codemode and
+  `tool_search`, as on models that can't take new tools in mid-conversation, all 23
   are active. `Workflow` joins them when
   Claude Code itself offers it: see [Workflows](#workflows). Where someone can answer
   (Pi's terminal, and hosts that show Pi's dialogs) `EnterPlanMode`,
@@ -263,7 +272,7 @@ Differences from Claude Code:
 
 - `Agent` with `isolation: "remote"` needs Anthropic's cloud and fails with an
   error.
-- On macOS and Linux, Claude Code leaves `Glob` and `Grep` out; Claude always has them here.
+- On macOS and Linux, Claude Code leaves `Glob` and `Grep` out; here Claude can load them.
 - The task list tools (`TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`), which Claude Code
   gives only older models by default, aren't available here.
 - `ListAgents` and `SendMessage` reach this session's subagents and your other Pi
@@ -420,7 +429,7 @@ Claude Code mode:
 
 | Variable | Effect |
 | - | - |
-| `PI_CLAUDE_CODE_TOOLS` | `1` (default, all 27 usable tools), `core` (Core 6 + `Skill` only; keeps rules and slash commands while hiding overlapping agent/web/worktree/cron tools), or `0` (off; also defaults system prompt to Pi's unless overridden). |
+| `PI_CLAUDE_CODE_TOOLS` | `lean` (default: `Read`, `Edit`, `Write` and `Bash`, the rest loaded when needed, and Pi's prompt), `full` (also `Glob`, `Grep`, `Skill` and Claude Code's own prompt from the start), `core` (Core 6 + `Skill` only; keeps rules and slash commands while hiding overlapping agent/web/worktree/cron tools), or `0` (off; also defaults system prompt to Pi's unless overridden). |
 | `PI_CLAUDE_CODE_CLAUDE_MD=0` | Skip the extra instruction files and path-scoped rules. |
 | `PI_CLAUDE_CODE_GIT_STATUS=0` | Skip the one-time session-start `# gitStatus` snapshot. |
 | `PI_CLAUDE_CODE_LEAN_OUTPUT=0` | Leave out the note that asks Claude 5.6 to keep tool output small. |
@@ -428,7 +437,7 @@ Claude Code mode:
 | `PI_CLAUDE_CODE_CACHED_COMPACTION=0` | Let Pi write every compaction summary from its own copy of the conversation, not from the cached one. |
 | `PI_CLAUDE_CODE_FAST_MODE=1` | Start sessions with `/fast` enabled. |
 | `PI_CLAUDE_CODE_OUTPUT_STYLE` | Start sessions with this output style, whatever Claude Code's settings files say (e.g. `Concise`). |
-| `PI_CLAUDE_CODE_SYSTEM_PROMPT` | `claude` (default while Claude Code mode is on) or `pi` (default when `PI_CLAUDE_CODE_TOOLS=0`). |
+| `PI_CLAUDE_CODE_SYSTEM_PROMPT` | `pi` (default) or `claude` (Claude Code's own prompt, then Pi's; default with `PI_CLAUDE_CODE_TOOLS=full` or `core`). |
 | `PI_CLAUDE_CODE_DEFER_TOOLS=0` | Keep all 27 usable tools active even with codemode or `tool_search`. |
 | `PI_CLAUDE_CODE_DEBUG=1` | Log sessions from the start, as `/debug` does from when you run it (`claude-code-debug/` in Pi's agent folder). |
 | `PI_CLAUDE_CODE_PROMPT_CACHE=0` | Disable the on-disk cache of Claude Code's tool definitions (`~/.cache/pi-claude-code/prompts`). |
