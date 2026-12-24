@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { Value } from "typebox/value";
+import { PNG } from "./images.ts";
+import { CLAUDE_CODE_TOOLS } from "../src/claude-tools/tools.ts";
 import claudeCodeExtension from "../src/index.ts";
 import {
   CLAUDE_CODE_TOOL_DESCRIPTIONS,
@@ -269,6 +272,35 @@ test("Read enforces 256KB cap, allow_large, empty/offset reminders, binary detec
   assert.deepEqual(parsePdfPageRange("1-5"), { first: 1, last: 5 });
   assert.throws(() => parsePdfPageRange("1-25"), /maximum of 20 pages/u);
   assert.throws(() => parsePdfPageRange("bad"), /Invalid pages/u);
+});
+
+test("Read gives codemode scripts the images, not only the text about them", async (t) => {
+  const root = await tempDir(t);
+  const ctx = makeCtx(root, "read-output");
+  t.after(() => disposeSessionState(ctx));
+  const output = async (name: string, data: string | Buffer) => {
+    await writeFile(join(root, name), data);
+    const result = await claudeReadTool.execute(name, { file_path: join(root, name) }, undefined, undefined, ctx);
+    assert.ok(Value.Check(claudeReadTool.outputSchema!, result.structuredContent), name);
+    return { result, value: result.structuredContent as any };
+  };
+
+  const shot = await output("shot.png", Buffer.from(PNG, "base64"));
+  assert.equal(shot.value.type, "image");
+  assert.equal(shot.value.mimeType, "image/png");
+  assert.equal(shot.value.data, (shot.result.content.find((block) => block.type === "image") as { data: string }).data);
+  assert.match(shot.value.note, /Read image file/u);
+
+  const text = await output("a.txt", "hello\n");
+  assert.equal(text.value, textOf(text.result));
+
+  const cell = { id: "c1", cell_type: "code", source: "plot()", outputs: [{ output_type: "display_data", data: { "image/png": PNG } }] };
+  const notebook = await output("nb.ipynb", JSON.stringify({ cells: [cell, { id: "c2", cell_type: "code", source: "2" }] }));
+  assert.deepEqual(notebook.value.map((block: { type: string }) => block.type), ["text", "image", "text"]);
+  assert.equal(notebook.value[1].data, PNG);
+
+  // Pi reads the schema from the lazy definition, before core.ts is loaded.
+  assert.equal(CLAUDE_CODE_TOOLS.find((tool) => tool.name === "Read")!.outputSchema, claudeReadTool.outputSchema);
 });
 
 test("Edit and Write enforce prior Read, report modified-on-disk, and match Claude Code wording", async (t) => {

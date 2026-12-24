@@ -524,6 +524,7 @@ test("under codemode, scripts call Claude Code's tools and Pi's stay off", async
   }
   // Scripts get Pi's structured bash result from Bash.
   assert.ok(fake.definitions!.get("Bash").outputSchema);
+  assert.ok(fake.definitions!.get("Read").outputSchema);
 
   // Skills name no tool when Read is reachable only from scripts.
   fake.settings = { codemode: { mode: "only" } };

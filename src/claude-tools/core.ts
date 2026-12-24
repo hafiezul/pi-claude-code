@@ -15,10 +15,11 @@ import {
   type BashOperations,
   type ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
+import { Type, type Static } from "typebox";
 import { killProcessTree } from "../claude-cli.ts";
 import { PROVIDER_ID, resolvedModelId } from "../model-catalog.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
+import { readOutputSchema, withReadOutput } from "./read-output.ts";
 import {
   activePrimaryCwd,
   activeShellCwd,
@@ -341,79 +342,89 @@ const bashParameters = Type.Object(
 
 // ---------------------------------------------------------------- Read
 
+async function readFileForClaude(
+  toolCallId: string,
+  params: Static<typeof readParameters>,
+  signal: AbortSignal | undefined,
+  ctx: ExtensionToolContext,
+): Promise<AgentToolResult<unknown>> {
+  const cwd = activePrimaryCwd(ctx);
+  const path = resolveToolPath(cwd, params.file_path);
+  const info = await stat(path).catch(() => undefined);
+  if (!info) {
+    throw new Error(`File does not exist. Note: your current working directory is ${cwd}.`);
+  }
+  if (info.isDirectory()) {
+    throw new Error(`EISDIR: illegal operation on a directory, read '${path}'`);
+  }
+  const extension = extname(path).toLowerCase();
+  if (extension === ".pdf" || params.pages !== undefined) {
+    const result = await readPdfFile(path, info.size, params.pages, signal);
+    await recordFileState(ctx, path, params.pages !== undefined ? { seen: [] } : {});
+    return result;
+  }
+  if (IMAGE_EXTENSIONS.has(extension)) {
+    const result = await createReadToolDefinition(cwd).execute(toolCallId, { path }, signal, undefined, ctx);
+    await recordFileState(ctx, path);
+    return result;
+  }
+  const buffer = await readFile(path);
+  if (looksBinary(buffer)) {
+    throw new Error(
+      `<tool_use_error>This tool cannot read binary files. The file appears to be a binary ${extension || "unknown"} file. ` +
+        "Use a skill for this file type if one is available, or a shell command or script that can read the format.</tool_use_error>",
+    );
+  }
+  if (extension === ".ipynb") {
+    try {
+      const blocks = formatNotebookCells(buffer.toString("utf8"));
+      await recordFileState(ctx, path);
+      return { content: blocks, details: undefined };
+    } catch {
+      // Fall through to plain text if the .ipynb isn't valid JSON.
+    }
+  }
+  if (buffer.length === 0) {
+    await recordFileState(ctx, path);
+    return textResult("<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>");
+  }
+  if (
+    params.offset === undefined &&
+    params.limit === undefined &&
+    !params.allow_large &&
+    buffer.length > READ_MAX_FILE_BYTES
+  ) {
+    throw new Error(
+      `File content (${formatByteSize(buffer.length)}) exceeds maximum allowed size (256KB). ` +
+        "Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file. " +
+        "To read it anyway, up to what still fits in your context, call Read again with allow_large: true — " +
+        "only if you genuinely need all of it or the user asked for the whole file.",
+    );
+  }
+  const text = buffer.toString("utf8");
+  const totalLines = text.split("\n").length;
+  if (params.offset !== undefined && Math.floor(params.offset) > totalLines) {
+    await recordFileState(ctx, path, { seen: [] });
+    return textResult(
+      `<system-reminder>Warning: the file exists but is shorter than the provided offset (${params.offset}). The file has ${totalLines} lines.</system-reminder>`,
+    );
+  }
+  const range = { ...(params.offset === undefined ? {} : { offset: params.offset }), ...(params.limit === undefined ? {} : { limit: params.limit }) };
+  const numbered = params.allow_large ? numberLines(text, range) : readWithinLimit(text, path, range);
+  const whole = numbered.firstLine === 1 && numbered.lastLine === numbered.totalLines;
+  await recordFileState(ctx, path, whole ? {} : { seen: [...((await stillKnown(ctx, path))?.seen ?? []), [numbered.firstLine, numbered.lastLine]] });
+  return textResult(numbered.text);
+}
+
 export const claudeReadTool = defineTool({
   name: "Read",
   label: "Read",
   description: CLAUDE_CODE_TOOL_DESCRIPTIONS.Read,
   parameters: readParameters,
+  outputSchema: readOutputSchema,
   defaultActive: false,
-  async execute(toolCallId, params, signal, onUpdate, ctx) {
-    const cwd = activePrimaryCwd(ctx);
-    const path = resolveToolPath(cwd, params.file_path);
-    const info = await stat(path).catch(() => undefined);
-    if (!info) {
-      throw new Error(`File does not exist. Note: your current working directory is ${cwd}.`);
-    }
-    if (info.isDirectory()) {
-      throw new Error(`EISDIR: illegal operation on a directory, read '${path}'`);
-    }
-    const extension = extname(path).toLowerCase();
-    if (extension === ".pdf" || params.pages !== undefined) {
-      const result = await readPdfFile(path, info.size, params.pages, signal);
-      await recordFileState(ctx, path, params.pages !== undefined ? { seen: [] } : {});
-      return result;
-    }
-    if (IMAGE_EXTENSIONS.has(extension)) {
-      const result = await createReadToolDefinition(cwd).execute(toolCallId, { path }, signal, onUpdate as never, ctx);
-      await recordFileState(ctx, path);
-      return result;
-    }
-    const buffer = await readFile(path);
-    if (looksBinary(buffer)) {
-      throw new Error(
-        `<tool_use_error>This tool cannot read binary files. The file appears to be a binary ${extension || "unknown"} file. ` +
-          "Use a skill for this file type if one is available, or a shell command or script that can read the format.</tool_use_error>",
-      );
-    }
-    if (extension === ".ipynb") {
-      try {
-        const blocks = formatNotebookCells(buffer.toString("utf8"));
-        await recordFileState(ctx, path);
-        return { content: blocks, details: undefined };
-      } catch {
-        // Fall through to plain text if the .ipynb isn't valid JSON.
-      }
-    }
-    if (buffer.length === 0) {
-      await recordFileState(ctx, path);
-      return textResult("<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>");
-    }
-    if (
-      params.offset === undefined &&
-      params.limit === undefined &&
-      !params.allow_large &&
-      buffer.length > READ_MAX_FILE_BYTES
-    ) {
-      throw new Error(
-        `File content (${formatByteSize(buffer.length)}) exceeds maximum allowed size (256KB). ` +
-          "Use offset and limit parameters to read specific portions of the file, or search for specific content instead of reading the whole file. " +
-          "To read it anyway, up to what still fits in your context, call Read again with allow_large: true — " +
-          "only if you genuinely need all of it or the user asked for the whole file.",
-      );
-    }
-    const text = buffer.toString("utf8");
-    const totalLines = text.split("\n").length;
-    if (params.offset !== undefined && Math.floor(params.offset) > totalLines) {
-      await recordFileState(ctx, path, { seen: [] });
-      return textResult(
-        `<system-reminder>Warning: the file exists but is shorter than the provided offset (${params.offset}). The file has ${totalLines} lines.</system-reminder>`,
-      );
-    }
-    const range = { ...(params.offset === undefined ? {} : { offset: params.offset }), ...(params.limit === undefined ? {} : { limit: params.limit }) };
-    const numbered = params.allow_large ? numberLines(text, range) : readWithinLimit(text, path, range);
-    const whole = numbered.firstLine === 1 && numbered.lastLine === numbered.totalLines;
-    await recordFileState(ctx, path, whole ? {} : { seen: [...((await stillKnown(ctx, path))?.seen ?? []), [numbered.firstLine, numbered.lastLine]] });
-    return textResult(numbered.text);
+  async execute(toolCallId, params, signal, _onUpdate, ctx) {
+    return withReadOutput(await readFileForClaude(toolCallId, params, signal, ctx));
   },
 });
 
