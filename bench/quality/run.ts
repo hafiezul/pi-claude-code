@@ -6,6 +6,7 @@
  *   npx tsx bench/quality/run.ts validate [task...]    every check must fail at the start and pass on a good solution
  *   npx tsx bench/quality/run.ts capture               the first request of each setup, from a local server
  *   npx tsx bench/quality/run.ts run plan.json         run the plan until it is done or BUDGET is spent
+ *   npx tsx bench/quality/run.ts grade                 check the recorded runs again
  *
  * A plan is a list of pairs: [{ "task": "soak", "repeat": 1, "arms": ["lean", "full"] }]. The
  * arms of a pair run one after the other, LANES pairs at a time. Results go to
@@ -123,22 +124,16 @@ const lines = (text: string): Json[] =>
 const jsonlFiles = (folder: string): string[] =>
   existsSync(folder) ? readdirSync(folder, { recursive: true, encoding: "utf8" }).filter((path) => path.endsWith(".jsonl")).map((path) => join(folder, path)) : [];
 
-/** Count tool calls, with those that codemode scripts make: `tools.Name(` in their text. */
-function countTools(messages: Json[]): Record<string, number> {
+/** Tools that ran, also from codemode scripts: Pi reports each call as an event of its own. */
+function countTools(events: Json[]): Record<string, number> {
   const counts: Record<string, number> = {};
-  const add = (name: string) => (counts[name] = (counts[name] ?? 0) + 1);
-  for (const message of messages) {
-    for (const block of Array.isArray(message.content) ? message.content : []) {
-      if (block.type !== "toolCall") continue;
-      add(block.name);
-      if (block.name === "codemode") for (const [, name] of String(block.arguments?.code ?? "").matchAll(/\btools\.(\w+)\(/gu)) add(name!.replace(/^claude_code__/u, ""));
-    }
-  }
+  for (const { type, toolName } of events) if (type === "tool_execution_start") counts[toolName] = (counts[toolName] ?? 0) + 1;
   return counts;
 }
 
 function measure(folder: string, stdout: string) {
-  const messages = lines(stdout).filter((event) => event.type === "message_end").map((event) => event.message);
+  const events = lines(stdout);
+  const messages = events.filter((event) => event.type === "message_end").map((event) => event.message);
   const nested = jsonlFiles(join(folder, "agent")).map((path) => lines(readFileSync(path, "utf8")));
   const extra = nested.flatMap((entries) => entries.filter((entry) => entry.type === "message").map((entry) => entry.message));
   const own = messages.filter((message) => message.role === "assistant");
@@ -155,10 +150,14 @@ function measure(folder: string, stdout: string) {
     tokens.output += usage.output ?? 0;
   }
   const cost = Object.entries(PRICE).reduce((sum, [kind, price]) => sum + (tokens[kind as keyof typeof tokens] * price) / 1e6, 0);
+  // Subagents run in Pi's process and report only their sum. At most, all of their input was written to the cache.
+  const reports = events.filter((event) => event.type === "tool_execution_end" && event.toolName === "Agent").map((event) => event.result?.details ?? {});
+  const subagentTokens = reports.reduce((sum, { tokens: count = 0 }) => sum + count, 0);
+  const subagentCostAtMost = reports.reduce((sum, { tokens: count = 0, outputTokens = 0 }) => sum + ((count - outputTokens) * PRICE.cacheWrite1h + outputTokens * PRICE.output) / 1e6, 0);
   const limits = all.flatMap((message) => (message.diagnostics ?? []).filter((entry: Json) => entry.type === "claude-code.rate-limit").map((entry: Json) => entry.details));
   const answer = own.map((message) => message.content.filter((block: Json) => block.type === "text").map((block: Json) => block.text).join("\n")).filter(Boolean).at(-1) ?? "";
   const errors = all.filter((message) => message.stopReason === "error" || message.stopReason === "aborted").map((message) => String(message.errorMessage));
-  return { tokens, cost, turns: own.length, subagentTurns: all.length - own.length, warming: warming.length, models: [...new Set(all.map((message) => message.model))], limits, answer, errors, tools: countTools([...own, ...extra]) };
+  return { tokens, cost, turns: own.length, subagentTurns: all.length - own.length, warming: warming.length, models: [...new Set(all.map((message) => message.model))], limits, answer, errors, tools: countTools(events), subagentTokens, subagentCostAtMost };
 }
 
 const STARTUP_BUG = "reading 'isAbsolute'";
@@ -201,7 +200,7 @@ async function runPlan(plan: Array<{ task: string; repeat: number; arms: string[
         const { task, repeat } = pair;
         const before = results();
         if (before.some((entry) => entry.task === task && entry.arm === arm && entry.repeat === repeat && entry.phase === (process.env.PHASE ?? "main") && !entry.failedStart)) continue;
-        const spent = before.reduce((sum, entry) => sum + entry.cost, 0);
+        const spent = before.reduce((sum, entry) => sum + entry.cost + (entry.subagentCostAtMost ?? 0), 0);
         // The runs in progress will add to it.
         if (spent + running * 0.7 >= BUDGET) stopped ??= `budget ($${spent.toFixed(2)} spent)`;
         if (stopped) return;
@@ -215,6 +214,19 @@ async function runPlan(plan: Array<{ task: string; repeat: number; arms: string[
   await Promise.all(Array.from({ length: LANES }, lane));
   const all = results();
   console.log(`${stopped ? `STOPPED: ${stopped}` : "done"}; $${all.reduce((sum, entry) => sum + entry.cost, 0).toFixed(2)} spent in all`);
+}
+
+/** Measure and check every recorded run again from its folder, after a check was corrected. */
+function grade(): void {
+  const graded = results().map((entry) => {
+    const task = TASKS.find(({ id }) => id === entry.task);
+    if (!task || entry.failedStart || entry.phase === "lost") return entry;
+    const { limits: _limits, ...numbers } = measure(entry.folder, readFileSync(join(entry.folder, "stdout.jsonl"), "utf8"));
+    const outcome = task.check(join(entry.folder, "project"), numbers);
+    if (outcome.pass !== entry.pass) console.log(entry.task, entry.arm, entry.repeat, entry.pass, "->", outcome.pass, outcome.detail.slice(0, 200));
+    return { ...entry, ...numbers, ...outcome };
+  });
+  writeFileSync(RESULTS, graded.map((entry) => JSON.stringify(entry) + "\n").join(""));
 }
 
 function validate(ids: string[]): void {
@@ -279,6 +291,7 @@ export { sandboxProfile };
 const [command, ...rest] = process.argv.slice(2);
 if (command === "prepare") prepare(JSON.parse(readFileSync(resolve(rest[0]!), "utf8")));
 else if (command === "validate") validate(rest);
+else if (command === "grade") grade();
 else if (command === "capture") await capture();
 else if (command === "run") await runPlan(JSON.parse(readFileSync(resolve(rest[0]!), "utf8")));
-else throw new Error("Commands: prepare, validate, capture, run");
+else throw new Error("Commands: prepare, validate, capture, run, grade");

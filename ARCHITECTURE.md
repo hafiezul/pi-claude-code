@@ -295,20 +295,21 @@ stray call to one of these tools there is blocked.
 
 A session starts with `Read`, `Edit`, `Write`, `Bash` and `tool_search`, and with Pi's prompt
 instead of Claude Code's. First request, without the user's own skills and instruction files,
-in characters (`bench/start-size.ts`, Claude Code 2.1.358, Opus 5.6):
+in characters (`bench/start-size.ts`, Pi 1.11.0, Claude Code 2.1.358, Opus 5.6):
 
 | Part | `full` | `lean` | Codemode `only`, before | Codemode `only`, `lean` |
 | - | - | - | - | - |
-| Tool definitions | 13,866 | 8,098 | 10,290 | 8,986 |
-| System prompt | 8,388 | 3,436 | 8,333 | 2,852 |
+| Tool definitions | 13,866 | 8,098 | 1,596 | 1,596 |
+| System prompt | 8,428 | 3,476 | 21,529 | 10,857 |
 | Messages (environment, Claude Code's skills list) | 7,553 | 993 | 993 | 993 |
-| Total | 29,807 | 12,527 | 19,616 | 12,831 |
+| Total | 29,847 | 12,567 | 24,118 | 13,446 |
 
 At about 2.9 characters per token that is some 6,000 tokens per request. The money is less,
 since they are written to the cache once and then read at a fortieth of that price: $0.05 for the
 first request and $0.001 for each later one at Opus 5.6's prices, so 7% to 12% of runs that cost
-$0.46 to $0.85 and 3% of one that cost $2.11. Those shares are calculated, not measured. Whether
-Opus 5.6 solves as much with it wasn't measured either.
+$0.46 to $0.85 and 3% of one that cost $2.11. Those shares are calculated. In 22 pairs
+of real runs on ten coding tasks, lean cost 8% less in total (-18% to +1%) and both setups passed all of them; see
+[bench/quality](bench/quality/README.md) for what that can't show.
 
 - **Why these four.** `Glob` and `Grep` were 29% of the tool text, and Claude Code itself doesn't
   send them by default. With `Skill` declared, Claude Code adds a list of its built-in skills
@@ -932,7 +933,7 @@ and for code-review the level and flags, so nothing is bundled:
 
 ## Benchmarks
 
-`bench/` measures what the extension costs. No script sends anything to
+`bench/` measures what the extension costs. No script but `quality/run.ts` sends anything to
 Anthropic, and none is part of the published package.
 
 - `npx tsx bench/e2e.ts` runs an agent loop with the real, logged-in `claude`
@@ -944,6 +945,8 @@ Anthropic, and none is part of the published package.
 - `npx tsx bench/start-size.ts [setup...]` measures a new session's first request by part, for
   the default, `full` and codemode setups, and what the cache reads after a tool is loaded
   (`LOAD=Skill`). It fails when the default starts with more than 13,000 characters.
+- `npx tsx bench/quality/run.ts` compares two setups on real coding tasks with hidden checks.
+  Its `run` command is the exception here: it sends real requests and uses your plan.
 - `npx tsx bench/cpu.ts` measures CPU time in Pi's process and the replay data
   stored per turn, with a fake `claude`.
 - `npx tsx bench/cache.ts` plays a working day (new worktrees, breaks of 2 to 112

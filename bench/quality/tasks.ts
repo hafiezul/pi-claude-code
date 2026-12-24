@@ -81,6 +81,8 @@ interface Upstream {
   /** Go packages and extra arguments whose tests must pass with the hidden tests added. */
   commands: string[][];
   prompt: string;
+  /** Lines of the hidden tests to leave out: they ask for something that the prompt doesn't say. */
+  unfair?: { file: string; lines: RegExp };
   /** Give the agent the new tests, as failing tests to fix. */
   visible?: boolean;
 }
@@ -92,7 +94,9 @@ export const UPSTREAM: Upstream[] = [
     what: "parser and printer bug, several files",
     repo: "https://github.com/evanw/esbuild",
     tests: ["internal/js_parser/js_parser_test.go", "internal/bundler_tests/bundler_ts_test.go", "internal/bundler_tests/snapshots/snapshots_ts.txt"],
-    names: ["TestNewExpression"],
+    names: ["TestTemplate", "TestPreserveOptionalChainParentheses", "TestTSExperimentalDecorators"],
+    // The exact words of an error message that the fix introduced.
+    unfair: { file: "internal/js_parser/js_parser_test.go", lines: /^.*(?:unparenthesized optional chain|expectParseError\(t, "new a\S*", err\)).*\n/gmu },
     commands: [["test", "-count=1", "./internal/js_parser/...", "./internal/js_printer/...", "./internal/bundler_tests/..."]],
     prompt: `esbuild sometimes changes what \`new\` expressions mean. Combinations of \`new\` with call arguments, member access, optional chaining, \`import()\` or nested \`new\` are parsed with the wrong grouping, or printed without the parentheses they need (or with ones in the wrong place).
 
@@ -190,6 +194,10 @@ function upstreamTask(spec: Upstream): Task {
         const root = git(copy, "rev-list", "--max-parents=0", "HEAD").trim();
         git(copy, "checkout", root, "--", ...spec.tests);
         if (!spec.visible) execFileSync("git", ["apply", "--whitespace=nowarn", patch(spec, "hidden")], { cwd: copy });
+        if (spec.unfair) {
+          const path = join(copy, spec.unfair.file);
+          writeFileSync(path, readFileSync(path, "utf8").replace(spec.unfair.lines, ""));
+        }
         const results = spec.commands.map((args) => run(copy, "go", ...args));
         const failed = [...new Set(results.flatMap(({ output }) => [...output.matchAll(/--- FAIL: (\S+)/gu)].map((match) => match[1]!)))];
         const built = !results.some(({ output }) => /\[build failed\]|\[setup failed\]/u.test(output));
