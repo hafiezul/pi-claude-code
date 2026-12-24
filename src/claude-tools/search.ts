@@ -52,7 +52,7 @@ const grepParameters = Type.Object(
   { additionalProperties: false },
 );
 
-async function runRg(args: string[], cwd: string, signal?: AbortSignal): Promise<{ stdout: string; code: number } | undefined> {
+async function runRg(args: string[], cwd: string, signal?: AbortSignal): Promise<{ stdout: string; note: string } | undefined> {
   signal?.throwIfAborted();
   return new Promise((resolvePromise, rejectPromise) => {
     // stdio: "ignore" on stdin is essential: without a path arg, ripgrep reads
@@ -97,7 +97,14 @@ async function runRg(args: string[], cwd: string, signal?: AbortSignal): Promise
       if (settled) return;
       settled = true;
       const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      if (code === 0 || code === 1) resolvePromise({ stdout, code });
+      // Code 2 also stands for a folder rg had to skip, with what it found elsewhere.
+      const problems = stderr.trim().split("\n");
+      const skipped = code === 2 && (stdout !== "" || problems.every((line) => /\(os error (?:5|13)\)$/u.test(line)));
+      if (code === 0 || code === 1) resolvePromise({ stdout, note: "" });
+      else if (skipped) {
+        const more = problems.length > 1 ? `, and ${problems.length - 1} more` : "";
+        resolvePromise({ stdout, note: `\n\n[Not everything could be searched: ${problems[0]!.replace(/^rg: /u, "")}${more}]` });
+      }
       else rejectPromise(new Error(stderr.trim() || `rg exited with code ${code ?? "unknown"}`));
     });
   });
@@ -154,7 +161,7 @@ export const claudeGlobTool = defineTool({
     }
 
     if (matches.length === 0) {
-      return { content: [{ type: "text", text: "No files found" }], details: undefined };
+      return { content: [{ type: "text", text: `No files found${rg?.note ?? ""}` }], details: undefined };
     }
 
     const sorted = await sortByMtimeOldestFirst(matches, searchDir);
@@ -164,7 +171,7 @@ export const claudeGlobTool = defineTool({
     const text = truncated
       ? `${formatted.join("\n")}\n(Results are truncated. Consider using a more specific path or pattern.)`
       : formatted.join("\n");
-    return { content: [{ type: "text", text }], details: undefined };
+    return { content: [{ type: "text", text: `${text}${rg?.note ?? ""}` }], details: undefined };
   },
 });
 
@@ -281,16 +288,16 @@ export const claudeGrepTool = defineTool({
     const byteCapNote = `[Output truncated at ${Math.round(GREP_MAX_OUTPUT_BYTES / 1_000)} KB. Narrow the search with path, glob, type, or head_limit.]`;
 
     if (mode === "files_with_matches") {
-      if (lines.length === 0) return { content: [{ type: "text", text: "No files found" }], details: undefined };
+      if (lines.length === 0) return { content: [{ type: "text", text: `No files found${rg.note}` }], details: undefined };
       const { items, paginationLabel } = paginate(lines, params.offset, params.head_limit);
       const { text: body, truncatedBytes } = capOutputLines(items);
       const header = `Found ${items.length} file${items.length === 1 ? "" : "s"}${paginationLabel ? ` ${paginationLabel}` : ""}`;
       const text = truncatedBytes ? `${header}\n${body}\n\n${byteCapNote}` : `${header}\n${body}`;
-      return { content: [{ type: "text", text }], details: undefined };
+      return { content: [{ type: "text", text: `${text}${rg.note}` }], details: undefined };
     }
 
     if (mode === "count") {
-      if (lines.length === 0) return { content: [{ type: "text", text: "No matches found" }], details: undefined };
+      if (lines.length === 0) return { content: [{ type: "text", text: `No matches found${rg.note}` }], details: undefined };
       let totalOccurrences = 0;
       for (const line of lines) {
         const lastColon = line.lastIndexOf(":");
@@ -302,10 +309,10 @@ export const claudeGrepTool = defineTool({
       const { text: body, truncatedBytes } = capOutputLines(items);
       const summary = `Found ${totalOccurrences} total occurrence${totalOccurrences === 1 ? "" : "s"} across ${totalFiles} file${totalFiles === 1 ? "" : "s"}.${paginationLabel ? ` with pagination = ${paginationLabel}` : ""}`;
       const text = truncatedBytes ? `${body}\n\n${byteCapNote}\n\n${summary}` : `${body}\n\n${summary}`;
-      return { content: [{ type: "text", text }], details: undefined };
+      return { content: [{ type: "text", text: `${text}${rg.note}` }], details: undefined };
     }
 
-    if (lines.length === 0) return { content: [{ type: "text", text: "No matches found" }], details: undefined };
+    if (lines.length === 0) return { content: [{ type: "text", text: `No matches found${rg.note}` }], details: undefined };
     const { items, paginationLabel } = paginate(lines, params.offset, params.head_limit);
     const { text: body, truncatedBytes } = capOutputLines(items, { maxLineChars: GREP_MAX_LINE_CHARS });
     const notes = [
@@ -313,6 +320,6 @@ export const claudeGrepTool = defineTool({
       ...(paginationLabel ? [`[Showing results with pagination = ${paginationLabel}]`] : []),
     ];
     const text = notes.length ? `${body}\n\n${notes.join("\n")}` : body;
-    return { content: [{ type: "text", text }], details: undefined };
+    return { content: [{ type: "text", text: `${text}${rg.note}` }], details: undefined };
   },
 });

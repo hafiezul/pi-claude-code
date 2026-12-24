@@ -1,5 +1,4 @@
 import { execFile, spawn } from "node:child_process";
-import { createWriteStream } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
@@ -29,6 +28,8 @@ import {
   ensureTaskOutputPath,
   generateTaskId,
   getSessionState,
+  openLog,
+  pipeToLog,
   isPathWithin,
 } from "./state.ts";
 import {
@@ -649,8 +650,6 @@ async function runBackgroundBash(
   const taskId = generateTaskId("b");
   const outputFile = await ensureTaskOutputPath(ctx, taskId);
   const shellConfig = getShellConfig();
-  const outStream = createWriteStream(outputFile, { flags: "w" });
-
   const child = spawn(shellConfig.shell, [...shellConfig.args, command], {
     cwd: activeShellCwd(ctx),
     env: process.env,
@@ -658,12 +657,11 @@ async function runBackgroundBash(
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
-  child.stdout?.pipe(outStream, { end: false });
-  child.stderr?.pipe(outStream, { end: false });
+  const closeLog = pipeToLog(child, openLog(outputFile));
   const running = new Promise<{ exitCode: number | null }>((done, failed) => {
     child.once("error", failed);
     child.once("close", (exitCode) => done({ exitCode }));
-  }).finally(() => outStream.end());
+  }).finally(closeLog);
   trackBackgroundCommand(ctx, {
     taskId,
     toolCallId,
@@ -729,7 +727,7 @@ function timedShell(ctx: ExtensionToolContext, call: { toolCallId: string; comma
         const taskId = generateTaskId("b");
         const outputFile = await ensureTaskOutputPath(ctx, taskId);
         options.signal?.removeEventListener("abort", forward);
-        const outStream = createWriteStream(outputFile, { flags: "w" });
+        const outStream = openLog(outputFile);
         const hadOutput = keptBytes > 0;
         for (const data of kept) outStream.write(data);
         kept = [];

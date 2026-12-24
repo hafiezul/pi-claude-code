@@ -1,4 +1,6 @@
+import type { ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { createWriteStream, type WriteStream } from "node:fs";
 import { lstat, mkdir, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
@@ -363,6 +365,27 @@ export async function ensureTaskDir(ctx: Partial<ExtensionContext>): Promise<str
 export async function ensureTaskOutputPath(ctx: Partial<ExtensionContext>, taskId: string): Promise<string> {
   const dir = await ensureTaskDir(ctx);
   return join(dir, `${taskId}.output`);
+}
+
+/**
+ * Open a task's log. Writing it may fail (a full disk) or come too late (after `end()`), which
+ * costs the log. Without a handler either error would end Pi, and every subagent with it.
+ */
+export function openLog(file: string, flags: "w" | "a" = "w"): WriteStream {
+  return createWriteStream(file, { flags }).on("error", () => undefined);
+}
+
+/** Write a command's output to `log`. A log that fails doesn't block the command. Returns how to end it. */
+export function pipeToLog(child: ChildProcess, log: WriteStream): () => void {
+  const release = () => {
+    for (const source of [child.stdout, child.stderr]) source?.unpipe(log).resume();
+  };
+  log.once("error", release);
+  for (const source of [child.stdout, child.stderr]) source?.pipe(log, { end: false });
+  return () => {
+    release();
+    log.end();
+  };
 }
 
 export async function ensureSubagentSessionPath(ctx: Partial<ExtensionContext>, agentId: string): Promise<string> {
