@@ -7,6 +7,7 @@ import { isKnownClaudeCodeToolName } from "./claude-tools/names.ts";
 import { isSubagent } from "./claude-tools/subagent-env.ts";
 import { claudeCodeEnv } from "./env.ts";
 import { createClaudeCodeProvider, getSharedClaudeCodeProvider, lazyStreamClaudeCode } from "./provider.ts";
+import { loadModule } from "./load-module.ts";
 
 export interface ClaudeCodeExtensionOptions {
   /** Skip interactive slash commands, daemons, and global runtime binding for in-process subagents. */
@@ -55,13 +56,13 @@ function registerClaudeCodeExtension(pi: ExtensionAPI, options: ClaudeCodeExtens
     let interactiveWired: Promise<void> | undefined;
     const ensureInteractiveFeatures = (initialCtx?: ExtensionContext) => {
       interactiveWired ??= Promise.all([
-        import("./claude-commands.ts"),
-        import("./claude-session-options.ts"),
-        import("./claude-tools/workflow.ts"),
-        import("./claude-tools/peers.ts"),
-        import("./claude-tools/schedule.ts"),
-        import("./claude-effort.ts"),
-        import("./claude-goal.ts"),
+        loadModule(() => import("./claude-commands.ts")),
+        loadModule(() => import("./claude-session-options.ts")),
+        loadModule(() => import("./claude-tools/workflow.ts")),
+        loadModule(() => import("./claude-tools/peers.ts")),
+        loadModule(() => import("./claude-tools/schedule.ts")),
+        loadModule(() => import("./claude-effort.ts")),
+        loadModule(() => import("./claude-goal.ts")),
       ]).then(
         ([
           { registerClaudeCodeCommands },
@@ -126,7 +127,7 @@ function registerClaudeCodeExtension(pi: ExtensionAPI, options: ClaudeCodeExtens
       description: "Check that Claude Code and this extension are set up and working",
       handler: async (_args, ctx) => {
         try {
-          const { formatSelfCheck, runSelfCheck } = await import("./self-check.ts");
+          const { formatSelfCheck, runSelfCheck } = await loadModule(() => import("./self-check.ts"));
           const checks = await runSelfCheck({
             env: claudeCodeEnv(),
             cwd: ctx.cwd,
