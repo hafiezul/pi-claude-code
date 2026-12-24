@@ -43,6 +43,7 @@ import {
   ATTENDED_ENV,
   backgroundTasksDisabled,
   isAttended,
+  isProjectTrusted,
   isSubagent,
   maxConcurrentSubagents,
   maxSpawnDepth,
@@ -148,23 +149,32 @@ export interface AgentDefinition {
   effort?: "low" | "medium" | "high" | "xhigh" | "max";
   tools?: string[];
   disallowedTools?: string[];
+  /** Declared like the conversation's other tools, but refused when called. */
+  refusedTools?: string[];
+  /** Start without CLAUDE.md files and the git status. */
+  omitProjectContext?: boolean;
   isolation?: "worktree";
   background?: boolean;
 }
 
-const READ_ONLY_DISALLOWED = ["Edit", "Write", "NotebookEdit", "Agent"];
+/**
+ * What the read-only agents may not use. They still declare these tools: a request with other
+ * tools than the conversation's shares nothing with it in the prompt cache.
+ * Like Claude Code's, they start without the project's instructions and git status.
+ */
+const READ_ONLY = { refusedTools: ["Edit", "Write", "NotebookEdit", "Agent"], omitProjectContext: true };
 
 /** Built-in subagent definitions matching Claude Code's advertised agent types. */
 const BUILTIN_AGENT_DEFINITIONS: Record<string, AgentDefinition> = {
   claude: {},
   "general-purpose": {},
   Explore: {
-    disallowedTools: READ_ONLY_DISALLOWED,
+    ...READ_ONLY,
     systemPrompt:
       "You are Claude Code's read-only Explore agent. Search and read files to locate code and answer the question concisely with exact file paths and line numbers. Do not edit files or spawn subagents.",
   },
   Plan: {
-    disallowedTools: READ_ONLY_DISALLOWED,
+    ...READ_ONLY,
     systemPrompt:
       "You are Claude Code's read-only Plan agent (software architect). Inspect the codebase and return a clear, step-by-step implementation plan naming critical files, interfaces, and architectural trade-offs. Do not edit files or spawn subagents.",
   },
@@ -618,6 +628,10 @@ export interface SubagentRunInput {
   tools?: string[];
   directTools?: string[];
   disallowedTools?: string[];
+  refusedTools?: string[];
+  omitProjectContext?: boolean;
+  /** Whether the user trusts the project. Otherwise nothing the repository brings along runs. */
+  projectTrusted?: boolean;
   /** The mode of the session that starts it. */
   mode?: string;
   /** Whether Claude goes on without waiting for it, which also narrows its tools. */
@@ -761,7 +775,7 @@ async function runSubprocessSubagent(input: SubagentRunInput): Promise<SubagentR
   setEnv(SUBAGENT_TOOLS_ENV, allowed?.join(","));
   setEnv(SUBAGENT_DIRECT_TOOLS_ENV, input.directTools?.filter((name) => !withheld.includes(name)).join(","));
   if (allowed?.length) args.push("--tools", allowed.join(","));
-  const excluded = expandDisallowedTools([...(input.disallowedTools ?? []), ...withheld]);
+  const excluded = expandDisallowedTools([...(input.disallowedTools ?? []), ...(input.refusedTools ?? []), ...withheld]);
   if (excluded.length) args.push("--exclude-tools", excluded.join(","));
   if (input.systemPrompt) {
     const sysPath = join(await privateDir(), "agent.md");
@@ -1066,6 +1080,7 @@ export async function startBackgroundAgent(ctx: Partial<ExtensionToolContext>, i
       ...record.launch,
       ...(ctx.mode ? { mode: ctx.mode } : {}),
       parentDepth: subagentDepth(ctx),
+      projectTrusted: isProjectTrusted(ctx),
       ...(input.modelObject ? { modelObject: input.modelObject } : {}),
       prompt,
       cwd: record.cwd,
@@ -1209,6 +1224,8 @@ export const claudeAgentTool = defineTool({
       ...(def.systemPrompt ? { systemPrompt: def.systemPrompt } : {}),
       ...(def.tools ? { tools: def.tools } : {}),
       ...(def.disallowedTools ? { disallowedTools: def.disallowedTools } : {}),
+      ...(def.refusedTools ? { refusedTools: def.refusedTools } : {}),
+      ...(def.omitProjectContext ? { omitProjectContext: true } : {}),
     };
 
     // From the main conversation subagents start in the background; a subagent waits for its
@@ -1261,6 +1278,7 @@ export const claudeAgentTool = defineTool({
         ...record.launch,
         ...(ctx.mode ? { mode: ctx.mode } : {}),
         parentDepth: subagentDepth(ctx),
+        projectTrusted: isProjectTrusted(ctx),
         ...(sameModel && ctx.model ? { modelObject: ctx.model } : {}),
         prompt: params.prompt,
         cwd: record.cwd,

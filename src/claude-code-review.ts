@@ -25,6 +25,7 @@ export interface ReviewSubagentInput {
   effort?: string;
   /** Tools forced direct inside the review subagent (defaults to `["ReportFindings"]`). */
   directTools?: string[];
+  projectTrusted?: boolean;
   signal?: AbortSignal;
 }
 

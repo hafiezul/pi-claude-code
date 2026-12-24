@@ -595,8 +595,9 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
     }
     const { getSessionOptions, resolveOutputStylePrompt } = await import("./claude-session-options.ts");
     const sessionOpts = getSessionOptions(ctx);
-    const wantGitStatus = settingOn(GIT_STATUS_ENV, true);
-    const wantClaudeMd = settingOn(CLAUDE_MD_ENV, true);
+    if (subagent?.omitProjectContext) options.contextFiles = [];
+    const wantGitStatus = !subagent?.omitProjectContext && settingOn(GIT_STATUS_ENV, true);
+    const wantClaudeMd = !subagent?.omitProjectContext && settingOn(CLAUDE_MD_ENV, true);
     const alreadyLoaded = options.contextFiles.map((file) => file.path);
     const launchKey = wantClaudeMd ? `${primaryCwd}\0${alreadyLoaded.join("\0")}` : "";
 
@@ -663,6 +664,9 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
   // Claude Code's tools are only for claude-code models; stop a stray call elsewhere.
   // Also block interactive tools in subagents (forks keep them declared for cache-prefix parity).
   pi.on("tool_call", async (event, ctx) => {
+    if (getSubagentConfig(ctx)?.refusedTools?.includes(event.toolName)) {
+      return { block: true, reason: `<tool_use_error>${event.toolName} is not available to this agent.</tool_use_error>` };
+    }
     if (!state.on && isKnownClaudeCodeToolName(event.toolName)) {
       return { block: true, reason: `This tool is only available with ${PROVIDER_ID} models.` };
     }

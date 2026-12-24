@@ -256,7 +256,7 @@ Pi's tools.
 | Scheduling | `CronCreate`, `CronList`, `CronDelete`, `ScheduleWakeup` | A resumed session gets its jobs back. One you ask to keep is taken over by the project's next Pi session (saved in Pi's agent folder, not in Claude Code's file, so both don't run it). A job fires only while Pi is idle, spread out [as in Claude Code](https://code.claude.com/docs/en/scheduled-tasks#jitter), and a `/command` it holds runs if Claude may start it. |
 | Worktrees | `EnterWorktree`, `ExitWorktree` | Worktrees go in `.claude/worktrees/`. |
 | Plan and ask | `EnterPlanMode`, `ExitPlanMode`, `AskUserQuestion` | Only where someone can answer. The plan goes in Claude Code's own `~/.claude/plans/`; until you approve it, Pi asks you before Claude changes any other file. |
-| Agents | `Agent`, `ListAgents`, `SendMessage`, `Workflow` | See [Subagents and background work](#subagents-and-background-work). `Agent` runs a Pi subagent (`pi --mode json -p`), with built-in `Explore`, `Plan`, `claude-code-guide`, `statusline-setup` and `web-fetch` types, `.claude/agents/*.md` frontmatter (`model`, `effort`, `tools`, `disallowedTools`, `isolation`, `background`) and `isolation: "worktree"`. |
+| Agents | `Agent`, `ListAgents`, `SendMessage`, `Workflow` | See [Subagents and background work](#subagents-and-background-work). `Agent` runs a Pi subagent inside Pi's own process, with built-in `Explore`, `Plan`, `claude-code-guide`, `statusline-setup` and `web-fetch` types, `.claude/agents/*.md` frontmatter (`model`, `effort`, `tools`, `disallowedTools`, `isolation`, `background`) and `isolation: "worktree"`. |
 | Other | `Skill`, `ReportFindings`, `PushNotification` | |
 
 Differences from Claude Code:
@@ -302,6 +302,17 @@ These follow Claude Code, down to the wording Claude gets:
 - **`isolation: "worktree"`** starts from the remote's default branch
   (`worktree.baseRef: "head"` in Claude Code's settings changes that) and copies the
   files `.worktreeinclude` names.
+- **Your extensions apply in subagents**, so one that blocks a command blocks it there
+  too. As before with separate processes, an extension can't ask you there: `ctx.hasUI` is
+  false. Extensions given with `pi -e` aren't loaded.
+- **Project trust carries over.** Settings, extensions and MCP servers in a repository's
+  `.pi` folder only run in a subagent when you trust the project in the conversation.
+- **MCP servers end with their subagent.**
+- **`Explore` and `Plan` can't edit files with Claude's tools or start agents**, and, as in Claude Code, start without
+  CLAUDE.md files and the git status.
+
+`PI_CLAUDE_CODE_SUBAGENT_MODE=subprocess` runs each subagent as a separate
+`pi --mode json -p` instead.
 
 Claude Code's own variables apply: `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`,
 `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH`, `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS` and

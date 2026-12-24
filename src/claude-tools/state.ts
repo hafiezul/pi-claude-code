@@ -115,6 +115,10 @@ export interface SubagentSessionConfig {
   explicitTools?: string[];
   directTools?: string[];
   disallowedTools?: string[];
+  /** Tools it declares, so its requests start like the conversation's, but may not call. */
+  refusedTools?: string[];
+  /** Leave out CLAUDE.md files and the git status. */
+  omitProjectContext?: boolean;
   /** Shared gitStatus snapshot (e.g. frozen across workflow siblings or fork). */
   gitStatusSnapshot?: Promise<string | undefined> | string;
   /** Frozen parent prefix snapshot for cache-preserving fork. */
@@ -133,6 +137,8 @@ export interface SubagentLaunchOptions {
   systemPrompt?: string;
   tools?: string[];
   disallowedTools?: string[];
+  refusedTools?: string[];
+  omitProjectContext?: boolean;
   directTools?: string[];
 }
 

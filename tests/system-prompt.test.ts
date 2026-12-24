@@ -84,7 +84,19 @@ test("keeps every section, exactly once", () => {
 });
 
 test("has no session part without sections, or with nothing shared before it", () => {
-  assert.deepEqual(layoutSystemPrompt(undefined), { text: "", sessionPart: "" });
-  assert.deepEqual(layoutSystemPrompt({ role: "system", content: "forced prompt", timestamp: 0 }), { text: "forced prompt", sessionPart: "" });
-  assert.deepEqual(layoutSystemPrompt({ role: "system", content: "", sections: { cwd: "/w" }, timestamp: 0 }), { text: "/w", sessionPart: "" });
+  assert.deepEqual(layoutSystemPrompt(undefined), { text: "", sessionPart: "", sessionBlocks: [] });
+  assert.deepEqual(layoutSystemPrompt({ role: "system", content: "forced prompt", timestamp: 0 }), { text: "forced prompt", sessionPart: "", sessionBlocks: [] });
+  assert.deepEqual(layoutSystemPrompt({ role: "system", content: "", sections: { cwd: "/w" }, timestamp: 0 }), { text: "/w", sessionPart: "", sessionBlocks: [] });
+});
+
+test("keeps what changes within a folder out of the block with the project's instructions", () => {
+  const parent = layoutSystemPrompt(message("/work/one"));
+  const child = layoutSystemPrompt(message("/work/one", { claude_git_status: "<claude_git_status>\n M a.txt\n</claude_git_status>", addendum: "<addendum>\nYou review.\n</addendum>" }));
+  const outside = layoutSystemPrompt(message("/work/one", { claude_git_status: null }));
+  assert.equal(parent.sessionBlocks.length, 2);
+  assert.match(parent.sessionBlocks[0]!, /CLAUDE\.md/u);
+  for (const layout of [parent, child, outside]) {
+    assert.equal(layout.sessionBlocks[0], parent.sessionBlocks[0]);
+    assert.equal(layout.sessionBlocks.join(""), layout.sessionPart);
+  }
 });

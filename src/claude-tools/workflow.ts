@@ -30,7 +30,7 @@ import {
 import { resolveToolPath } from "./core.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { activePrimaryCwd, emitTaskNotification, ensureTaskDir, ensureTaskOutputPath, generateTaskId, getSessionState } from "./state.ts";
-import { subagentDepth } from "./subagent-env.ts";
+import { isProjectTrusted, subagentDepth } from "./subagent-env.ts";
 import {
   parseWorkflowScript,
   WORKFLOW_PRELUDE,
@@ -540,6 +540,7 @@ function startEngine(engine: Engine, signal: AbortSignal): { outcome: Promise<Ou
         prompt,
         ...(ctx.mode ? { mode: ctx.mode } : {}),
         parentDepth: subagentDepth(ctx),
+        projectTrusted: isProjectTrusted(ctx),
         ...(sameModel && ctx.model ? { modelObject: ctx.model } : {}),
         cwd: worktree?.path ?? cwd,
         ...(worktree ? {} : { gitStatusSnapshot: sharedGitStatus }),
@@ -548,6 +549,8 @@ function startEngine(engine: Engine, signal: AbortSignal): { outcome: Promise<Ou
         systemPrompt,
         ...(definition.tools ? { tools: definition.tools } : {}),
         disallowedTools: [...(definition.disallowedTools ?? []), "Agent"],
+        ...(definition.refusedTools ? { refusedTools: definition.refusedTools } : {}),
+        ...(definition.omitProjectContext ? { omitProjectContext: true } : {}),
         ...(schema ? { schema: schema as Record<string, unknown> } : {}),
         outputFile: join(folder, `agent-${agent.agentId}.jsonl`),
         signal,
