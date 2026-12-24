@@ -413,6 +413,9 @@ What Pi does for a session it starts itself has to be done here for an in-proces
   session in the same folder. A subagent runs beside the conversation, so it gets modules of
   its own (`loadIsolated`); otherwise its `session_shutdown` would clear state the
   conversation still uses. A later `/new` loads the modules again, as `/reload` does.
+- Lazy imports go through `loadModule` (`src/load-module.ts`), one at a time. Pi's loader, jiti, hands
+  out a module that is still loading, so two overlapping imports made about a quarter of starts
+  fail with "Cannot read properties of undefined (reading 'isAbsolute')".
 - **Shutdown.** `session.dispose()` doesn't tell extensions. `session_shutdown` is sent first,
   for at most five seconds, also when a subagent is stopped or stalls; without it every
   subagent left its MCP servers running until Pi ended.

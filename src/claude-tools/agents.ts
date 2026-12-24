@@ -56,6 +56,7 @@ import {
 import { describePeers, sendToPeer } from "./peers.ts";
 import { coordinatorText, leaveMessage, takeMessages } from "./subagent-inbox.ts";
 import { createWorktree, git } from "./worktree-base.ts";
+import { loadModule } from "../load-module.ts";
 
 /** What Claude Code reports for a subagent that ended without any text. */
 export const NO_SUBAGENT_OUTPUT = "(Subagent completed but returned no output.)";
@@ -741,7 +742,7 @@ export function shouldUseSubprocessSubagent(
 
 export async function runPiSubagent(input: SubagentRunInput): Promise<SubagentResult> {
   if (!shouldUseSubprocessSubagent(input)) {
-    const { runInProcessSubagent } = await import("./in-process-subagent.ts");
+    const { runInProcessSubagent } = await loadModule(() => import("./in-process-subagent.ts"));
     return runInProcessSubagent(input);
   }
   return runSubprocessSubagent(input);

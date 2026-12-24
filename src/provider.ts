@@ -13,6 +13,7 @@ import { compactingEarlier } from "./auto-compact.ts";
 import { PROMPT_CACHE } from "./cache-retention.ts";
 import { claudeCodeEnv, rememberProviderEnv } from "./env.ts";
 import { API_ID, CLAUDE_CODE_MODELS, modelFromDiscovery, PROVIDER_ID } from "./model-catalog.ts";
+import { loadModule } from "./load-module.ts";
 
 const POWERSHELL_ENV = "PI_CLAUDE_CODE_POWERSHELL";
 
@@ -30,7 +31,7 @@ export function lazyStreamClaudeCode(
 ): AssistantMessageEventStream {
   if (loadedStream) return loadedStream(model, context, options);
   const out = createAssistantMessageEventStream();
-  void import("./stream.ts").then(
+  void loadModule(() => import("./stream.ts")).then(
     async ({ streamClaudeCode }) => {
       loadedStream = streamClaudeCode;
       const inner = streamClaudeCode(model, context, options);
@@ -108,7 +109,7 @@ export function createClaudeCodeProvider(): Provider<typeof API_ID> {
         // through this ambient method; credentials remain owned by Claude Code.
         async check({ ctx, signal }) {
           rememberProviderEnv(await providerEnvironment(ctx));
-          const { lastClaudeStatus } = await import("./claude-cli.ts");
+          const { lastClaudeStatus } = await loadModule(() => import("./claude-cli.ts"));
           const status = await lastClaudeStatus(claudeCodeEnv(), signal);
           // Only report the provider as configured when Claude Code is
           // installed and logged in, so Pi hides its models otherwise.
@@ -142,7 +143,7 @@ export function createClaudeCodeProvider(): Provider<typeof API_ID> {
           );
         },
         async refresh(_credential, signal) {
-          const { getClaudeStatus, LOGIN_HINT } = await import("./claude-cli.ts");
+          const { getClaudeStatus, LOGIN_HINT } = await loadModule(() => import("./claude-cli.ts"));
           const status = await getClaudeStatus(claudeCodeEnv(), signal);
           if (!status.subscription) throw new Error(status.detail ?? LOGIN_HINT);
           return externalOAuthMarker();
@@ -154,7 +155,7 @@ export function createClaudeCodeProvider(): Provider<typeof API_ID> {
     },
     models: CLAUDE_CODE_MODELS,
     async fetchModels({ signal }) {
-      const { discoverClaudeModels } = await import("./claude-cli.ts");
+      const { discoverClaudeModels } = await loadModule(() => import("./claude-cli.ts"));
       const models = (await discoverClaudeModels(claudeCodeEnv(), signal)).map((info) => modelFromDiscovery(info));
       discoveredIds = new Set(models.map((model) => model.id));
       return models;

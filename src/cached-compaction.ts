@@ -16,6 +16,7 @@ import { settingOn } from "./env.ts";
 import { forgetRequest, lastRequest, type LastRequest } from "./last-request.ts";
 import { PROVIDER_ID, supportsEffortMessages } from "./model-catalog.ts";
 import type { streamClaudeCode } from "./stream.ts";
+import { loadModule } from "./load-module.ts";
 
 /**
  * Compaction summaries that read the conversation from the prompt cache, as in Claude Code
@@ -212,7 +213,7 @@ export async function cachedSummary(
     maxRetries: 0,
     disableContinuation: true,
   };
-  const runStream = stream ?? (await import("./stream.ts")).streamClaudeCode;
+  const runStream = stream ?? (await loadModule(() => import("./stream.ts"))).streamClaudeCode;
   const answer = await runStream(last.model, { ...last.context, messages } as LastRequest["context"], options).result();
   if (answer.stopReason !== "stop") return `the request ended with ${answer.stopReason}${answer.errorMessage ? `: ${answer.errorMessage}` : ""}`;
   if (answer.content.some((block) => block.type === "toolCall")) return "Claude called a tool";

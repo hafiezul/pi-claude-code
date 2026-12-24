@@ -19,6 +19,7 @@ import { activePrimaryCwd, bindSessionRuntime, disposeSessionState, getSessionSt
 import { registerClaudeCodeTools, type DeferredExposureMode } from "./claude-tools/tools.ts";
 import { claudeCodeToolsMode, settingOn } from "./env.ts";
 import { PROVIDER_ID, resolvedModelId, supportsNativeToolChanges } from "./model-catalog.ts";
+import { loadModule } from "./load-module.ts";
 
 const SUBAGENT_TOOLS_ENV = "PI_CLAUDE_CODE_SUBAGENT_TOOLS";
 const SUBAGENT_DIRECT_TOOLS_ENV = "PI_CLAUDE_CODE_DIRECT_TOOLS";
@@ -316,7 +317,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
   /** Returns whether the list of offered tools changed with them. */
   const applyClaudeCodeTools = async (model: Model<Api>, ctx: ExtensionContext): Promise<boolean> => {
     const { cwd } = ctx;
-    const { claudeCodeModelId, claudeCodeTools } = await import("./claude-prompt.ts");
+    const { claudeCodeModelId, claudeCodeTools } = await loadModule(() => import("./claude-prompt.ts"));
     const id = claudeCodeModelId(resolvedModelId(model));
     wantedDefinitions = id;
     let captured = definitions.get(id);
@@ -340,7 +341,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
     const workflows = forkSnapshot?.workflowsOn ?? ("Workflow" in tools);
     const session = getSessionState(ctx);
     if (workflows && !session.workflowsOn && !isSubagent(ctx)) {
-      const { offerWorkflowCommands } = await import("./claude-tools/workflow.ts");
+      const { offerWorkflowCommands } = await loadModule(() => import("./claude-tools/workflow.ts"));
       await offerWorkflowCommands(pi, ctx).catch(() => undefined);
     }
     session.workflowsOn = workflows;
@@ -458,20 +459,20 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
   // Subagent-only hooks are wired only when their env vars are present; background wait
   // loads lazily only when a Claude Code turn is settling with active background work.
   if (process.env.PI_CLAUDE_CODE_SUBAGENT_INBOX) {
-    void import("./claude-tools/subagent-inbox.ts").then(({ registerSubagentInbox }) => registerSubagentInbox(pi));
+    void loadModule(() => import("./claude-tools/subagent-inbox.ts")).then(({ registerSubagentInbox }) => registerSubagentInbox(pi));
   }
   if (process.env.PI_CLAUDE_CODE_STRUCTURED_OUTPUT_SCHEMA) {
-    void import("./claude-tools/structured-output.ts").then(({ registerStructuredOutput }) => registerStructuredOutput(pi));
+    void loadModule(() => import("./claude-tools/structured-output.ts")).then(({ registerStructuredOutput }) => registerStructuredOutput(pi));
   }
   let backgroundWaitReady: Promise<void> | undefined;
   const ensureBackgroundWait = () => {
-    backgroundWaitReady ??= import("./claude-tools/background.ts").then(({ registerBackgroundWait }) =>
+    backgroundWaitReady ??= loadModule(() => import("./claude-tools/background.ts")).then(({ registerBackgroundWait }) =>
       registerBackgroundWait(pi, () => state.on),
     );
     return backgroundWaitReady;
   };
   const hydrateOptionsLazy = async (ctx: ExtensionContext) => {
-    const { hydrateSessionOptions } = await import("./claude-session-options.ts");
+    const { hydrateSessionOptions } = await loadModule(() => import("./claude-session-options.ts"));
     hydrateSessionOptions(ctx);
   };
   // Compaction may have taken the loop's instructions out of the conversation.
@@ -517,7 +518,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
   pi.on("session_shutdown", (_event, ctx) => {
     disposeSessionState(ctx);
     if (optionsHydrated) {
-      void import("./claude-session-options.ts").then(({ clearSessionOptions }) => clearSessionOptions(ctx));
+      void loadModule(() => import("./claude-session-options.ts")).then(({ clearSessionOptions }) => clearSessionOptions(ctx));
     }
   });
   pi.on("model_select", (_event, ctx) => {
@@ -542,7 +543,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
     // A workflow's command typed before its command could be registered.
     const typed = getSessionState(ctx).workflowsOn ? /^\/([\w-]+)(?:\s+([\s\S]*))?$/u.exec(event.text.trim()) : undefined;
     if (typed) {
-      const { workflowCommandMessage } = await import("./claude-tools/workflow.ts");
+      const { workflowCommandMessage } = await loadModule(() => import("./claude-tools/workflow.ts"));
       const message = await workflowCommandMessage(typed[1]!, typed[2]?.trim() || undefined, activePrimaryCwd(ctx)).catch(() => undefined);
       if (message) return { action: "transform" as const, text: message };
     }
@@ -606,7 +607,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
       const skills = skillsSection(options.skills, readHidden);
       if (skills) options.sections.skills = skills;
     }
-    const { getSessionOptions, resolveOutputStylePrompt } = await import("./claude-session-options.ts");
+    const { getSessionOptions, resolveOutputStylePrompt } = await loadModule(() => import("./claude-session-options.ts"));
     const sessionOpts = getSessionOptions(ctx);
     if (subagent?.omitProjectContext) options.contextFiles = [];
     const wantGitStatus = !subagent?.omitProjectContext && settingOn(GIT_STATUS_ENV, true);
@@ -616,7 +617,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
 
     // Kick off independent async work in parallel instead of a serial Turn-1 waterfall.
     const hasSharedGitStatus = subagent?.gitStatusSnapshot !== undefined;
-    const mdMod = (wantGitStatus && !hasSharedGitStatus) || wantClaudeMd ? await import("./claude-md.ts") : undefined;
+    const mdMod = (wantGitStatus && !hasSharedGitStatus) || wantClaudeMd ? await loadModule(() => import("./claude-md.ts")) : undefined;
     const toolsTask = ctx.model ? applyClaudeCodeTools(ctx.model, ctx).catch(() => false) : Promise.resolve(false);
     const styleTask =
       sessionOpts.outputStyle && sessionOpts.outputStyle.toLowerCase() !== "default"
@@ -645,7 +646,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
 
     let workflows: string | undefined;
     if (session.workflowsOn) {
-      const { savedWorkflowList } = await import("./claude-tools/workflow.ts");
+      const { savedWorkflowList } = await loadModule(() => import("./claude-tools/workflow.ts"));
       workflows = await savedWorkflowList(primaryCwd).catch(() => undefined);
     }
     if (workflows) options.sections.claude_workflows = workflows;
@@ -693,7 +694,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
       return { block: true, reason: `<tool_use_error>${event.toolName} is not available in subagents.</tool_use_error>` };
     }
     if (state.on && getSessionState(ctx).planMode?.active) {
-      const { guardPlanMode } = await import("./claude-tools/plan.ts");
+      const { guardPlanMode } = await loadModule(() => import("./claude-tools/plan.ts"));
       const planned = await guardPlanMode(event.toolName, event.input as Record<string, unknown>, ctx);
       if (planned) return planned;
     }
@@ -710,7 +711,7 @@ export function registerClaudeCodeMode(pi: ExtensionAPI, modeOptions: { subagent
     if (!["Read", "Edit", "Write", "NotebookEdit"].includes(event.toolName)) return undefined;
     const filePath = event.input.file_path ?? event.input.notebook_path;
     if (typeof filePath !== "string") return undefined;
-    const { pathScopedRuleFiles, subfolderInstructionFiles, subfolderInstructionText } = await import("./claude-md.ts");
+    const { pathScopedRuleFiles, subfolderInstructionFiles, subfolderInstructionText } = await loadModule(() => import("./claude-md.ts"));
     const [subfolderFiles, ruleFiles] = await Promise.all([
       subfolderInstructionFiles(primaryCwd, filePath, loadedFolders),
       pathScopedRuleFiles(primaryCwd, filePath, loadedRules),
