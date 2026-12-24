@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
-import { ALLOW_USAGE_CREDITS_ENV, describeUsageCreditsRejection, usageCreditsAllowed } from "../src/billing.ts";
+import { ALLOW_USAGE_CREDITS_ENV, describeUsageCreditsRejection, planLimitReset, usageCreditsAllowed } from "../src/billing.ts";
 import { closeClaudeProcesses, runClaudeRequest } from "../src/claude-cli.ts";
 import { normalizeError } from "../src/stream.ts";
 
@@ -123,5 +123,37 @@ for await (const line of input) {
   } finally {
     await closeClaudeProcesses();
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("shows the reset time in the local time zone, never too early", (t) => {
+  const zone = process.env.TZ;
+  t.after(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+  const cases = [
+    ["UTC", "2026-12-25T15:00:00Z", "2026-12-25 15:00 +00:00"],
+    ["Asia/Kuala_Lumpur", "2026-12-25T15:00:00Z", "2026-12-25 23:00 +08:00"],
+    ["Asia/Kolkata", "2026-12-25T18:30:00Z", "2026-12-26 00:00 +05:30"],
+    ["America/St_Johns", "2026-12-25T15:00:00Z", "2026-12-25 11:30 -03:30"],
+    // Seconds round up, also into the next day.
+    ["Asia/Kuala_Lumpur", "2026-12-25T15:59:01Z", "2026-12-26 00:00 +08:00"],
+    // The clocks go back at 06:00 UTC: 01:30 comes twice, and only the offset tells which.
+    ["America/New_York", "2026-11-01T05:30:00Z", "2026-11-01 01:30 -04:00"],
+    ["America/New_York", "2026-11-01T06:30:00Z", "2026-11-01 01:30 -05:00"],
+    // Rounding up reaches the change itself.
+    ["America/New_York", "2026-11-01T05:59:30Z", "2026-11-01 01:00 -05:00"],
+    // They go forward at 07:00 UTC, from 02:00 to 03:00.
+    ["America/New_York", "2026-03-08T06:59:30Z", "2026-03-08 03:00 -04:00"],
+  ];
+  for (const [timeZone, resetsAt, shown] of cases) {
+    process.env.TZ = timeZone;
+    const seconds = Date.parse(resetsAt!) / 1000;
+    const headers = {
+      "anthropic-ratelimit-unified-status": "rejected",
+      "anthropic-ratelimit-unified-reset": String(seconds),
+    };
+    assert.equal(planLimitReset(headers, "", (seconds - 3600) * 1000), ` Your limit resets at ${shown}.`, timeZone);
   }
 });
