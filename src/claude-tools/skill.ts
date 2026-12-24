@@ -17,6 +17,7 @@ import { queuedCommandCall } from "../command-reply.ts";
 import { applyReviewChoices } from "../review-arguments.ts";
 import { CLAUDE_CODE_TOOL_DESCRIPTIONS } from "./names.ts";
 import { workflowPrompt } from "./workflow.ts";
+import { isProjectTrusted } from "./subagent-env.ts";
 import { activePrimaryCwd, emitSteerMessage, getSessionState, SKILL_INSTRUCTIONS_MESSAGE } from "./state.ts";
 
 const skillParameters = Type.Object(
@@ -160,7 +161,7 @@ export const claudeSkillTool = defineTool({
         const reviewArgs = typed ? args : applyReviewChoices(args ?? "", { remember: false }).args || undefined;
         const expanded = await expandClaudeCodeCommand({ ...input, name, args: reviewArgs });
         const model = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
-        const report = await runReviewSubagent({ prompt: expanded.prompt, cwd, model, effort: expanded.effort ?? ctx.thinkingLevel, signal });
+        const report = await runReviewSubagent({ prompt: expanded.prompt, cwd, model, effort: expanded.effort ?? ctx.thinkingLevel, projectTrusted: isProjectTrusted(ctx), signal });
         // Typed, its findings are the command's result, as Claude Code formats them for the user.
         if (typed) typed.finish(await formatCodeReview({ ...input, args: reviewArgs, report }));
         return { content: [{ type: "text", text: forkedSkillResult(skill, report) }], details };

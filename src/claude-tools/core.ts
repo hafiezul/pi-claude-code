@@ -551,7 +551,7 @@ export function bashTimeoutSeconds(timeoutMs: number | undefined): number {
 
 /** How long a command may run in the background. Where someone works, as long as it likes. */
 function backgroundLimitMs(ctx: ExtensionToolContext, timeoutMs?: number): number | undefined {
-  if (isAttended(ctx.mode)) return undefined;
+  if (isAttended(ctx.mode, ctx)) return undefined;
   // Neither variable can shorten a limit.
   const standard = Math.max(BASH_BG_DEFAULT_TIMEOUT_MS, timeoutSetting("BASH_DEFAULT_TIMEOUT_MS"));
   const longest = Math.max(BASH_BG_MAX_TIMEOUT_MS, standard, timeoutSetting("BASH_MAX_TIMEOUT_MS"));
@@ -677,9 +677,9 @@ async function runBackgroundBash(
 
   const text =
     `Command running in background with ID: ${taskId}. Output is being written to: ${outputFile}. ` +
-    (isForegroundSubagent()
+    (isForegroundSubagent(ctx)
       ? `${FOREGROUND_SUBAGENT_NOTICE}${CHECK_OUTPUT}`
-      : isAttended(ctx.mode)
+      : isAttended(ctx.mode, ctx)
         ? "You will be notified when it completes — do not poll that file or sleep while waiting. Read the file only if the user asks for progress, or if you need a line it prints before you can go on, such as a server's ready line or port."
         : `You will be notified when it completes. ${CHECK_OUTPUT}`);
   return {
@@ -747,7 +747,7 @@ function timedShell(ctx: ExtensionToolContext, call: { toolCallId: string; comma
         });
         outcome.moved =
           `Command did not complete within its ${formatDuration(call.timeoutMs)} timeout and was moved to the background (ID: ${taskId}). Output is being written to: ${outputFile}. ` +
-          (isForegroundSubagent()
+          (isForegroundSubagent(ctx)
             ? FOREGROUND_SUBAGENT_NOTICE
             : `You will be notified when it completes. ${maxMs === undefined ? "" : `If it is still running after ${formatDuration(maxMs)} in the background, it will be stopped and you will be notified. `}`) +
           "It is running now: do not start a second copy while it runs. " +

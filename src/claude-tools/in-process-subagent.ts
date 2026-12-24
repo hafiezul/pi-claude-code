@@ -5,15 +5,14 @@ import type { Model } from "@earendil-works/pi-ai";
 import {
   createAgentSessionFromServices,
   createAgentSessionServices,
-  createCodemodeExtension,
-  createMcpExtension,
-  createToolSearchExtension,
   DefaultResourceLoader,
+  getAgentDir,
   ModelRuntime,
   SessionManager,
+  SettingsManager,
+  type AgentSession,
   type AgentSessionEvent,
   type AgentSessionServices,
-  type ExtensionFactory,
   type FileEntry,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -37,6 +36,7 @@ import {
   structuredOutputRetries,
 } from "./structured-output.ts";
 import { isAttended, subagentDepth } from "./subagent-env.ts";
+import { loadIsolated, subagentExtensionOptions, subagentExtensionOrder } from "./subagent-extensions.ts";
 import { coordinatorText } from "./subagent-inbox.ts";
 import type { SubagentResult, SubagentRunInput } from "./agents.ts";
 import {
@@ -49,11 +49,15 @@ import {
 
 const BASE_SERVICES_TTL_MS = 60_000;
 const MAX_CACHED_CWD_SERVICES = 16;
+/** Time the extensions of a finished subagent get to close what they opened, such as MCP servers. */
+const SHUTDOWN_GRACE_MS = 5_000;
+
+type BaseServices = AgentSessionServices & { extensionOrder: string[] };
 
 let sharedModelRuntime: Promise<ModelRuntime> | undefined;
-const baseServicesByRuntime = new WeakMap<ModelRuntime, Map<string, { services: AgentSessionServices; createdAt: number }>>();
-const baseServicesPendingByRuntime = new WeakMap<ModelRuntime, Map<string, Promise<AgentSessionServices>>>();
-let defaultRuntimeServicesMap: Map<string, { services: AgentSessionServices; createdAt: number }> | undefined;
+const baseServicesByRuntime = new WeakMap<ModelRuntime, Map<string, { services: BaseServices; createdAt: number }>>();
+const baseServicesPendingByRuntime = new WeakMap<ModelRuntime, Map<string, Promise<BaseServices>>>();
+let defaultRuntimeServicesMap: Map<string, { services: BaseServices; createdAt: number }> | undefined;
 
 async function getSharedModelRuntime(): Promise<ModelRuntime> {
   if (!sharedModelRuntime) {
@@ -70,8 +74,9 @@ async function getSharedModelRuntime(): Promise<ModelRuntime> {
   return sharedModelRuntime;
 }
 
-async function getBaseServices(cwd: string, customModelRuntime?: ModelRuntime): Promise<AgentSessionServices> {
+async function getBaseServices(cwd: string, projectTrusted: boolean, customModelRuntime?: ModelRuntime): Promise<BaseServices> {
   const resolvedCwd = resolve(cwd);
+  const key = `${projectTrusted ? "trusted" : "untrusted"}:${resolvedCwd}`;
   const modelRuntime = customModelRuntime ?? (await getSharedModelRuntime());
   let cache = baseServicesByRuntime.get(modelRuntime);
   if (!cache) {
@@ -80,7 +85,7 @@ async function getBaseServices(cwd: string, customModelRuntime?: ModelRuntime): 
     if (!customModelRuntime) defaultRuntimeServicesMap = cache;
   }
   const now = Date.now();
-  const cached = cache.get(resolvedCwd);
+  const cached = cache.get(key);
   if (cached && now - cached.createdAt < BASE_SERVICES_TTL_MS) {
     return cached.services;
   }
@@ -89,10 +94,15 @@ async function getBaseServices(cwd: string, customModelRuntime?: ModelRuntime): 
     pendingMap = new Map();
     baseServicesPendingByRuntime.set(modelRuntime, pendingMap);
   }
-  let pending = pendingMap.get(resolvedCwd);
+  let pending = pendingMap.get(key);
   if (!pending) {
+    const agentDir = getAgentDir();
+    // Without a value Pi trusts every project, and would run what the repository brings along.
+    const settingsManager = SettingsManager.create(resolvedCwd, agentDir, { projectTrusted });
     pending = createAgentSessionServices({
       cwd: resolvedCwd,
+      agentDir,
+      settingsManager,
       modelRuntime,
       resourceLoaderOptions: {
         noExtensions: true,
@@ -101,18 +111,19 @@ async function getBaseServices(cwd: string, customModelRuntime?: ModelRuntime): 
         disabledBuiltinExtensions: ["mcp"],
       },
     })
-      .then((services) => {
+      .then(async (base) => {
+        const services = { ...base, extensionOrder: await subagentExtensionOrder({ cwd: resolvedCwd, agentDir, settingsManager }) };
         if (cache.size >= MAX_CACHED_CWD_SERVICES) {
           const oldest = [...cache.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0];
           if (oldest) cache.delete(oldest[0]);
         }
-        cache.set(resolvedCwd, { services, createdAt: Date.now() });
+        cache.set(key, { services, createdAt: Date.now() });
         return services;
       })
       .finally(() => {
-        pendingMap.delete(resolvedCwd);
+        pendingMap.delete(key);
       });
-    pendingMap.set(resolvedCwd, pending);
+    pendingMap.set(key, pending);
   }
   return pending;
 }
@@ -144,6 +155,15 @@ function resolveModelObject(
     return modelRuntime.getModels(provider).find((m) => m.id === id);
   }
   return modelRuntime.getModels().find((m) => m.id === modelSpec);
+}
+
+/** Tell a session's extensions that it ends, as Pi does when it exits: `dispose` alone doesn't. */
+async function shutDownExtensions(session: AgentSession): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const grace = new Promise<void>((done) => (timer = setTimeout(done, SHUTDOWN_GRACE_MS)));
+  const closing = session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }).catch(() => undefined);
+  await Promise.race([closing, grace]);
+  clearTimeout(timer);
 }
 
 export interface InProcessSubagentExtraInput {
@@ -191,26 +211,17 @@ export async function runInProcessSubagent(
           ? !excluded.includes("mcp__*")
           : allowed.some((name) => name.startsWith("mcp__") || name === "*");
 
-  const base = await getBaseServices(input.cwd, input.modelRuntime);
-
-  const extensionFactories: ExtensionFactory[] = [
-    createToolSearchExtension(),
-    createCodemodeExtension(),
-    ...(allowMcp ? [createMcpExtension()] : []),
-    createClaudeCodeExtension({ subagent: true, registerProvider: false }),
-  ];
+  const base = await getBaseServices(input.cwd, input.projectTrusted === true, input.modelRuntime);
 
   const loader = new DefaultResourceLoader({
     cwd: base.cwd,
     agentDir: base.agentDir,
     settingsManager: base.settingsManager,
-    noExtensions: true,
     noThemes: true,
     noPromptTemplates: true,
     noSkills: true,
     noContextFiles: true,
-    disabledBuiltinExtensions: allowMcp ? [] : ["mcp"],
-    extensionFactories,
+    ...subagentExtensionOptions(base.extensionOrder, createClaudeCodeExtension({ subagent: true, registerProvider: false }), { mcp: allowMcp }),
     skillsOverride: () => base.resourceLoader.getSkills(),
     agentsFilesOverride: () => base.resourceLoader.getAgentsFiles(),
     systemPromptOverride: () => base.resourceLoader.getSystemPrompt(),
@@ -219,7 +230,7 @@ export async function runInProcessSubagent(
       ...(input.systemPrompt ? [input.systemPrompt] : []),
     ],
   });
-  await loader.reload();
+  await loadIsolated(loader, base);
 
   const sessionManager = input.sessionFile
     ? SessionManager.open(input.sessionFile, dirname(input.sessionFile), base.cwd)
@@ -288,6 +299,8 @@ export async function runInProcessSubagent(
     ...(allowed?.length ? { explicitTools: allowed } : {}),
     ...(directTools?.length ? { directTools } : {}),
     ...(excluded.length ? { disallowedTools: excluded } : {}),
+    ...(input.refusedTools?.length ? { refusedTools: expandDisallowedTools(input.refusedTools) } : {}),
+    ...(input.omitProjectContext ? { omitProjectContext: true } : {}),
     ...(input.gitStatusSnapshot !== undefined ? { gitStatusSnapshot: input.gitStatusSnapshot } : {}),
     ...(input.forkSnapshot ? { forkSnapshot: input.forkSnapshot } : {}),
     ...(!input.fork ? { outputStyle: "default" } : {}),
@@ -441,6 +454,7 @@ export async function runInProcessSubagent(
     input.signal?.removeEventListener("abort", onAbort);
     unsubscribe();
     disposeSessionState(sessionId);
+    await shutDownExtensions(session);
     clearSessionOptions(sessionId);
     forgetRequest(sessionId);
     clearSubagentConfig(sessionId);

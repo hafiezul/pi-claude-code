@@ -20,6 +20,12 @@ const SESSION_SECTIONS = new Set([
   "claude_memory",
 ]);
 
+/**
+ * Session sections that also differ between a conversation and its subagents, or between two
+ * sessions in one folder: the git status of the moment, and what one of them was told.
+ */
+const CHANGING_SECTIONS = new Set(["addendum", "claude_workflows", "claude_output_style", "claude_git_status", "claude_memory"]);
+
 const slashes = (path: string) => path.replace(/\\/gu, "/");
 const isInside = (folder: string, path: string) => path === folder || slashes(path).startsWith(`${slashes(folder)}/`);
 
@@ -61,6 +67,12 @@ export interface SystemPromptLayout {
   text: string;
   /** The end of `text` that belongs to this session; empty when nothing does. */
   sessionPart: string;
+  /**
+   * `sessionPart` as the system blocks it is sent in. The cache matches whole blocks, so the
+   * project's instructions get one that sessions and subagents in the same folder share, and
+   * what changes (`CHANGING_SECTIONS`) follows in another.
+   */
+  sessionBlocks: string[];
 }
 
 /**
@@ -76,22 +88,26 @@ export interface SystemPromptLayout {
  * breakpoint between the two (see `splitSystemPrompt` in claude-cli.ts).
  */
 export function layoutSystemPrompt(message: SystemMessage | undefined): SystemPromptLayout {
-  if (!message) return { text: "", sessionPart: "" };
+  if (!message) return { text: "", sessionPart: "", sessionBlocks: [] };
   const shared = [contentText(message.content)];
   const session: string[] = [];
-  const trailingSession: string[] = [];
+  const changing: string[] = [];
+  const role: string[] = [];
   const sections = message.sections ?? {};
   for (const [name, text] of Object.entries(sections)) {
     if (!text) continue;
     const own = SESSION_SECTIONS.has(name) || (name === "skills" && listsProjectSkills(text, sections.cwd));
-    // Place `addendum` (e.g. subagent role instructions) last inside `sessionPart` so subagents
-    // share the parent's cached `project_context`, `cwd`, and `claude_git_status` prefix.
-    if (name === "addendum") trailingSession.push(text);
-    else (own ? session : shared).push(text);
+    // `addendum` (such as a subagent's role) comes last: it differs the most.
+    if (name === "addendum") role.push(text);
+    else (CHANGING_SECTIONS.has(name) ? changing : own ? session : shared).push(text);
   }
   const join = (parts: string[]) => parts.filter((part) => part.length > 0).join("\n\n");
   const sharedPart = join(shared);
-  const sessionPart = join([...session, ...trailingSession]);
+  const same = join(session);
+  const rest = join([...changing, ...role]);
+  const sessionPart = join([same, rest]);
+  // The blank line goes with the second block, so the first is the same with and without one.
+  const sessionBlocks = same && rest ? [same, `\n\n${rest}`] : [sessionPart];
   // With nothing in front of it, there is no shared part to cache separately.
-  return { text: join([sharedPart, sessionPart]), sessionPart: sharedPart ? sessionPart : "" };
+  return { text: join([sharedPart, sessionPart]), ...(sharedPart && sessionPart ? { sessionPart, sessionBlocks } : { sessionPart: "", sessionBlocks: [] }) };
 }

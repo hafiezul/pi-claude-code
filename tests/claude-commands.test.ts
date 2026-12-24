@@ -368,6 +368,7 @@ test("registers Claude Code's commands and sends the expanded prompt to Claude",
       cwd: fake.cwd,
       model: "claude-code/claude-opus-5-5",
       effort: "high",
+      projectTrusted: false,
       directTools: ["ReportFindings"],
     },
   ]);

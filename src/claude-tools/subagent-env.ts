@@ -94,6 +94,11 @@ export function isAttended(mode: string | undefined, scope?: SubagentScope): boo
   return isSubagent(env) ? env[ATTENDED_ENV] === "1" : mode === "tui" || mode === "rpc";
 }
 
+/** Whether the user trusts this session's project, which its subagents go by. No answer is a no. */
+export function isProjectTrusted(ctx: Partial<ExtensionContext>): boolean {
+  return ctx.isProjectTrusted?.() === true;
+}
+
 /** Subagent layers allowed below the main conversation (Claude Code's own variable and default). */
 export function maxSpawnDepth(env: Env = process.env): number {
   return positiveInteger(env.CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH) ?? DEFAULT_MAX_SPAWN_DEPTH;

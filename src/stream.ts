@@ -492,7 +492,7 @@ export function streamClaudeCode(
         cwd: sessionCwd,
         frames,
         systemPrompt: systemPrompt.text,
-        sessionPrompt: systemPrompt.sessionPart,
+        sessionPrompt: systemPrompt.sessionBlocks,
         manifest: preparedTools.manifest,
         extraBody,
         claudeTools,

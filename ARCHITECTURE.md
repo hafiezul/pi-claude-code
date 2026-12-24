@@ -251,10 +251,14 @@ session (`addendum`, `project_context`, `cwd`, `claude_output_style`,
 skill inside the session's repository, since Pi gives each skill's full path; the user's
 own skills are the same everywhere and stay in the first half. In the request,
 `splitSystemPrompt` divides Claude Code's last system block there and marks both halves.
+The session's half is divided once more (`sessionBlocks`): the project's instructions and folder
+first, then, unmarked, what also differs within a folder, such as the git status and a
+subagent's role. The cache matches whole blocks, so in one block with CLAUDE.md, a changed file
+or a role stored all of it again.
 Sessions in other folders and worktrees then read the tools and the first half from the
 cache, and at least the tools when the first half differs, because the marker after the
 tools stays. That makes three, which leaves one for the messages. From the second request on
-they need two (the tail and an anchor), and the marker on the session's half goes: the
+they need two (the tail and an anchor), and the marker in the session's half goes: the
 anchor covers it. Claude Code has the same split for custom prompts
 (`__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__`), but 2.1.355 ignores that line in
 `--append-system-prompt-file`, which keeps Claude Code's own prompt. If the block
@@ -338,12 +342,51 @@ resolves `model` aliases the same way, within the session's provider.
 
 ### Subagents and background work
 
-Claude Code runs subagents inside its own process. Here each is a `pi --mode json -p`,
-so `subagent-env.ts` passes on what Claude Code keeps in memory: how deep it is
+Subagents run inside Pi's process, as in Claude Code: `in-process-subagent.ts` makes each a
+session of its own through Pi's SDK. `PI_CLAUDE_CODE_SUBAGENT_MODE=subprocess` makes each a
+`pi --mode json -p` instead. `subagent-env.ts` tells a subagent its place, from its
+session's state (pass `ctx`, or it answers for the main conversation) or, in a process of
+its own, from the environment: how deep it is
 (`PI_CLAUDE_CODE_SUBAGENT_DEPTH`), whether its parent waits
 (`..._SUBAGENT_BACKGROUND`), and the file its messages arrive in
 (`..._SUBAGENT_INBOX`). `withheldTools` derives the tools it doesn't get from the
 first two.
+
+What Pi does for a session it starts itself has to be done here for an in-process one:
+
+- **Trust.** `SettingsManager.create` trusts a project unless told otherwise, which started
+  the MCP servers of any repository. `projectTrusted` carries the conversation's answer;
+  without one the project isn't trusted.
+- **Extensions (`subagent-extensions.ts`).** The user's own load as in a subagent process. This
+  extension is left out of them, in whichever copy, and its subagent variant takes its
+  place. The order matters: extensions add their sections to the system prompt in load
+  order. With codemode's before the skills list instead of after it, a subagent shared
+  nothing but the tools with the conversation. Pi keeps loaded modules for the next
+  session in the same folder. A subagent runs beside the conversation, so it gets modules of
+  its own (`loadIsolated`); otherwise its `session_shutdown` would clear state the
+  conversation still uses. A later `/new` loads the modules again, as `/reload` does.
+- **Shutdown.** `session.dispose()` doesn't tell extensions. `session_shutdown` is sent first,
+  for at most five seconds, also when a subagent is stopped or stalls; without it every
+  subagent left its MCP servers running until Pi ended.
+
+What a subagent's first request shares with the conversation (codemode `only`, 12,000
+characters of CLAUDE.md, files changed since the start; estimated with
+`bench/prompt-cache.ts` from the requests as sent):
+
+| Subagent | Before: read / stored | Now: read / stored |
+| - | - | - |
+| General-purpose | 533 / 14,360 | 14,413 / 488 |
+| Custom, with a role | 533 / 14,388 | 14,413 / 516 |
+| Explore | 533 / 13,979 | 9,802 / 485 |
+
+A real launch confirmed that a subagent's 5-minute request reads what the conversation wrote
+for an hour. `Explore` and `Plan` declare every tool and are refused the ones that write
+(`refusedTools`), since taking tools away changes the request from its first bytes. In a
+process of their own the tools are still taken away.
+
+Rejected: giving subagents the conversation's copy of the git status. Claude Code reads it
+when the subagent starts, and the copy goes stale. It now follows the shared block instead
+(see [System prompt layout](#system-prompt-layout)), which saves the same.
 
 - **Waiting (`background.ts`).** Pi's print and JSON modes dispose the session once
   its run settles, which stops all background work. An `agent_before_settle`
@@ -358,7 +401,7 @@ first two.
   answer follows.
 - **Outcome.** Pi's JSON mode exits with 0 after a failed request, so `runPiSubagent`
   goes by the last assistant message's stop reason.
-- **Stopping** sends SIGTERM to the subagent, whose Pi disposes its session and so
+- **Stopping** aborts an in-process subagent's session. A subagent process gets SIGTERM; its Pi disposes its session and so
   stops its own children, which are in process groups of their own. SIGKILL follows
   after five seconds; sent first, it would orphan them.
 - **Limits.** The Agent tool registers a subagent before it awaits anything, since

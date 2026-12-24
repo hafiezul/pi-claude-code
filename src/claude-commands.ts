@@ -10,7 +10,7 @@ import { captureClaudeCodeRequest, claudeCodeModelId, type CaptureInput } from "
 import { newAgentId, startBackgroundAgent } from "./claude-tools/agents.ts";
 import { CLAUDE_CODE_TOOL_NAMES } from "./claude-tools/names.ts";
 import { activePrimaryCwd, announceBackgroundEvent, ensureSubagentSessionPath, getSessionState, type SubagentRecord } from "./claude-tools/state.ts";
-import { backgroundTasksDisabled } from "./claude-tools/subagent-env.ts";
+import { backgroundTasksDisabled, isProjectTrusted } from "./claude-tools/subagent-env.ts";
 import { commandToolCallId, queueCommand, withUnrunCommands } from "./command-reply.ts";
 import { debugPromptForPi, enableDebugLog } from "./debug-log.ts";
 import { PROVIDER_ID, resolvedModelId } from "./model-catalog.ts";
@@ -746,7 +746,7 @@ async function runTypedReview(pi: ExtensionAPI, ctx: ExtensionCommandContext, ty
   try {
     findings = await withLoader(ctx, "Reviewing your changes with Claude Code's /code-review…", async (signal) => {
       const expanded = await expandClaudeCodeCommand({ ...input, signal, name: "code-review", args });
-      const report = await runReviewSubagent({ prompt: expanded.prompt, cwd: input.cwd, model, effort: expanded.effort ?? ctx.thinkingLevel, signal });
+      const report = await runReviewSubagent({ prompt: expanded.prompt, cwd: input.cwd, model, effort: expanded.effort ?? ctx.thinkingLevel, projectTrusted: isProjectTrusted(ctx), signal });
       // `claude -p` prints the findings as the review wrote them, for scripts to read.
       if (ctx.mode === "print") return report;
       return formatCodeReview({ ...input, signal, args, report });

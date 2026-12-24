@@ -872,13 +872,17 @@ test("Agent built-in definitions (Explore, Plan, ...) and .claude/agents/*.md fr
   assert.equal(explore.model, undefined, "Explore runs on the parent's model and effort");
   assert.equal(explore.effort, undefined);
   assert.equal(explore.tools, undefined, "every tool but the ones that change files or start agents");
-  assert.deepEqual(explore.disallowedTools, ["Edit", "Write", "NotebookEdit", "Agent"]);
+  assert.equal(explore.disallowedTools, undefined, "taking tools away would change the start of its requests");
+  assert.deepEqual(explore.refusedTools, ["Edit", "Write", "NotebookEdit", "Agent"]);
+  assert.equal(explore.omitProjectContext, true);
   assert.match(explore.systemPrompt ?? "", /read-only Explore agent/u);
 
   const plan = await loadAgentDefinition("Plan", root);
   assert.equal(plan.model, undefined, "Plan inherits the parent model");
   assert.equal(plan.tools, undefined);
-  assert.deepEqual(plan.disallowedTools, ["Edit", "Write", "NotebookEdit", "Agent"]);
+  assert.equal(plan.disallowedTools, undefined, "taking tools away would change the start of its requests");
+  assert.deepEqual(plan.refusedTools, ["Edit", "Write", "NotebookEdit", "Agent"]);
+  assert.equal(plan.omitProjectContext, true);
   assert.match(plan.systemPrompt ?? "", /Plan agent/u);
 
   const guide = await loadAgentDefinition("claude-code-guide", root);

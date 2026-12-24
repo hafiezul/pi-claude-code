@@ -57,8 +57,8 @@ export interface RunClaudeInput {
   cwd?: string;
   frames: NativeFrame[];
   systemPrompt: string;
-  /** The end of `systemPrompt` that only this session has; the rest is cached separately. */
-  sessionPrompt?: string;
+  /** The end of `systemPrompt` that only this session has, as one or more blocks; the rest is cached separately. */
+  sessionPrompt?: string | readonly string[];
   manifest: ToolManifestEntry[];
   extraBody: Record<string, unknown>;
   /**
@@ -1241,28 +1241,28 @@ function injectNativeSystemMessages(
  * system-prompt.ts). The text stays the same. Of the breakpoints before that block only the
  * first stays: the one after the tools or, when the tools have none, after Claude Code's
  * identity line. A session whose shared part differs after all (another set of skills, a
- * newer Pi) then still reads the tools. False when the prompt doesn't end as expected; the
- * request then keeps its layout.
+ * newer Pi) then still reads the tools. Of the session's own blocks only the first gets one;
+ * a breakpoint in the messages covers what follows. Returns that block, or nothing when the
+ * prompt doesn't end as expected; the request then keeps its layout.
  */
 function splitSystemPrompt(
   payload: { system?: unknown; tools?: unknown },
-  sessionPrompt: string | undefined,
+  sessionPrompt: string | readonly string[] | undefined,
   marker: CacheControl,
-): boolean {
-  if (!sessionPrompt || !Array.isArray(payload.system)) return false;
+): Record<string, unknown> | undefined {
+  const blocks = typeof sessionPrompt === "string" ? [sessionPrompt] : (sessionPrompt ?? []);
+  const text = blocks.join("");
+  if (!text || !Array.isArray(payload.system)) return undefined;
   const last: unknown = payload.system.at(-1);
-  if (!isRecord(last) || typeof last.text !== "string" || !last.text.endsWith(sessionPrompt)) return false;
-  const at = last.text.length - sessionPrompt.length;
-  if (at === 0) return false;
+  if (!isRecord(last) || typeof last.text !== "string" || !last.text.endsWith(text)) return undefined;
+  const at = last.text.length - text.length;
+  if (at === 0) return undefined;
   const before = [...(Array.isArray(payload.tools) ? payload.tools : []), ...payload.system.slice(0, -1)];
   before.filter((block) => isRecord(block) && block.cache_control).slice(1).forEach(clearCacheBreakpoint);
-  payload.system.splice(
-    -1,
-    1,
-    { ...last, text: ownText(last.text.slice(0, at)), cache_control: { ...marker } },
-    { ...last, text: sessionPrompt, cache_control: { ...marker } },
-  );
-  return true;
+  const [own, ...others] = blocks.map((block) => ({ ...last, text: block, cache_control: undefined as CacheControl | undefined }));
+  own!.cache_control = { ...marker };
+  payload.system.splice(-1, 1, { ...last, text: ownText(last.text.slice(0, at)), cache_control: { ...marker } }, own, ...others);
+  return own;
 }
 
 function normalizeLeadingSystemCache(system: unknown, marker: CacheControl): void {
@@ -1566,7 +1566,7 @@ function tryRewriteWithPrefixCache(
   claudeToolDefinitions: readonly ClaudeToolDefinition[] | undefined,
   keepThinking: boolean,
   cacheRetention: CacheRetention | undefined,
-  sessionPrompt: string | undefined,
+  sessionPrompt: string | readonly string[] | undefined,
   dates: DateReminders,
   reminders: Reminders,
   relayExtraBody: Record<string, unknown> | undefined,
@@ -1676,7 +1676,7 @@ function tryRewriteWithPrefixCache(
 
   const remaining = () => MAX_CACHE_BREAKPOINTS - countCacheBreakpoints(payload.tools) - countCacheBreakpoints(payload.system);
   const wanted = anchorIdx !== tailIdx ? 2 : 1;
-  if (split && wanted > remaining()) clearCacheBreakpoint((payload.system as unknown[]).at(-1));
+  if (split && wanted > remaining()) clearCacheBreakpoint(split);
 
   for (const message of messages) {
     if (message.role === "system") message.content = withoutCacheControl(message.content);
@@ -1715,7 +1715,7 @@ export function rewriteInitialRequest(
   claudeToolDefinitions?: readonly ClaudeToolDefinition[],
   keepThinking = false,
   cacheRetention?: CacheRetention,
-  sessionPrompt?: string,
+  sessionPrompt?: string | readonly string[],
   dates: DateReminders = { history: [] },
   reminders: Reminders = { history: [] },
   options?: {
@@ -1843,7 +1843,7 @@ export function rewriteInitialRequest(
   if (split && wanted > remaining()) {
     // The session's own part gives way: an anchor in the messages covers it, and the session's
     // first request has usually written it already, for others in the same folder.
-    clearCacheBreakpoint((payload.system as unknown[]).at(-1));
+    clearCacheBreakpoint(split);
   }
   if (placed || wanted > remaining()) setReplayCacheBreakpoints(messages!, remaining(), marker);
   if (effortPlan) payload.messages = insertEffortMessages(payload.messages!, effortPlan);
