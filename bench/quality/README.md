@@ -102,3 +102,28 @@ Sums over the repeats; seconds include the commands that the agent ran:
 | 2 | planted | full | 1/1 | 0.11 | 10 | 69k | 8k | 1.5k | 5 | 19 |
 | 2 | subagents | lean | 1/1 | 0.18 | 16 | 86k | 16k | 1.9k | 6 | 37 |
 | 2 | subagents | full | 1/1 | 0.27 | 16 | 124k | 25k | 2.1k | 6 | 32 |
+
+## Exploring with Haiku, 2026-12-25
+
+Same setup as group 1 above. `Explore` ran on Haiku 5.5, and a line in the system prompt sent broad reading to it.
+Rule, written down before the runs: keep it only if it passes as many tasks and costs at least 15% less.
+
+- **As a suggestion** ("to find your way through many files or a long log, ask a cheaper model"): four runs, all passed,
+  and none called `Explore`. Opus found its way with a few exact searches.
+- **As an order** ("start every task with an `Explore` subagent"): three runs, all passed, one call each.
+
+| Task | Without `Explore` | With it, Haiku's cost included | Seconds without | Seconds with |
+| - | - | - | - | - |
+| fzf-nfc | $1.11 (2 runs) | $0.96 | 265 | 280 |
+| nats-nak | $0.63 (2 runs) | $0.74 | 368 | 524 |
+| nats-unsub | $0.93 (2 runs) | $0.98 | 470 | 554 |
+| Sum | $2.66 | $2.68 | 1,103 | 1,358 |
+
+"Without" averages the `lean` runs above and, for two tasks, the runs of today that ignored the suggestion. On those two
+Opus was sent 35% and 21% less tool output, but took more turns, and what it still had to read was the code it changed.
+Haiku itself cost 2 to 4 cents. **By the rule: not kept.**
+
+One run per task can't show a small saving. Long sessions with several prompts, where what was read is paid for again
+many times, weren't tested. Spent: $5.50.
+
+Since then the benchmark takes Pi's own price for each request, by its model, and counts subagents.

@@ -948,6 +948,13 @@ and for code-review the level and flags, so nothing is bundled:
   print and JSON mode end the session when the command returns, so there the
   handler waits for that run to end.
 
+### Exploring with Haiku
+
+Having a Haiku `Explore` subagent do the broad reading was built and left out. Replaying recorded
+sessions had promised 1.2 to 1.6 times lower cost. In real runs on four bugs and a search, all passed,
+but a rule that suggested it was never followed (4 runs), and one that insisted on it saved nothing
+(3 runs, $2.68 against $2.66). See [bench/quality](bench/quality/README.md#exploring-with-haiku-2026-12-25).
+
 ## Benchmarks
 
 `bench/` measures what the extension costs. No script but `quality/run.ts` sends anything to
