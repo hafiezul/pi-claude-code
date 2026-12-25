@@ -691,6 +691,8 @@ export interface SubagentResult {
   stalled?: boolean;
   /** Output tokens of all its requests. */
   outputTokens?: number;
+  /** Dollars at list prices for all its requests. */
+  cost?: number;
   /** The object it gave, when a `schema` was asked for. */
   object?: unknown;
 }
@@ -812,6 +814,7 @@ async function runSubprocessSubagent(input: SubagentRunInput): Promise<SubagentR
     let lastText = "";
     let tokens = 0;
     let outputTokens = 0;
+    let cost = 0;
     let responding = false;
     let rejectedOutputs = 0;
     let toolUses = 0;
@@ -843,6 +846,7 @@ async function runSubprocessSubagent(input: SubagentRunInput): Promise<SubagentR
         report,
         tokens,
         outputTokens,
+        cost,
         toolUses,
         durationMs: Date.now() - startedAt,
         toolsUsed: [...toolsUsed],
@@ -866,7 +870,7 @@ async function runSubprocessSubagent(input: SubagentRunInput): Promise<SubagentR
             toolName?: string;
             isError?: boolean;
             content?: Array<{ type?: string; text?: string; name?: string }>;
-            usage?: { input?: number; output?: number; totalTokens?: number };
+            usage?: { input?: number; output?: number; totalTokens?: number; cost?: { total?: number } };
           };
         };
         if (event.type === "entry_appended" && event.entry?.customType === SUBAGENT_INTERIM_ENTRY) {
@@ -905,6 +909,7 @@ async function runSubprocessSubagent(input: SubagentRunInput): Promise<SubagentR
         // As Claude Code counts: how large its context has become, not the sum of all requests.
         if (usage) tokens = usage.totalTokens ?? (usage.input ?? 0) + (usage.output ?? 0);
         outputTokens += usage?.output ?? 0;
+        cost += usage?.cost?.total ?? 0;
       } catch {
         // Non-JSON diagnostic line.
       }

@@ -256,6 +256,7 @@ export async function runInProcessSubagent(
   let lastText = "";
   let tokens = 0;
   let outputTokens = 0;
+  let cost = 0;
   let responding = false;
   let rejectedOutputs = 0;
   let toolUses = 0;
@@ -280,6 +281,7 @@ export async function runInProcessSubagent(
       report,
       tokens,
       outputTokens,
+      cost,
       toolUses,
       durationMs: Date.now() - startedAt,
       toolsUsed: [...toolsUsed],
@@ -430,6 +432,7 @@ export async function runInProcessSubagent(
     if (usage) {
       tokens = usage.totalTokens ?? (usage.input ?? 0) + (usage.output ?? 0);
       outputTokens += usage.output ?? 0;
+      cost += usage.cost?.total ?? 0;
     }
   });
 

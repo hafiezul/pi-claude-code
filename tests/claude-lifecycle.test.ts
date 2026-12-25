@@ -273,7 +273,7 @@ test("runs a subagent as a Pi process that knows its place, and tells an API err
 else { use("Bash"); use("Read"); use("Bash"); say("report"); }`,
   );
   const result = await runPiSubagent({ prompt: "go", cwd: fake.root, tools: ["Read", "Workflow"], disallowedTools: ["Edit"], background: true, inboxFile: "/inbox" });
-  assert.deepEqual({ ...result, durationMs: 0 }, { report: "report", tokens: 5, outputTokens: 0, toolUses: 3, durationMs: 0, toolsUsed: ["Bash", "Read"], answers: 1, exitCode: 0 });
+  assert.deepEqual({ ...result, durationMs: 0 }, { report: "report", tokens: 5, outputTokens: 0, cost: 0, toolUses: 3, durationMs: 0, toolsUsed: ["Bash", "Read"], answers: 1, exitCode: 0 });
   const [run] = await fake.runs();
   assert.equal(run.env[SUBAGENT_DEPTH_ENV], "1");
   assert.equal(run.env[SUBAGENT_BACKGROUND_ENV], "1");

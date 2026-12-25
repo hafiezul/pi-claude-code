@@ -38,23 +38,24 @@ const MAX_UTILIZATION = Number(process.env.MAX_UTILIZATION ?? 0.9);
 /** More folders to hide, such as those of earlier runs. */
 const HIDDEN = (process.env.HIDDEN ?? "").split(",").filter(Boolean);
 const MODEL = "claude-opus-5-6";
-/** Dollars per million tokens. */
-const PRICE = { input: 4, cacheRead: 0.2, cacheWrite5m: 5, cacheWrite1h: 8, output: 20 };
+/** An older copy of the extension, for the `base` arm. */
+const BASE = process.env.BASE_EXTENSION ?? join(WORK, "base");
 
 /** npx puts this project's own programs first, and with them the `pi` it was developed with. */
 const PATH = (process.env.PATH ?? "").split(":").filter((folder) => !folder.endsWith("node_modules/.bin")).join(":");
 
 type Json = Record<string, any>;
 const CODEMODE = { defaultTools: ["+codemode"], codemode: { mode: "only" } };
-export const ARMS: Record<string, { env: Record<string, string>; settings: Json }> = {
+export const ARMS: Record<string, { env: Record<string, string>; settings: Json; extension?: string }> = {
   lean: { env: {}, settings: CODEMODE },
+  base: { env: {}, settings: CODEMODE, extension: BASE },
   full: { env: { PI_CLAUDE_CODE_TOOLS: "full" }, settings: CODEMODE },
   // Without codemode the deferred tools come from tool_search.
   "lean-search": { env: {}, settings: {} },
   "full-search": { env: { PI_CLAUDE_CODE_TOOLS: "full" }, settings: {} },
 };
 
-function sandboxProfile(folder: string): string {
+function sandboxProfile(folder: string, extension = EXTENSION): string {
   const home = homedir();
   const list = (paths: string[]) => paths.map((path) => `(subpath "${path}")`).join(" ");
   const at = (...paths: string[]) => paths.map((path) => join(home, path));
@@ -63,7 +64,7 @@ function sandboxProfile(folder: string): string {
     "(version 1)",
     "(allow default)",
     `(deny file-read-data ${list([home, join(work, "secret")])} (literal "${join(work, "results.jsonl")}") (literal "${join(work, "runs")}") (regex #"^${work}/runs/[a-z0-9-]+/"))`,
-    `(allow file-read-data ${list([folder, realpathSync(EXTENSION), ...at(".local", ".claude", ".agents/skills", ".cache/pi-claude-code", "go", "Library/Keychains", "Library/Caches/go-build", "Library/Preferences")])} (regex #"^${home}/\\.(claude\\.json|gitconfig)") (regex #"^${home}/[^/]+\\.(json|md)$"))`,
+    `(allow file-read-data ${list([folder, realpathSync(extension), ...at(".local", ".claude", ".agents/skills", ".cache/pi-claude-code", "go", "Library/Keychains", "Library/Caches/go-build", "Library/Preferences")])} (regex #"^${home}/\\.(claude\\.json|gitconfig)") (regex #"^${home}/[^/]+\\.(json|md)$"))`,
     `(deny file-read-data ${list(at(".claude/projects", ".claude/history.jsonl", ".claude/file-history", ".claude/plans", ".claude/tasks", ".claude/sessions", ".local/share").concat(HIDDEN))})`,
     '(deny file-write* (subpath "/"))',
     `(allow file-write* ${list(["/dev", "/private/tmp", realpathSync(tmpdir()), ...at(".claude", ".cache/pi-claude-code", "Library/Caches/go-build")])} (regex #"^${home}/\\.claude\\.json"))`,
@@ -83,14 +84,15 @@ interface Launch {
 /** Run `pi` once and return what it printed. */
 async function launch({ arm, folder, project, prompt, env = {} }: Launch) {
   const setup = ARMS[arm]!;
+  const extension = setup.extension ?? EXTENSION;
   const agentDir = join(folder, "agent");
   mkdirSync(agentDir, { recursive: true });
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ ...setup.settings, defaultThinkingLevel: EFFORT }));
   const args = ["-p", "--mode", "json", "--agent-dir", agentDir, "--session", join(folder, "session.jsonl"), "--approve", "--no-mcp"];
-  args.push("-e", join(EXTENSION, "src/index.ts"), "--model", `claude-code/${MODEL}`, "--thinking", EFFORT, "--", prompt);
+  args.push("-e", join(extension, "src/index.ts"), "--model", `claude-code/${MODEL}`, "--thinking", EFFORT, "--", prompt);
   const kept = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR"];
   const environment = { ...Object.fromEntries(kept.map((name) => [name, process.env[name]])), PATH, GOPROXY: "off", GOFLAGS: "-mod=mod", GOTOOLCHAIN: "local", ...setup.env, ...env };
-  const [command, ...rest] = process.platform === "darwin" ? ["sandbox-exec", "-p", sandboxProfile(folder), "pi", ...args] : ["pi", ...args];
+  const [command, ...rest] = process.platform === "darwin" ? ["sandbox-exec", "-p", sandboxProfile(folder, extension), "pi", ...args] : ["pi", ...args];
   const start = performance.now();
   const child = spawn(command!, rest, { cwd: project, env: environment, stdio: ["ignore", "pipe", "pipe"], detached: true });
   let stdout = "";
@@ -149,15 +151,22 @@ function measure(folder: string, stdout: string) {
     tokens.cacheWrite5m += Math.max(0, (usage.cacheWrite ?? 0) - hour);
     tokens.output += usage.output ?? 0;
   }
-  const cost = Object.entries(PRICE).reduce((sum, [kind, price]) => sum + (tokens[kind as keyof typeof tokens] * price) / 1e6, 0);
-  // Subagents run in Pi's process and report only their sum. At most, all of their input was written to the cache.
-  const reports = events.filter((event) => event.type === "tool_execution_end" && event.toolName === "Agent").map((event) => event.result?.details ?? {});
-  const subagentTokens = reports.reduce((sum, { tokens: count = 0 }) => sum + count, 0);
-  const subagentCostAtMost = reports.reduce((sum, { tokens: count = 0, outputTokens = 0 }) => sum + ((count - outputTokens) * PRICE.cacheWrite1h + outputTokens * PRICE.output) / 1e6, 0);
+  // Pi prices each request by its model, the size of its prompt and the lifetime of its cache writes.
+  const costOf = (list: Json[]) => list.reduce((sum, { usage }) => sum + (usage?.cost?.total ?? 0), 0);
+  // Subagents run in Pi's process. One that was waited for reports its cost, one in the background logs its events.
+  const agents = events.filter((event) => event.type === "tool_execution_end" && event.toolName === "Agent").map((event) => event.result?.details ?? {});
+  let subagentCost = 0;
+  let uncountedSubagents = 0;
+  for (const { cost: reported, outputFile } of agents) {
+    if (typeof reported === "number") subagentCost += reported;
+    else if (outputFile && existsSync(outputFile)) subagentCost += costOf(lines(readFileSync(outputFile, "utf8")).filter((event) => event.type === "message_end" && event.message?.role === "assistant").map((event) => event.message));
+    else uncountedSubagents += 1;
+  }
+  const cost = costOf([...all, ...warming]) + subagentCost;
   const limits = all.flatMap((message) => (message.diagnostics ?? []).filter((entry: Json) => entry.type === "claude-code.rate-limit").map((entry: Json) => entry.details));
   const answer = own.map((message) => message.content.filter((block: Json) => block.type === "text").map((block: Json) => block.text).join("\n")).filter(Boolean).at(-1) ?? "";
   const errors = all.filter((message) => message.stopReason === "error" || message.stopReason === "aborted").map((message) => String(message.errorMessage));
-  return { tokens, cost, turns: own.length, subagentTurns: all.length - own.length, warming: warming.length, models: [...new Set(all.map((message) => message.model))], limits, answer, errors, tools: countTools(events), subagentTokens, subagentCostAtMost };
+  return { tokens, cost, turns: own.length, subagentTurns: all.length - own.length, warming: warming.length, models: [...new Set(all.map((message) => message.model))], limits, answer, errors, tools: countTools(events), subagentCost, uncountedSubagents };
 }
 
 const STARTUP_BUG = "reading 'isAbsolute'";
@@ -200,7 +209,7 @@ async function runPlan(plan: Array<{ task: string; repeat: number; arms: string[
         const { task, repeat } = pair;
         const before = results();
         if (before.some((entry) => entry.task === task && entry.arm === arm && entry.repeat === repeat && entry.phase === (process.env.PHASE ?? "main") && !entry.failedStart)) continue;
-        const spent = before.reduce((sum, entry) => sum + entry.cost + (entry.subagentCostAtMost ?? 0), 0);
+        const spent = before.reduce((sum, entry) => sum + entry.cost, 0);
         // The runs in progress will add to it.
         if (spent + running * 0.7 >= BUDGET) stopped ??= `budget ($${spent.toFixed(2)} spent)`;
         if (stopped) return;
@@ -272,6 +281,7 @@ async function capture(): Promise<void> {
     body = undefined;
     const version = await new Promise<number | null>((done) => spawn("pi", ["--version"], { env: { ...process.env, PATH, ...env }, stdio: "ignore" }).once("close", done));
     if (version !== 0 || !redirected) throw new Error("`pi` did not load bench/redirect.mjs. Nothing was sent.");
+    if (ARMS[arm]!.extension && !existsSync(BASE)) continue;
     const { stderr, stdout } = await launch({ arm, folder, project, prompt: "Hello", env });
     if (!body) throw new Error(`No request from ${arm}: ${(stderr || stdout).slice(-600)}`);
     const first = body as Json;
